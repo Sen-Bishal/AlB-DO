@@ -123,6 +123,10 @@ const SCAFFOLD_PACKAGE_JSON: &str = include_str!("../../scaffold/package.json");
 // extract `routes["/"].shell` from the manifest at deploy time.
 const SCAFFOLD_TSCONFIG: &str = include_str!("../../scaffold/tsconfig.json");
 const SCAFFOLD_README: &str = include_str!("../../scaffold/README.md");
+// Read natively by most coding agents. Its one load-bearing instruction is the
+// `albedo exposure --check` loop: the agent shows the person what its change
+// altered about who can see and do what, instead of a diff.
+const SCAFFOLD_AGENTS: &str = include_str!("../../scaffold/AGENTS.md");
 const SCAFFOLD_GITIGNORE: &str = include_str!("../../scaffold/.gitignore");
 const SCAFFOLD_TIER_BUDGET: &str = include_str!("../../scaffold/tier-budget.toml");
 
@@ -213,6 +217,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
         // Trust polish · what the build already knows about itself. Every check
         // is a derivation, never a maintained list — see `doctor::matrix`.
         "doctor" => run_doctor_command(&args[2..]),
+        // EXPOSURE · what the app exposes, and to whom, as a file the
+        // repository keeps — see `doctor::exposure`.
+        "exposure" => run_exposure_command(&args[2..]),
         // 15.2 · the app's own tests, against the server `serve` runs and the
         // renderers the build uses — see `albedo_server::test_runner`.
         "test" => run_test_command(&args[2..]),
@@ -609,6 +616,285 @@ fn run_doctor_command(raw_args: &[String]) -> Result<(), String> {
     match types {
         TypeCheck::Failed(_) => Err("typescript reported errors".to_string()),
         _ => Ok(()),
+    }
+}
+
+const EXPOSURE_USAGE: &str = "usage: albedo exposure [dir] [--write | --check | --json]\n\n  \
+    Derives what the app exposes, and to whom: who can open each page, which\n  \
+    rows it reads and which fields reach the browser, who can run each action\n  \
+    and what it writes, and what leaves the server.\n\n  \
+    (no flag)  print the document\n  \
+    --write    write it to EXPOSURE.md at the project root, for the repository\n  \
+    --check    fail when EXPOSURE.md is not what the source derives, or a\n             \
+    promise in `exposure.never` is broken (for CI)\n  \
+    --json     the derivation as JSON, for tools and coding agents\n\n  \
+    Promises are sentences in albedo.config.ts, e.g.\n    \
+    exposure: { never: [\"anyone reads payments\", \"anyone runs refund\"] }\n  \
+    `albedo build` fails while one is broken or cannot be proven.";
+
+/// `albedo exposure` — the derivation behind `doctor`, as a document the
+/// repository keeps.
+///
+/// 🔑 **Two gates, deliberately different.** `--check` asks only whether the
+/// committed file is current, like a lockfile check: the value is that the
+/// change's diff carries the sentences it altered, for a reviewer. Promises are
+/// the judgement — they fail only on a contradiction, so they cannot become the
+/// gate everyone learns to regenerate past without reading.
+fn run_exposure_command(raw_args: &[String]) -> Result<(), String> {
+    use dom_render_compiler::doctor::exposure::{drift, EXPOSURE_FILE};
+
+    if raw_args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("{EXPOSURE_USAGE}");
+        return Ok(());
+    }
+    let has = |flag: &str| raw_args.iter().any(|arg| arg == flag);
+    let (write, check, json) = (has("--write"), has("--check"), has("--json"));
+    if [write, check, json].iter().filter(|set| **set).count() > 1 {
+        return Err(format!(
+            "pick one of --write, --check and --json\n\n{EXPOSURE_USAGE}"
+        ));
+    }
+    let forwarded: Vec<String> = raw_args
+        .iter()
+        .filter(|arg| !matches!(arg.as_str(), "--write" | "--check" | "--json"))
+        .cloned()
+        .collect();
+
+    let cwd = std::env::current_dir()
+        .map_err(|err| format!("failed to resolve current directory: {err}"))?;
+    let contract = resolve_dev_contract(&forwarded, &cwd)?;
+    let exposure = derive_project_exposure(&contract)?;
+    let document = exposure.to_markdown();
+    let path = contract.project_dir.join(EXPOSURE_FILE);
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&exposure)
+                .map_err(|err| format!("failed to serialize the exposure: {err}"))?
+        );
+        return Ok(());
+    }
+
+    if write {
+        std::fs::write(&path, &document)
+            .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
+        print_ok(format!(
+            "wrote {EXPOSURE_FILE} — {} page{}, {} action{}, {} collection{}, {} notice{}",
+            exposure.pages.len(),
+            plural(exposure.pages.len()),
+            exposure.actions.len(),
+            plural(exposure.actions.len()),
+            exposure.collections.len(),
+            plural(exposure.collections.len()),
+            exposure.notices.len(),
+            plural(exposure.notices.len()),
+        ));
+        // Written either way: the file must describe the app as it is, broken
+        // promise included, so the diff shows it.
+        return promise_gate(&exposure);
+    }
+
+    if check {
+        let committed = std::fs::read_to_string(&path).map_err(|_| {
+            format!(
+                "{EXPOSURE_FILE} is missing from {} — run `albedo exposure --write` and commit it",
+                contract.project_dir.display()
+            )
+        })?;
+        let changed = drift(&committed, &document);
+        if changed.is_empty() {
+            print_ok(format!("{EXPOSURE_FILE} matches the source"));
+        } else {
+            eprintln!("{EXPOSURE_FILE} no longer describes this app. What changed:\n");
+            for line in &changed {
+                eprintln!("  {line}");
+            }
+            eprintln!();
+        }
+        promise_gate(&exposure)?;
+        if !changed.is_empty() {
+            return Err(format!(
+                "what the app exposes changed. If that is intended, run `albedo exposure \
+                 --write` and commit {EXPOSURE_FILE} with the change, so the diff is reviewed \
+                 with it."
+            ));
+        }
+        return Ok(());
+    }
+
+    print!("{document}");
+    if let Ok(committed) = std::fs::read_to_string(&path) {
+        if !drift(&committed, &document).is_empty() {
+            eprintln!(
+                "\nnote: {EXPOSURE_FILE} in the project differs from this — `albedo exposure \
+                 --check` shows what changed."
+            );
+        }
+    }
+    promise_gate(&exposure)
+}
+
+/// Fail when a promise is broken or cannot be proven, naming why.
+fn promise_gate(exposure: &dom_render_compiler::doctor::Exposure) -> Result<(), String> {
+    use dom_render_compiler::doctor::exposure::Verdict;
+
+    let failed: Vec<String> = exposure
+        .failed_promises()
+        .filter_map(|result| {
+            let (word, why) = match &result.verdict {
+                Verdict::Broken(why) => ("broken", why),
+                Verdict::Unproven(why) => ("not proven", why),
+                Verdict::Holds => return None,
+            };
+            Some(format!(
+                "never: {} — {word}: {}",
+                result.promise.text,
+                why.join("; ")
+            ))
+        })
+        .collect();
+    if failed.is_empty() {
+        return Ok(());
+    }
+    // The second line is for whoever — or whatever — made the change: a promise
+    // is the owner's, and the fix for a broken one is in the app.
+    Err(format!(
+        "{} promise{} in `exposure.never` {}:\n  {}\n\nThese are the app owner's promises: \
+         change what the app does, not the promise. `albedo exposure` shows the whole picture.",
+        failed.len(),
+        plural(failed.len()),
+        if failed.len() == 1 {
+            "does not hold"
+        } else {
+            "do not hold"
+        },
+        failed.join("\n  ")
+    ))
+}
+
+/// Compile the app and derive its exposure — shared by `albedo exposure` and
+/// `albedo init`, so the file `init` writes is the one `--check` derives.
+fn derive_project_exposure(
+    contract: &ResolvedDevContract,
+) -> Result<dom_render_compiler::doctor::Exposure, String> {
+    use dom_render_compiler::doctor::exposure::{Declarations, Exposure, Project, Promise};
+    use std::collections::BTreeMap;
+
+    // Compiled fresh, like doctor: a document derived from a stale build
+    // describes an app that is not the one in the repository.
+    let manifest = build_manifest_for_budget(contract)?;
+    let compiled = dom_render_compiler::runtime::CompiledProject::load_from_dir(&contract.root)
+        .map_err(|err| format!("failed to read the app's modules: {err}"))?;
+
+    // 🔴 The same preflight `albedo build` and boot run. Without it this
+    // described an app `serve` refuses to start — a whole read of a partitioned
+    // collection printed as "every row" when the server renders none and will
+    // not boot. A document about an app that cannot run is worse than none, so
+    // it is refused with boot's own words.
+    let schema = if contract.forge.is_empty() {
+        dom_render_compiler::forge::ForgeSchema::empty()
+    } else {
+        dom_render_compiler::forge::ForgeSchema::from_declarations(&contract.forge)
+            .map_err(|err| format!("invalid `forge` block in albedo.config: {err}"))?
+    };
+    let served: Vec<String> = manifest.routes.keys().cloned().collect();
+    dom_render_compiler::preflight::check(&compiled, &schema, &served, Some(&manifest)).map_err(
+        |report| format!("this app would not start, so there is no exposure to state:\n\n{report}"),
+    )?;
+
+    let promises = contract
+        .exposure
+        .never
+        .iter()
+        .map(|text| Promise::parse(text))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("invalid `exposure` block in albedo.config: {err}"))?;
+    // Validated by preflight above, so `Err` cannot reach here; `None` is an
+    // app without `src/jobs.ts`.
+    let jobs = dom_render_compiler::jobs::declare::declaration(&compiled)
+        .ok()
+        .flatten();
+
+    let source_project = compiled.project();
+    let modules: BTreeMap<&str, &dom_render_compiler::runtime::eval::ParsedModule> = source_project
+        .modules()
+        .iter()
+        .map(|(spec, module)| (spec.as_str(), module))
+        .collect();
+    // Each module's relative imports, resolved exactly as the evaluator
+    // resolves them, so "which pages render this module" cannot disagree with
+    // what a render actually loads.
+    let imports: BTreeMap<String, BTreeMap<String, String>> = modules
+        .iter()
+        .map(|(spec, module)| {
+            let resolved = module
+                .imports
+                .values()
+                .filter(|import| import.source.starts_with('.'))
+                .filter_map(|import| {
+                    source_project
+                        .resolve_project_import(spec, &import.source)
+                        .map(|target| (import.source.clone(), target))
+                })
+                .collect();
+            ((*spec).to_string(), resolved)
+        })
+        .collect();
+    let route_modules = route_module_specs(&contract.root);
+
+    let decls = Declarations {
+        forge: &contract.forge,
+        sources: &contract.sources,
+        auth: &contract.auth,
+        uploads: &contract.uploads,
+        email: contract.email.as_ref(),
+        webhooks: &contract.webhooks,
+        jobs: jobs.as_ref(),
+        promises: &promises,
+    };
+    let project = Project {
+        modules,
+        imports,
+        route_modules,
+    };
+    Ok(Exposure::derive(&manifest.routes, &decls, &project))
+}
+
+/// For each file-based route, the module specs it renders from directly — its
+/// route file, layouts, and error and loading boundaries — in the specifier
+/// form the evaluator keys modules by (`routes/notes.tsx`).
+fn route_module_specs(root: &Path) -> std::collections::BTreeMap<String, Vec<String>> {
+    use dom_render_compiler::routing::file_based::{discover_routes, ROUTES_DIRNAME};
+    use std::collections::BTreeMap;
+
+    let spec = |rel: &Path| {
+        format!(
+            "{ROUTES_DIRNAME}/{}",
+            rel.to_string_lossy().replace('\\', "/")
+        )
+    };
+    let Ok(discovery) = discover_routes(&root.join(ROUTES_DIRNAME)) else {
+        return BTreeMap::new();
+    };
+    discovery
+        .routes
+        .iter()
+        .map(|route| {
+            let mut specs = vec![spec(&route.source_rel_path)];
+            specs.extend(route.layout_chain.iter().map(|path| spec(path)));
+            specs.extend(route.error_boundary.iter().map(|path| spec(path)));
+            specs.extend(route.loading.iter().map(|path| spec(path)));
+            (route.url_path.clone(), specs)
+        })
+        .collect()
+}
+
+const fn plural(count: usize) -> &'static str {
+    if count == 1 {
+        ""
+    } else {
+        "s"
     }
 }
 
@@ -3706,6 +3992,12 @@ fn run_prod_build_with_budget(
                     &served,
                     Some(&manifest),
                 )?;
+                // EXPOSURE · the owner's promises are a build gate, not a CI
+                // option: an app that breaks one is refused here, where every
+                // deploy passes, rather than only where someone wired a check.
+                if !contract.exposure.never.is_empty() {
+                    promise_gate(&derive_project_exposure(contract)?)?;
+                }
                 // Write the server npm bundles beside the rest of the build
                 // output. They were just built in memory to run the checks
                 // above and were then thrown away, so serving the app required
@@ -4227,6 +4519,7 @@ fn scaffold_project(target: &Path, options: &InitOptions) -> Result<(), String> 
         options.force,
     )?;
     write_scaffold_file(&target.join("README.md"), SCAFFOLD_README, options.force)?;
+    write_scaffold_file(&target.join("AGENTS.md"), SCAFFOLD_AGENTS, options.force)?;
     write_scaffold_file(
         &target.join(".gitignore"),
         SCAFFOLD_GITIGNORE,
@@ -4255,7 +4548,28 @@ fn scaffold_project(target: &Path, options: &InitOptions) -> Result<(), String> 
     // the user is reading two files away.
     write_scaffold_forge_types(target)?;
 
+    // EXPOSURE · derived from the files just written rather than embedded, so
+    // the first commit already carries a document `--check` agrees with, and an
+    // edit to the scaffold cannot leave a stale copy behind.
+    write_scaffold_exposure(target, options.force);
+
     Ok(())
+}
+
+/// Write `EXPOSURE.md` for a freshly scaffolded app. Best-effort, like the
+/// types file: a fresh project without it loses nothing `albedo exposure
+/// --write` cannot restore, and failing `init` over it would.
+fn write_scaffold_exposure(target: &Path, force: bool) {
+    let path = target.join(dom_render_compiler::doctor::EXPOSURE_FILE);
+    if path.exists() && !force {
+        return;
+    }
+    let Ok(contract) = resolve_dev_contract(&[], target) else {
+        return;
+    };
+    if let Ok(exposure) = derive_project_exposure(&contract) {
+        let _ = std::fs::write(&path, exposure.to_markdown());
+    }
 }
 
 /// Generate `.albedo/forge.d.ts` from the config just written.
@@ -4731,6 +5045,11 @@ fn print_help() {
         "[dir]",
         "report what the build knows about itself",
     );
+    print_command(
+        "exposure",
+        "[dir] [--write|--check]",
+        "who can see and do what, derived; --check fails on drift",
+    );
     print_command("test", "[dir]", "run the app's *.test.tsx files");
     print_command(
         "import",
@@ -4843,9 +5162,18 @@ fn run_test_command(raw_args: &[String]) -> Result<(), String> {
     let cwd = std::env::current_dir()
         .map_err(|err| format!("failed to resolve current directory: {err}"))?;
     let contract = resolve_dev_contract(&forwarded, &cwd)?;
+    // T-0067 · a development command, like `dev`: the project's git-ignored
+    // `.env.local` and `.env` supply the secrets its config names, so a suite
+    // runs without exporting each one first. Same rule as dev (the shell wins,
+    // then `.env.local`, then `.env`) and the same moment — before the build or
+    // any test server starts a thread. See `load_dev_env_files`.
+    let loaded_env = load_dev_env_files(&contract.project_dir);
     print_boot_banner();
     print_section("test");
     print_kv("project", contract.project_dir.display());
+    for (file, count) in &loaded_env {
+        print_kv("env", format!("{count} from {file}"));
+    }
 
     let files = discover_test_files(&contract.project_dir);
     if files.is_empty() {
@@ -6433,6 +6761,7 @@ REF=${OTHER}
             ("scaffold package.json", SCAFFOLD_PACKAGE_JSON.to_string()),
             ("scaffold tsconfig", SCAFFOLD_TSCONFIG.to_string()),
             ("scaffold README", SCAFFOLD_README.to_string()),
+            ("scaffold AGENTS.md", SCAFFOLD_AGENTS.to_string()),
             ("scaffold .gitignore", SCAFFOLD_GITIGNORE.to_string()),
             ("scaffold tier budget", SCAFFOLD_TIER_BUDGET.to_string()),
             ("Dockerfile", build_docker_template()),
@@ -6787,6 +7116,7 @@ REF=${OTHER}
             email: None,
             redirects: Vec::new(),
             webhooks: Default::default(),
+            exposure: Default::default(),
         };
         let err = configure_ship_vercel(&contract).unwrap_err();
         assert!(err.contains("vercel is not a supported"));

@@ -15,6 +15,8 @@
 //! 5's P1 lands, so the matrix's identity column is empty by construction rather
 //! than by omission.
 
+pub mod exposure;
 pub mod matrix;
 
+pub use exposure::{Exposure, EXPOSURE_FILE};
 pub use matrix::{Finding, Matrix, ReachKey, Read, ReadSubject, RouteReach};

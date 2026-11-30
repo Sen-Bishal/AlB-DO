@@ -496,12 +496,12 @@ impl JobRunner {
         }
         if let Some(plan) = plan.as_ref() {
             for job in plan.decl.scheduled() {
+                let Some(schedule) = job.schedule.clone() else {
+                    continue;
+                };
                 scheduled.push(Scheduled {
                     name: job.name.clone(),
-                    schedule: job
-                        .schedule
-                        .clone()
-                        .expect("`scheduled()` yields only jobs with a schedule"),
+                    schedule,
                     max_attempts: job.max_attempts,
                     fanout: job.fan_out == Some(FanOut::Users),
                 });

@@ -23,6 +23,7 @@
 //! | check | what was silent |
 //! |---|---|
 //! | [`literal_topics`] | a mistyped `useSharedSlot("…")` rendered an empty list forever |
+//! | [`action_gates`] | an action rendered on a gated page and a public one had no single gate |
 //! | [`route_default_exports`] | a route with no `export default` served only the layout |
 //! | [`layout_request_reads`] | a layout reading `params`/`user` rendered `undefined` for everyone |
 //! | [`form_actions`] | a `<form action="action:…">` naming nothing was a dead end at click time |
@@ -278,6 +279,72 @@ pub fn jobs(compiled: &CompiledProject) -> Option<Failure> {
     }
 }
 
+/// T-0075 · a named action rendered on pages with different `auth`.
+///
+/// An action is gated by every page that renders it — its route file, a layout
+/// above it, or any component it renders. One action is one endpoint, so it can
+/// have one gate, and pages that disagree leave no honest answer: the strictest
+/// would refuse the public page's own form, the loosest would open the gated
+/// page's action to strangers. So the build refuses and names both, rather than
+/// guess. (Inline `onClick` handlers are different and take the loosest gate:
+/// see `RouteManifest::handler_ids`.)
+#[must_use]
+pub fn action_gates(
+    compiled: &CompiledProject,
+    manifest: Option<&RenderManifestV2>,
+) -> Option<Failure> {
+    use crate::manifest::schema::RouteAuth;
+    use std::collections::BTreeMap;
+
+    let manifest = manifest?;
+    let mut pages: BTreeMap<&str, BTreeMap<&str, &RouteAuth>> = BTreeMap::new();
+    for (pattern, route) in &manifest.routes {
+        for entry in &route.action_ids {
+            pages
+                .entry(entry.name.as_str())
+                .or_default()
+                .insert(pattern.as_str(), &route.auth);
+        }
+    }
+    let words = |auth: &RouteAuth| match auth {
+        RouteAuth::Public => "public".to_string(),
+        RouteAuth::Required => "auth = \"required\"".to_string(),
+        RouteAuth::Roles(roles) => format!("auth = {{ role: {roles:?} }}"),
+    };
+    let problems: Vec<String> = pages
+        .iter()
+        .filter(|(_, routes)| {
+            let mut distinct: Vec<&RouteAuth> = Vec::new();
+            for auth in routes.values() {
+                if !distinct.contains(auth) {
+                    distinct.push(auth);
+                }
+            }
+            distinct.len() > 1
+        })
+        .map(|(name, routes)| {
+            let module = compiled
+                .action_declarations_iter()
+                .find(|(_, declaration)| declaration.name == *name)
+                .map_or("an unknown module", |(module, _)| module);
+            let listed: Vec<String> = routes
+                .iter()
+                .map(|(route, auth)| format!("`{route}` ({})", words(auth)))
+                .collect();
+            format!(
+                "`{name}` (declared in `{module}`) is rendered on {}. One action has one gate: \
+                 declare it in the route file whose `auth` should govern it, or give these pages \
+                 the same `auth`",
+                listed.join(", ")
+            )
+        })
+        .collect();
+    (!problems.is_empty()).then(|| Failure {
+        heading: "an action is rendered on pages with different `auth`".to_string(),
+        problems,
+    })
+}
+
 /// A layout that reads `params` or `user`.
 ///
 /// A layout is rendered **once per route, at build time**, from `{ route }`
@@ -329,6 +396,7 @@ pub fn run(
 ) -> Vec<Failure> {
     [
         portable_module_paths(manifest),
+        action_gates(compiled, manifest),
         npm_imports(compiled),
         deferred_module_loads(compiled),
         partitioned_whole_reads(compiled, schema),

@@ -420,7 +420,7 @@ fn percentile_nearest_rank(sorted_samples: &[f64], percentile: f64) -> f64 {
     let n = sorted_samples.len() as f64;
     let rank = ((p / 100.0) * n).ceil().max(1.0) as usize;
     let index = rank.saturating_sub(1).min(sorted_samples.len() - 1);
-    sorted_samples[index]
+    sorted_samples.get(index).copied().unwrap_or(0.0)
 }
 
 fn now_rfc3339() -> String {

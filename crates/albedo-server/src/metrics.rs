@@ -203,6 +203,12 @@ pub struct EnginePoolGauges {
     pub replacements: u64,
     pub confinements: u64,
     pub confinement_failures: u64,
+    /// T-0077 · engines grown because checkouts queued.
+    pub spawned: u64,
+    /// T-0077 · engines that retired after sitting idle above the floor.
+    pub idle_retired: u64,
+    /// T-0077 · engine threads that died and whose slots were retired.
+    pub lost: u64,
 }
 
 /// Render one scrape.
@@ -301,13 +307,13 @@ pub fn render(http: &HttpMetrics, runtime: &RuntimeGauges) -> String {
         gauge(
             &mut out,
             "albedo_engine_pool_size",
-            "QuickJS engines the pool was built with.",
+            "The most QuickJS engines the pool may run at once.",
             pool.size as f64,
         );
         gauge(
             &mut out,
             "albedo_engine_pool_live",
-            "Engines still serving; below size means slots were retired.",
+            "Engines running now; grows under load, shrinks to the floor when idle.",
             pool.live as f64,
         );
         gauge(
@@ -327,6 +333,24 @@ pub fn render(http: &HttpMetrics, runtime: &RuntimeGauges) -> String {
             "albedo_engine_replacements_total",
             "Engines replaced after a job panicked on them.",
             pool.replacements,
+        );
+        counter(
+            &mut out,
+            "albedo_engine_spawned_total",
+            "Engines added because checkouts were queueing.",
+            pool.spawned,
+        );
+        counter(
+            &mut out,
+            "albedo_engine_idle_retired_total",
+            "Engines dropped after sitting idle above the floor.",
+            pool.idle_retired,
+        );
+        counter(
+            &mut out,
+            "albedo_engine_lost_total",
+            "Engine threads that died and whose slots were retired.",
+            pool.lost,
         );
         counter(
             &mut out,

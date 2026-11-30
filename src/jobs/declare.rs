@@ -193,7 +193,9 @@ pub fn declaration(project: &CompiledProject) -> Result<Option<JobsDecl>, Vec<St
         }
     };
 
-    let module = project.module(entry).expect("found above");
+    let module = project
+        .module(entry)
+        .ok_or_else(|| vec![format!("{entry} is missing from the compiled project")])?;
 
     // The local name `job` was bound to, so a renamed import still works and an
     // unrelated local function called `job` does not.
@@ -289,12 +291,12 @@ fn job_call_args<'a>(
 fn lower(name: &str, args: &[swc_ecma_ast::ExprOrSpread]) -> Result<JobDecl, Vec<String>> {
     let mut problems = Vec::new();
 
-    if args.is_empty() {
+    let Some(first) = args.first() else {
         return Err(vec![format!(
             "`{name}` calls job() with no arguments. It takes options and a handler: \
              `job({{ schedule: \"@daily\" }}, async () => {{ … }})`"
         )]);
-    }
+    };
     if args.len() < 2 {
         problems.push(format!(
             "`{name}` calls job() with one argument. It takes options *and* a handler: \
@@ -302,7 +304,7 @@ fn lower(name: &str, args: &[swc_ecma_ast::ExprOrSpread]) -> Result<JobDecl, Vec
         ));
     }
 
-    let Expr::Object(object) = unparen(&args[0].expr) else {
+    let Expr::Object(object) = unparen(&first.expr) else {
         return Err(vec![format!(
             "`{name}`'s first argument must be an object literal — it is read at build time, \
              so a computed one has nothing to read"
@@ -449,7 +451,9 @@ fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
 fn string_literal(expr: &Expr) -> Option<String> {
     match unparen(expr) {
         Expr::Lit(Lit::Str(s)) => Some(s.value.to_string()),
-        Expr::Tpl(tpl) if tpl.exprs.is_empty() && tpl.quasis.len() == 1 => tpl.quasis[0]
+        Expr::Tpl(tpl) if tpl.exprs.is_empty() && tpl.quasis.len() == 1 => tpl
+            .quasis
+            .first()?
             .cooked
             .as_ref()
             .map(std::string::ToString::to_string),

@@ -130,7 +130,23 @@ async fn traffic_moves_the_scrape_and_the_scrape_stays_off_the_app_port() {
     assert!(before.contains("albedo_build_info{version="), "{before}");
     let pool_size = sample(&before, "albedo_engine_pool_size").expect("serve runs a QuickJS pool");
     assert!(pool_size >= 1.0, "{before}");
-    assert_eq!(sample(&before, "albedo_engine_pool_live"), Some(pool_size));
+    // T-0077 · `serve` boots one warm engine and grows under load; size is the
+    // ceiling (the core count), not what an idle server holds.
+    assert_eq!(
+        sample(&before, "albedo_engine_pool_live"),
+        Some(1.0),
+        "an idle server should hold one engine, not one per core: {before}"
+    );
+    for counter in [
+        "albedo_engine_spawned_total",
+        "albedo_engine_idle_retired_total",
+        "albedo_engine_lost_total",
+    ] {
+        assert!(
+            sample(&before, counter).is_some(),
+            "{counter} missing: {before}"
+        );
+    }
     let ok_before = sample(
         &before,
         "albedo_http_requests_total{method=\"GET\",code=\"200\"}",

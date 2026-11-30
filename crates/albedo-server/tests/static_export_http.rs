@@ -367,7 +367,7 @@ fn the_scaffold_is_refused_by_name_and_nothing_is_written() {
         "static export refused",
         "forge: declares collection(s) `guestbook`, `messages`",
         "auth: declares provider(s) `password`",
-        "/guestbook: declares action(s) `sign_guestbook`",
+        "/guestbook: uses action(s) `sign_guestbook`",
         "/room/[id]: a dynamic segment",
         "/: needs the server's live lane (islands: `Counter`",
         "nothing was written",
@@ -385,12 +385,12 @@ fn the_scaffold_is_refused_by_name_and_nothing_is_written() {
     );
 }
 
-/// A form the manifest cannot see — a Tier-A route posting to an action
-/// declared in another module, so the route itself declares none — is found in
-/// the page `serve` renders, and refuses that route while the export already on
-/// disk is left exactly as it was.
+/// A Tier-A route that declares no action but posts a form to one declared in
+/// another module. The route walk attributes the form's action to the page
+/// (T-0075), so the refusal names the action and its endpoint, and the export
+/// already on disk is left exactly as it was.
 #[test]
-fn a_form_only_the_rendered_page_shows_refuses_its_route_and_keeps_the_last_export() {
+fn a_form_bound_to_another_modules_action_refuses_its_route_and_keeps_the_last_export() {
     let (home, _work, app) = scaffold();
     make_static(&app);
     run_ok(
@@ -427,7 +427,7 @@ fn a_form_only_the_rendered_page_shows_refuses_its_route_and_keeps_the_last_expo
         "a page with a form must refuse:\n{printed}"
     );
     assert!(
-        printed.contains("/about: carries a form bound to an action"),
+        printed.contains("/about: uses action(s) `subscribe`"),
         "{printed}"
     );
     assert!(

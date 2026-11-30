@@ -1880,7 +1880,9 @@ fn prop_key(key: &PropName) -> Option<String> {
 fn string_literal(expr: &Expr) -> Option<String> {
     match unwrap(expr) {
         Expr::Lit(Lit::Str(text)) => Some(text.value.to_string()),
-        Expr::Tpl(tpl) if tpl.exprs.is_empty() && tpl.quasis.len() == 1 => tpl.quasis[0]
+        Expr::Tpl(tpl) if tpl.exprs.is_empty() && tpl.quasis.len() == 1 => tpl
+            .quasis
+            .first()?
             .cooked
             .as_ref()
             .map(std::string::ToString::to_string),
@@ -1966,8 +1968,10 @@ impl<'s> Node<'s> {
 /// of a block) → the target identifier and the right-hand side.
 fn fold_assignment<'s>(cons: &'s Stmt, handle: &Id) -> Option<(&'s Ident, &'s Expr)> {
     let stmt = match cons {
-        Stmt::Block(block) if block.stmts.len() == 1 => &block.stmts[0],
-        Stmt::Block(_) => return None,
+        Stmt::Block(block) => match block.stmts.as_slice() {
+            [stmt] => stmt,
+            _ => return None,
+        },
         other => other,
     };
     let Stmt::Expr(expr) = stmt else {
@@ -2227,7 +2231,9 @@ impl Pass<'_> {
     /// Every `let/const/var q = <chain>` among `nodes`, with the statements that
     /// follow it (Design 2).
     fn scan_block(&mut self, nodes: &[Node<'_>]) {
-        for (index, node) in nodes.iter().enumerate() {
+        let mut rest = nodes;
+        while let Some((node, after)) = rest.split_first() {
+            rest = after;
             let Some(var) = node.var_decl() else {
                 continue;
             };
@@ -2236,7 +2242,7 @@ impl Pass<'_> {
                     continue;
                 };
                 if let Some((root, steps)) = self.chain(init) {
-                    self.classify_handle(&binding.id, root, steps, init, &nodes[index + 1..]);
+                    self.classify_handle(&binding.id, root, steps, init, after);
                 }
             }
         }
@@ -2297,10 +2303,15 @@ impl Pass<'_> {
                             ));
                             break;
                         }
-                        let one_column = steps.len() == 1
-                            && steps[0].name == "where"
-                            && steps[0].args.len() == 1
-                            && matches!(unwrap(&steps[0].args[0].expr), Expr::Object(obj) if obj.props.len() == 1);
+                        let one_column = match steps.as_slice() {
+                            [step] if step.name == "where" => match step.args {
+                                [arg] => {
+                                    matches!(unwrap(&arg.expr), Expr::Object(obj) if obj.props.len() == 1)
+                                }
+                                _ => false,
+                            },
+                            _ => false,
+                        };
                         if !one_column {
                             refused = Some(refuse(
                                 unwrap(rhs).span(),
@@ -2560,6 +2571,10 @@ impl Pass<'_> {
     }
 
     /// The call one segment becomes (see [`rewrite_source`]).
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "Build creates parameter/source ranges together; canonicalization preserves their slot counts and optional indices"
+    )]
     fn emit(
         &self,
         segment: &Segment<'_>,
@@ -2723,8 +2738,10 @@ impl Pass<'_> {
             // derivation, with its own messages; only its argument values are
             // walked here.
             self.out.legacy += 1;
-            if let Expr::Object(obj) = unwrap(&steps[0].args[0].expr) {
-                obj.visit_with(self);
+            if let Some(arg) = steps.first().and_then(|step| step.args.first()) {
+                if let Expr::Object(obj) = unwrap(&arg.expr) {
+                    obj.visit_with(self);
+                }
             }
         } else {
             let span = arg.span();

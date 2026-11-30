@@ -478,7 +478,9 @@ impl QueryDescriptor {
             .map_or(0, |m| m as usize + 1);
         let mut slot_map = vec![u16::MAX; max_authored];
         for (canonical, authored) in authored_params.iter().enumerate() {
-            slot_map[*authored as usize] = canonical as u16;
+            if let Some(slot) = slot_map.get_mut(*authored as usize) {
+                *slot = canonical as u16;
+            }
         }
         let max_optional = authored_optional
             .iter()
@@ -487,15 +489,21 @@ impl QueryDescriptor {
             .map_or(0, |m| m as usize + 1);
         let mut optional_map = vec![u8::MAX; max_optional];
         for (canonical, authored) in authored_optional.iter().enumerate() {
-            optional_map[*authored as usize] = canonical as u8;
+            if let Some(slot) = optional_map.get_mut(*authored as usize) {
+                *slot = canonical as u8;
+            }
         }
 
         let renumber = |term: &mut Term| {
             for param in term.op.params_mut() {
-                *param = slot_map[*param as usize];
+                if let Some(&canonical) = slot_map.get(*param as usize) {
+                    *param = canonical;
+                }
             }
             if let Some(slot) = term.optional_slot.as_mut() {
-                *slot = optional_map[*slot as usize];
+                if let Some(&canonical) = optional_map.get(*slot as usize) {
+                    *slot = canonical;
+                }
             }
         };
         for term in &mut self.terms {
@@ -505,7 +513,9 @@ impl QueryDescriptor {
             renumber(term);
         }
         if let Shape::Get { param } = &mut self.shape {
-            *param = slot_map[*param as usize];
+            if let Some(&canonical) = slot_map.get(*param as usize) {
+                *param = canonical;
+            }
         }
 
         let json = serde_json::to_string(&self).unwrap_or_default();

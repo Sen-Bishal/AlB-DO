@@ -467,11 +467,15 @@ impl FourLaneRuntimePipeline {
         if self.prev_source_hashes.len() != new_hashes.len() {
             self.prev_source_hashes.resize(new_hashes.len(), 0);
         }
-        let old_lane_slice = &self.prev_source_hashes[start..end];
-        let new_lane_slice = &new_hashes[start..end];
+        let (Some(old_lane_slice), Some(new_lane_slice)) = (
+            self.prev_source_hashes.get_mut(start..end),
+            new_hashes.get(start..end),
+        ) else {
+            return 0;
+        };
         let mismatches =
             hash_diff_into_bitmap_at(old_lane_slice, new_lane_slice, &self.dirty_bitmap, start);
-        self.prev_source_hashes[start..end].copy_from_slice(new_lane_slice);
+        old_lane_slice.copy_from_slice(new_lane_slice);
         mismatches
     }
 

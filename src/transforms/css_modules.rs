@@ -55,9 +55,7 @@ pub fn scope_module_css(module_id: &str, css_source: &str) -> ScopedCssModule {
     let mut depth = 0i32;
     let mut in_string: Option<u8> = None;
 
-    while i < bytes.len() {
-        let ch = bytes[i];
-
+    while let Some(&ch) = bytes.get(i) {
         if let Some(quote) = in_string {
             scoped_css.push(ch as char);
             if ch == quote && bytes.get(i.saturating_sub(1)).copied() != Some(b'\\') {
@@ -136,23 +134,19 @@ fn derive_hash_suffix(module_id: &str) -> String {
     hex[..HASH_LEN].to_string()
 }
 
-const fn find_comment_end(bytes: &[u8], start: usize) -> usize {
-    let mut i = start;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-            return i + 2;
-        }
-        i += 1;
-    }
-    bytes.len()
+fn find_comment_end(bytes: &[u8], start: usize) -> usize {
+    bytes
+        .get(start..)
+        .and_then(|tail| tail.windows(2).position(|pair| pair == b"*/"))
+        .map_or(bytes.len(), |offset| start + offset + 2)
 }
 
 fn read_identifier(bytes: &[u8], start: usize) -> (String, usize) {
     let mut end = start;
-    while end < bytes.len() && is_ident_continue(bytes[end]) {
+    while bytes.get(end).is_some_and(|&byte| is_ident_continue(byte)) {
         end += 1;
     }
-    let name = String::from_utf8_lossy(&bytes[start..end]).to_string();
+    let name = String::from_utf8_lossy(bytes.get(start..end).unwrap_or_default()).to_string();
     (name, end)
 }
 

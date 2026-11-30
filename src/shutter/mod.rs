@@ -273,6 +273,10 @@ pub struct Limits {
 }
 
 impl Default for Limits {
+    #[allow(
+        clippy::expect_used,
+        reason = "literal default quotas have nonzero rates and bursts and representable positive periods"
+    )]
     fn default() -> Self {
         let minute = Duration::from_secs(60);
         Self {
@@ -783,6 +787,10 @@ impl Shutter {
 
     /// Run `f` against the cell for `key`, returning its result and whether the
     /// cell was a shared overflow one.
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "Key::slot masks with OVERFLOW_CELLS - 1; overflow has exactly OVERFLOW_CELLS entries"
+    )]
     fn with_cell<R>(&self, key: &Key, f: impl FnOnce(&Cell) -> R) -> (R, bool) {
         if let Some(cell) = self.inner.exact.get(key) {
             return (f(cell.value()), false);

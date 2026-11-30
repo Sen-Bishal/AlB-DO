@@ -524,7 +524,22 @@ pub struct CompiledProject {
     /// reconciliation. An action stays out of this set unless *some* form for it
     /// is `in_list`, so an ordinary singleton form keeps its error spans.
     list_repeated_actions: std::collections::HashSet<u32>,
+    /// T-0064 · for each module that owns a handler, every project module its
+    /// relative imports reach, **dependencies first**, with source — what the
+    /// `QuickJS` action path loads before seeding those imports into the
+    /// handler's scope. Graphed once here because finding a module's imports
+    /// is a parse, and an action is a request.
+    action_import_graphs: HashMap<String, Vec<(String, String)>>,
+    /// T-0069 · for each module that owns a handler and declares top-level
+    /// functions: the key it loads under in the action engine, its source with
+    /// one statement appended that publishes those functions, and their names.
+    /// See [`action_scope_sources`].
+    action_scopes: HashMap<String, ActionScope>,
 }
+
+/// T-0069 · a handler module prepared so its own top-level functions can be
+/// handed to the handler body: `(engine key, augmented source, function names)`.
+type ActionScope = (String, String, Vec<String>);
 
 impl CompiledProject {
     /// Load a project from a directory, parse every component, and
@@ -791,6 +806,9 @@ impl CompiledProject {
             }
         }
 
+        let action_import_graphs = action_import_graphs(&project, &handlers);
+        let action_scopes = action_scope_sources(&project, &handlers);
+
         Ok(Self {
             project,
             components,
@@ -802,6 +820,8 @@ impl CompiledProject {
             deferred_module_loads,
             action_form_fields,
             list_repeated_actions,
+            action_import_graphs,
+            action_scopes,
         })
     }
 
@@ -902,6 +922,8 @@ impl CompiledProject {
         self.action_declarations = rebuilt.action_declarations;
         self.css_modules = rebuilt.css_modules;
         self.npm_bundles = rebuilt.npm_bundles;
+        self.action_import_graphs = rebuilt.action_import_graphs;
+        self.action_scopes = rebuilt.action_scopes;
         Ok(report)
     }
 
@@ -2226,6 +2248,89 @@ impl CompiledProject {
                 }
             }
 
+            // T-0064 · imports from the app's own modules. The render path's
+            // evaluator has always resolved these; the action path did not, so
+            // `import { clamp } from "./lib"` rendered and then threw
+            // `clamp is not defined` when the handler ran. Load the graph (each
+            // load is memoised by source hash per engine, so this is a map
+            // lookup after the first action), then seed each binding from the
+            // module's exports object — a plain object, so a named import is a
+            // property read even when the module also has a default export.
+            if let Some(graph) = self.action_import_graphs.get(&handler.module_spec) {
+                for (spec, source) in graph {
+                    engine
+                        .load_module(spec, source)
+                        .map_err(|err| anyhow!("failed to load '{spec}' for an action: {err}"))?;
+                }
+                let mut relative: Vec<(&String, &crate::runtime::eval::ImportBinding)> = module
+                    .imports
+                    .iter()
+                    .filter(|(_, binding)| binding.source.starts_with('.'))
+                    .collect();
+                relative.sort_by(|a, b| a.0.cmp(b.0));
+                for (local, binding) in relative {
+                    if owned.contains(local.as_str()) {
+                        continue;
+                    }
+                    let Some(target) = self
+                        .project
+                        .resolve_project_import(&handler.module_spec, &binding.source)
+                    else {
+                        continue;
+                    };
+                    if !seeded.insert(local.as_str()) {
+                        continue;
+                    }
+                    let target_literal = serde_json::to_string(&target)
+                        .map_err(|err| anyhow!("failed to encode module spec: {err}"))?;
+                    let name_literal = serde_json::to_string(&binding.export_name)
+                        .map_err(|err| anyhow!("failed to encode import name: {err}"))?;
+                    raw_bindings.push((
+                        local.clone(),
+                        format!(
+                            "(function(){{try{{return globalThis.__ALBEDO_MODULES[{target_literal}][{name_literal}];}}catch(__e){{return null;}}}})()"
+                        ),
+                    ));
+                }
+            }
+
+            // T-0069 · functions declared in the handler's own module. Only the
+            // ones the body names are seeded, and the module is loaded (once per
+            // engine, memoised by source hash) only when there is one: most
+            // handlers never pay for it. The module's own imports resolve as
+            // they do when it renders — its graph was loaded just above.
+            if let Some((key, source, names)) = self.action_scopes.get(&handler.module_spec) {
+                let wanted: Vec<&String> = names
+                    .iter()
+                    .filter(|name| {
+                        !owned.contains(name.as_str())
+                            && !seeded.contains(name.as_str())
+                            && mentions_identifier(&body_src, name)
+                    })
+                    .collect();
+                if !wanted.is_empty() {
+                    engine.load_module(key, source).map_err(|err| {
+                        anyhow!(
+                            "failed to load '{}' for its action's own functions: {err}",
+                            handler.module_spec
+                        )
+                    })?;
+                    let spec_literal = serde_json::to_string(&handler.module_spec)
+                        .map_err(|err| anyhow!("failed to encode module spec: {err}"))?;
+                    for name in wanted {
+                        seeded.insert(name.as_str());
+                        let name_literal = serde_json::to_string(name)
+                            .map_err(|err| anyhow!("failed to encode function name: {err}"))?;
+                        raw_bindings.push((
+                            name.clone(),
+                            format!(
+                                "(function(){{try{{return globalThis.__ALBEDO_ACTION_SCOPE[{spec_literal}][{name_literal}];}}catch(__e){{return null;}}}})()"
+                            ),
+                        ));
+                    }
+                }
+            }
+
             // Module-level constants, source order preserved so a later const
             // can read an earlier one (and the npm imports above).
             for (name, expr) in &module.module_constants {
@@ -2760,6 +2865,139 @@ fn emit_module_js(items: Vec<ModuleItem>) -> Result<String> {
             .map_err(|err| anyhow!("failed to codegen handler body: {err}"))?;
     }
     String::from_utf8(buf).map_err(|err| anyhow!("handler codegen produced invalid UTF-8: {err}"))
+}
+
+/// T-0064 · per handler module, the project modules its relative imports reach,
+/// dependencies first and each once — see `CompiledProject::action_import_graphs`.
+///
+/// A relative import that resolves to nothing, or a graph that cannot be walked,
+/// is left out rather than failing the wrap: rendering that module already
+/// refuses it with a better message, and the handler then meets the
+/// `ReferenceError` it would have met anyway.
+fn action_import_graphs(
+    project: &ComponentProject,
+    handlers: &HashMap<u32, ResolvedHandler>,
+) -> HashMap<String, Vec<(String, String)>> {
+    let mut specs: Vec<&str> = handlers.values().map(|h| h.module_spec.as_str()).collect();
+    specs.sort_unstable();
+    specs.dedup();
+
+    let mut out = HashMap::new();
+    for spec in specs {
+        let Some(module) = project.modules().get(spec) else {
+            continue;
+        };
+        let mut sources: Vec<&str> = module
+            .imports
+            .values()
+            .map(|binding| binding.source.as_str())
+            .filter(|source| source.starts_with('.'))
+            .collect();
+        sources.sort_unstable();
+        sources.dedup();
+
+        let mut graph: Vec<(String, String)> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for source in sources {
+            let Some(target) = project.resolve_project_import(spec, source) else {
+                continue;
+            };
+            let Ok(order) = crate::middleware::declare::project_module_graph(project, &target)
+            else {
+                continue;
+            };
+            for (dep, code) in order {
+                if seen.insert(dep.clone()) {
+                    graph.push((dep, code));
+                }
+            }
+        }
+        if !graph.is_empty() {
+            out.insert(spec.to_string(), graph);
+        }
+    }
+    out
+}
+
+/// T-0069 · per handler module with top-level functions, the source the action
+/// engine loads to reach them: the module as written, plus one statement that
+/// publishes each function on `globalThis.__ALBEDO_ACTION_SCOPE[spec]`.
+///
+/// Appended rather than exported because a name the module already exports
+/// would make a second `export` a `SyntaxError`, and a function that is not
+/// exported is exactly the case this exists for. `typeof` guards each entry so
+/// a name the compiler recorded but the emitted script lost becomes
+/// `undefined`, not a `ReferenceError` that fails the whole load.
+fn action_scope_sources(
+    project: &ComponentProject,
+    handlers: &HashMap<u32, ResolvedHandler>,
+) -> HashMap<String, ActionScope> {
+    let mut specs: Vec<&str> = handlers.values().map(|h| h.module_spec.as_str()).collect();
+    specs.sort_unstable();
+    specs.dedup();
+
+    let mut out = HashMap::new();
+    for spec in specs {
+        let Some(module) = project.modules().get(spec) else {
+            continue;
+        };
+        let mut names: Vec<String> = module
+            .functions
+            .keys()
+            .filter(|name| !name.starts_with("__default") && is_js_identifier(name))
+            .cloned()
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        names.sort_unstable();
+        let Some(source) = project.module_source(spec) else {
+            continue;
+        };
+        let Ok(spec_literal) = serde_json::to_string(spec) else {
+            continue;
+        };
+        let entries = names
+            .iter()
+            .map(|name| format!("{name}: typeof {name} === \"function\" ? {name} : undefined"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let augmented = format!(
+            "{source}\n;(globalThis.__ALBEDO_ACTION_SCOPE = globalThis.__ALBEDO_ACTION_SCOPE || {{}})[{spec_literal}] = {{ {entries} }};\n"
+        );
+        // The key keeps the file's extension last: the engine picks the parser
+        // (TS, TSX, JS) from it, and a `#suffix` would turn a `.tsx` into JS.
+        // Same directory, so the module's relative imports resolve unchanged.
+        let key = match spec.rfind('.') {
+            Some(dot) if !spec[dot..].contains('/') => {
+                format!("{}.__action_scope{}", &spec[..dot], &spec[dot..])
+            }
+            _ => format!("{spec}.__action_scope"),
+        };
+        out.insert(spec.to_string(), (key, augmented, names));
+    }
+    out
+}
+
+fn is_js_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Whether `source` mentions `name` as a whole identifier — a cheap pre-check
+/// that decides whether a module's own functions need loading for this body. A
+/// false positive (the word in a string) only loads the module; it never seeds
+/// a wrong value.
+fn mentions_identifier(source: &str, name: &str) -> bool {
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    source.match_indices(name).any(|(at, _)| {
+        let before = source[..at].chars().next_back();
+        let after = source[at + name.len()..].chars().next();
+        !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+    })
 }
 
 /// Codegen a single expression to JS source with no trailing terminator, so it

@@ -1090,10 +1090,12 @@ impl VisitMut for TopicArgRewriter {
             return;
         }
         if let Some(folded) = self.folded_arg(call, &binding) {
-            call.args[0] = ExprOrSpread {
-                spread: None,
-                expr: Box::new(folded),
-            };
+            if let Some(first) = call.args.first_mut() {
+                *first = ExprOrSpread {
+                    spread: None,
+                    expr: Box::new(folded),
+                };
+            }
         }
     }
 }

@@ -100,7 +100,7 @@ pub fn is_absolute_on_any_platform(path: &str) -> bool {
     let normalized = path.replace('\\', "/");
     let bytes = normalized.as_bytes();
     normalized.starts_with('/')
-        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || matches!(bytes, [drive, b':', ..] if drive.is_ascii_alphabetic())
         || Path::new(normalized.as_str()).is_absolute()
 }
 

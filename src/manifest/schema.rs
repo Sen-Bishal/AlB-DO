@@ -278,6 +278,18 @@ pub struct RouteManifest {
     /// produced by intermediate builds round-trip cleanly.
     #[serde(default)]
     pub action_ids: Vec<RouteActionEntry>,
+    /// T-0075 · the inline event handlers (`onClick={…}`) of every component
+    /// this route renders, by proxy id.
+    ///
+    /// Kept apart from `action_ids` because the two are gated by different
+    /// rules. A named action is one endpoint, so it must have one gate: pages
+    /// that render it under different gates are refused at build. An inline
+    /// handler is part of the element it is bound to, so it is exactly as open
+    /// as the most open page that renders that element — gated unless a public
+    /// page renders it. Skipped when empty, so a route with no handlers writes
+    /// the manifest it wrote before this field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handler_ids: Vec<RouteActionEntry>,
     /// Phase P · ordered layout chain (outermost → leaf) for this
     /// route. Each entry is a component name resolved through
     /// `discover_routes::DiscoveredRoute.layout_chain`. Render-side
@@ -744,6 +756,32 @@ impl RouteAuth {
     #[must_use]
     pub const fn allows_anonymous(&self) -> bool {
         matches!(self, Self::Public)
+    }
+
+    /// T-0075 · the gate that admits exactly the callers **any** of `gates`
+    /// admits: how open an element is when several pages render it. `Public`
+    /// when any page is public, or when there are none — an element no page
+    /// renders has no page to borrow a gate from.
+    #[must_use]
+    pub fn loosest<'a>(gates: impl IntoIterator<Item = &'a Self>) -> Self {
+        let mut roles: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut signed_in = false;
+        let mut any = false;
+        for gate in gates {
+            any = true;
+            match gate {
+                Self::Public => return Self::Public,
+                Self::Required => signed_in = true,
+                Self::Roles(held) => roles.extend(held.iter().cloned()),
+            }
+        }
+        if !any {
+            Self::Public
+        } else if signed_in {
+            Self::Required
+        } else {
+            Self::Roles(roles.into_iter().collect())
+        }
     }
 
     /// **The rule every door applies.** `roles` is `None` for an anonymous

@@ -93,7 +93,12 @@ pub enum AuthScope {
 }
 
 /// The credential a source presents.
+///
+/// Unknown keys are refused: a guessed spelling that parsed and attached
+/// nothing would send every call unauthenticated, and the mistake would only
+/// show as the upstream's 401 at runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct AuthDecl {
     /// Name of the environment variable holding a bearer token. **Preferred**:
     /// it keeps the secret out of a file that is usually committed.
@@ -104,9 +109,26 @@ pub struct AuthDecl {
     /// version control.
     #[serde(default)]
     pub bearer: Option<String>,
+    /// HTTP Basic (RFC 7617) from two environment variables — the user (an API
+    /// key id) and the password (its secret). Razorpay's API is the case that
+    /// asked for it. There is no literal form: a password in the config file is
+    /// the failure this block exists to prevent.
+    #[serde(default, rename = "basicEnv", alias = "basic_env")]
+    pub basic_env: Option<BasicEnvDecl>,
     /// Who the response may be shared with. No default; see [`AuthScope`].
     #[serde(default)]
     pub scope: Option<AuthScope>,
+}
+
+/// `auth: { basicEnv: { user: "KEY_ID", password: "KEY_SECRET" } }` — the names
+/// of the two environment variables, never their values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BasicEnvDecl {
+    /// Variable holding the user part (an API key id).
+    pub user: String,
+    /// Variable holding the password part (the key's secret).
+    pub password: String,
 }
 
 /// One route on a source.
@@ -237,11 +259,27 @@ pub enum SourceSchemaError {
         /// Source name.
         source: String,
     },
-    /// `bearerEnv` named a variable that is not set.
+    /// `bearerEnv` or `basicEnv` named a variable that is not set.
     MissingEnv {
         /// Source name.
         source: String,
         /// The variable name.
+        variable: String,
+    },
+    /// More than one of `bearerEnv`, `bearer`, `basicEnv` on one source: which
+    /// one the server would send is not something to guess.
+    ConflictingAuth {
+        /// Source name.
+        source: String,
+        /// The keys that were both present, in declaration-doc order.
+        keys: (&'static str, &'static str),
+    },
+    /// The `basicEnv` user resolved to a value containing `:`, which RFC 7617
+    /// forbids — the receiver would split it in the wrong place.
+    BasicUserHasColon {
+        /// Source name.
+        source: String,
+        /// The variable that held it.
         variable: String,
     },
 }
@@ -326,8 +364,21 @@ impl std::fmt::Display for SourceSchemaError {
             ),
             Self::MissingEnv { source, variable } => write!(
                 f,
-                "source `{source}`: `bearerEnv` names `{variable}`, which is not set in the \
-                 environment"
+                "source `{source}`: `auth` (`bearerEnv` or `basicEnv`) names `{variable}`, \
+                 which is not set in the environment"
+            ),
+            Self::ConflictingAuth {
+                source,
+                keys: (a, b),
+            } => write!(
+                f,
+                "source `{source}`: `auth` declares both `{a}` and `{b}` — keep one. A source \
+                 sends exactly one credential"
+            ),
+            Self::BasicUserHasColon { source, variable } => write!(
+                f,
+                "source `{source}`: `basicEnv.user` (`{variable}`) contains `:`, which HTTP \
+                 Basic cannot carry — the server would split it in the wrong place"
             ),
         }
     }
@@ -811,16 +862,47 @@ where
         Some(AuthScope::App) => {}
     }
 
-    let token = if let Some(variable) = &auth.bearer_env {
-        Some(env(variable).ok_or_else(|| SourceSchemaError::MissingEnv {
+    let present: Vec<&'static str> = [
+        ("bearerEnv", auth.bearer_env.is_some()),
+        ("bearer", auth.bearer.is_some()),
+        ("basicEnv", auth.basic_env.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(key, set)| set.then_some(key))
+    .collect();
+    if let [a, b, ..] = present.as_slice() {
+        return Err(SourceSchemaError::ConflictingAuth {
+            source: source.to_string(),
+            keys: (a, b),
+        });
+    }
+
+    let read = |variable: &String| {
+        env(variable).ok_or_else(|| SourceSchemaError::MissingEnv {
             source: source.to_string(),
             variable: variable.clone(),
-        })?)
-    } else {
-        auth.bearer.clone()
+        })
     };
 
-    let header = token.map(|token| ("authorization".to_string(), format!("Bearer {token}")));
+    let value = if let Some(variable) = &auth.bearer_env {
+        Some(format!("Bearer {}", read(variable)?))
+    } else if let Some(basic) = &auth.basic_env {
+        let user = read(&basic.user)?;
+        let password = read(&basic.password)?;
+        if user.contains(':') {
+            return Err(SourceSchemaError::BasicUserHasColon {
+                source: source.to_string(),
+                variable: basic.user.clone(),
+            });
+        }
+        use base64::Engine as _;
+        let pair = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+        Some(format!("Basic {pair}"))
+    } else {
+        auth.bearer.as_ref().map(|token| format!("Bearer {token}"))
+    };
+
+    let header = value.map(|value| ("authorization".to_string(), value));
     Ok((CacheScope::App, header))
 }
 
@@ -1144,6 +1226,7 @@ mod tests {
         decl.auth = Some(AuthDecl {
             bearer: Some("t".to_string()),
             bearer_env: None,
+            basic_env: None,
             scope: None,
         });
         assert!(matches!(
@@ -1158,6 +1241,7 @@ mod tests {
         decl.auth = Some(AuthDecl {
             bearer: Some("t".to_string()),
             bearer_env: None,
+            basic_env: None,
             scope: Some(AuthScope::User),
         });
         let err = registry(&[("api", decl)]).expect_err("must refuse");
@@ -1178,6 +1262,7 @@ mod tests {
         decl.auth = Some(AuthDecl {
             bearer: None,
             bearer_env: Some("TOKEN".to_string()),
+            basic_env: None,
             scope: Some(AuthScope::App),
         });
         let map: BTreeMap<String, SourceDecl> = [("api".to_string(), decl)].into_iter().collect();
@@ -1205,6 +1290,7 @@ mod tests {
         decl.auth = Some(AuthDecl {
             bearer: Some("super-secret".to_string()),
             bearer_env: None,
+            basic_env: None,
             scope: Some(AuthScope::App),
         });
         let registry = registry(&[("api", decl)]).expect("lowers");
@@ -1223,6 +1309,7 @@ mod tests {
         decl.auth = Some(AuthDecl {
             bearer: None,
             bearer_env: Some("ABSENT".to_string()),
+            basic_env: None,
             scope: Some(AuthScope::App),
         });
         assert!(matches!(
@@ -1337,6 +1424,7 @@ mod tests {
             auth: Some(AuthDecl {
                 bearer: None,
                 bearer_env: Some("PAY_KEY".to_string()),
+                basic_env: None,
                 scope: None,
             }),
             headers: BTreeMap::from([("pay-version".to_string(), "7".to_string())]),
@@ -1368,6 +1456,7 @@ mod tests {
         decl.auth = Some(AuthDecl {
             bearer: Some("t".to_string()),
             bearer_env: None,
+            basic_env: None,
             scope: None,
         });
         assert!(matches!(
@@ -1385,6 +1474,7 @@ mod tests {
         decl.auth = Some(AuthDecl {
             bearer: Some("t".to_string()),
             bearer_env: None,
+            basic_env: None,
             scope: None,
         });
         let registry = registry(&[("x", decl)]).expect("lowers");
@@ -1419,6 +1509,108 @@ mod tests {
         );
     }
 
+    /// T-0061 — Razorpay (and most payment APIs) authenticate with HTTP Basic
+    /// `key_id:key_secret`. Parsed from the author's spelling, not a struct
+    /// literal, so the camelCase key is what is proven.
+    fn basic_source(auth: serde_json::Value) -> Result<SourceDecl, serde_json::Error> {
+        serde_json::from_value(serde_json::json!({
+            "base": "https://api.razorpay.test",
+            "auth": auth,
+        }))
+    }
+
+    fn rzp_env(name: &str) -> Option<String> {
+        match name {
+            "RZP_ID" => Some("rzp_test_1".to_string()),
+            "RZP_SECRET" => Some("s3cret".to_string()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn basic_env_becomes_a_basic_authorization_header() {
+        let decl = basic_source(serde_json::json!({
+            "basicEnv": { "user": "RZP_ID", "password": "RZP_SECRET" }
+        }))
+        .expect("parses");
+        let map = BTreeMap::from([("razorpay".to_string(), decl)]);
+        let registry = SourceRegistry::from_declarations(&map, rzp_env).expect("lowers");
+        let url = Url::parse("https://api.razorpay.test/v1/subscriptions").unwrap();
+        let credential = registry.credentials().for_url(&url).expect("covered");
+        // base64("rzp_test_1:s3cret"), RFC 7617.
+        assert_eq!(
+            credential.headers,
+            vec![(
+                "authorization".to_string(),
+                "Basic cnpwX3Rlc3RfMTpzM2NyZXQ=".to_string()
+            )]
+        );
+        assert!(registry
+            .credentials()
+            .for_url(&Url::parse("https://elsewhere.test/v1/subscriptions").unwrap())
+            .is_none());
+    }
+
+    #[test]
+    fn basic_env_with_an_unset_variable_names_that_variable() {
+        let decl = basic_source(serde_json::json!({
+            "basicEnv": { "user": "RZP_ID", "password": "RZP_ABSENT" }
+        }))
+        .expect("parses");
+        let map = BTreeMap::from([("razorpay".to_string(), decl)]);
+        let err = SourceRegistry::from_declarations(&map, rzp_env).expect_err("must refuse");
+        assert!(
+            matches!(&err, SourceSchemaError::MissingEnv { variable, .. } if variable == "RZP_ABSENT"),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("basicEnv"), "{err}");
+    }
+
+    #[test]
+    fn two_credentials_on_one_source_are_refused() {
+        let decl = basic_source(serde_json::json!({
+            "bearerEnv": "RZP_SECRET",
+            "basicEnv": { "user": "RZP_ID", "password": "RZP_SECRET" }
+        }))
+        .expect("parses");
+        let map = BTreeMap::from([("razorpay".to_string(), decl)]);
+        let err = SourceRegistry::from_declarations(&map, rzp_env).expect_err("must refuse");
+        let text = err.to_string();
+        assert!(
+            text.contains("bearerEnv") && text.contains("basicEnv"),
+            "the error names both keys: {text}"
+        );
+    }
+
+    #[test]
+    fn a_basic_user_with_a_colon_is_refused() {
+        let decl = basic_source(serde_json::json!({
+            "basicEnv": { "user": "RZP_ID", "password": "RZP_SECRET" }
+        }))
+        .expect("parses");
+        let map = BTreeMap::from([("razorpay".to_string(), decl)]);
+        let colon = |name: &str| match name {
+            "RZP_ID" => Some("a:b".to_string()),
+            other => rzp_env(other),
+        };
+        assert!(SourceRegistry::from_declarations(&map, colon).is_err());
+    }
+
+    #[test]
+    fn an_unknown_key_inside_auth_is_refused() {
+        // Before T-0061 this parsed and attached nothing: every call went out
+        // unauthenticated and the upstream answered 401 at runtime.
+        for auth in [
+            serde_json::json!({ "basicenv": { "user": "A", "password": "B" } }),
+            serde_json::json!({ "bearerEnv": "A", "token": "y" }),
+            serde_json::json!({ "basicEnv": { "user": "A", "password": "B", "realm": "x" } }),
+        ] {
+            assert!(basic_source(auth.clone()).is_err(), "must refuse {auth}");
+        }
+        // The snake_case alias keeps working.
+        assert!(basic_source(serde_json::json!({ "bearer_env": "A" })).is_ok());
+    }
+
     #[test]
     fn a_source_without_auth_or_headers_attaches_nothing() {
         let registry = registry(&[("open", source("https://open.test", &[]))]).expect("lowers");
@@ -1433,6 +1625,7 @@ mod tests {
             decl.auth = Some(AuthDecl {
                 bearer: Some(token.to_string()),
                 bearer_env: None,
+                basic_env: None,
                 scope: None,
             });
             decl

@@ -1,12 +1,12 @@
 use crate::effects::EffectProfile;
 use crate::types::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 use swc_common::SourceMap;
 use swc_ecma_ast::*;
 use swc_ecma_parser::{EsSyntax, Parser, StringInput, Syntax, TsSyntax};
-use swc_ecma_visit::{Visit, VisitWith};
+use swc_ecma_visit::{Visit, VisitMutWith, VisitWith};
 
 pub struct ComponentParser {
     source_map: Rc<SourceMap>,
@@ -49,12 +49,29 @@ impl ComponentParser {
         let input = StringInput::from(&*source_file);
         let mut parser = Parser::new(syntax, input, None);
 
-        let module = parser
+        let mut module = parser
             .parse_module()
             .map_err(|e| CompilerError::AnalysisFailed(format!("Parse error: {e:?}")))?;
 
+        // T-0082 · mark every identifier with the scope it binds to, so a name
+        // counts as a reference to a module-level declaration only when it is
+        // one. `const Secret = "x"` inside a component shadows a sibling
+        // component `Secret`; read by spelling alone, it linked that sibling,
+        // and a public page that never rendered it gated its handlers (Codex,
+        // T-0082 verify). The marks are plain integers once assigned, so only
+        // this pass needs the `GLOBALS` scope.
+        let module_scope = swc_common::GLOBALS.set(&swc_common::Globals::new(), || {
+            let top_level = swc_common::Mark::new();
+            module.visit_mut_with(&mut swc_ecma_transforms_base::resolver(
+                swc_common::Mark::new(),
+                top_level,
+                matches!(syntax, Syntax::Typescript(_)),
+            ));
+            swc_common::SyntaxContext::empty().apply_mark(top_level)
+        });
+
         let source_hash = hash_source(source);
-        let mut visitor = ComponentVisitor::new(filename.to_string(), source_hash);
+        let mut visitor = ComponentVisitor::new(filename.to_string(), source_hash, module_scope);
         module.visit_with(&mut visitor);
 
         // A file that declared no component but exports something is a pure
@@ -69,6 +86,10 @@ impl ComponentParser {
                 line_number: 0,
                 imports: visitor.current_imports.clone(),
                 import_sources: visitor.current_import_sources.clone(),
+                import_bindings: visitor.current_import_bindings.clone(),
+                export_bindings: visitor.current_export_bindings.clone(),
+                star_exports: visitor.current_star_exports.clone(),
+                references: Vec::new(),
                 estimated_size: 0,
                 is_default_export: false,
                 props: Vec::new(),
@@ -83,6 +104,24 @@ impl ComponentParser {
                 source_hash,
                 is_module_only: true,
             });
+        }
+
+        // Imports are module-scoped and hoisted, including declarations after
+        // a component. Every component must carry the complete load list.
+        for component in &mut visitor.components {
+            component.imports.clone_from(&visitor.current_imports);
+            component
+                .import_sources
+                .clone_from(&visitor.current_import_sources);
+            component
+                .import_bindings
+                .clone_from(&visitor.current_import_bindings);
+            component
+                .export_bindings
+                .clone_from(&visitor.current_export_bindings);
+            component
+                .star_exports
+                .clone_from(&visitor.current_star_exports);
         }
 
         Ok(visitor.components)
@@ -107,6 +146,120 @@ impl Default for ComponentParser {
     }
 }
 
+/// T-0082 · what an `import` binds, so a JSX child resolves to the exact
+/// component the import names rather than to whichever component its file
+/// happened to declare last.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportedName {
+    /// `import X from "…"`.
+    Default,
+    /// `import { X }` or `import { Y as X }` — the exported name, `Y`.
+    Named(String),
+    /// `import * as ui from "…"`, used as `<ui.Button />`.
+    Namespace,
+}
+
+/// T-0082 · one runtime import binding: the local name, the specifier and
+/// what it binds.
+///
+/// `imports` and `import_sources` keep the first two apart and lose the third,
+/// which is the pairing a precise dependency edge needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportEdge {
+    /// The name the file uses.
+    pub local: String,
+    /// The `from "…"` specifier.
+    pub source: String,
+    /// What it binds in the target module.
+    pub imported: ImportedName,
+}
+
+/// T-0082 · what one exported name is bound to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportTarget {
+    /// A binding of this file: `export { Liker as Vote }`,
+    /// `export { Liker as default }`.
+    Local(String),
+    /// A binding of another module, re-exported: `export { Liker as Vote }
+    /// from "./Panel"`, `export { default as Button } from "./Button"`,
+    /// `export * as kit from "./kit"` (a `Namespace`).
+    Imported {
+        /// The `from "…"` specifier.
+        source: String,
+        /// What it binds in that module.
+        imported: ImportedName,
+    },
+}
+
+/// T-0082 · one entry of a file's export table: every name the file exports
+/// explicitly, apart from its default export and its `export *` sources. An
+/// exported declaration has one under its own name (`export function Liker`,
+/// `export const format = …` → `Local`), so a name the table lacks is a name
+/// the file does not export. That is what lets an `export *` barrel stop at a
+/// helper exported as `Vote` instead of reaching past it to another source's
+/// private `Vote` (Codex, T-0082 verify round 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportEdge {
+    /// The name importers use; `default` for the default export.
+    pub exported: String,
+    /// What that name is bound to.
+    pub target: ExportTarget,
+}
+
+fn module_export_name(name: &ModuleExportName) -> String {
+    match name {
+        ModuleExportName::Ident(ident) => ident.sym.to_string(),
+        ModuleExportName::Str(text) => text.value.to_string(),
+    }
+}
+
+/// T-0082 · the runtime names an `export` declaration binds: `export function
+/// f`, `export class C`, `export const { a, b: [c] } = …`, `export enum E`.
+/// Types, ambient (`declare`) declarations and namespaces bind no value an
+/// import can render.
+fn exported_declaration_names(decl: &Decl) -> Vec<String> {
+    let mut names = Vec::new();
+    match decl {
+        Decl::Fn(func) if !func.declare => names.push(func.ident.sym.to_string()),
+        Decl::Class(class) if !class.declare => names.push(class.ident.sym.to_string()),
+        Decl::Var(var) if !var.declare => {
+            for declarator in &var.decls {
+                pattern_names(&declarator.name, &mut names);
+            }
+        }
+        Decl::TsEnum(ts_enum) if !ts_enum.declare => names.push(ts_enum.id.sym.to_string()),
+        _ => {}
+    }
+    names
+}
+
+/// The names a binding pattern binds, ignoring default-value expressions (an
+/// arrow there has parameters of its own).
+fn pattern_names(pattern: &Pat, names: &mut Vec<String>) {
+    match pattern {
+        Pat::Ident(ident) => names.push(ident.id.sym.to_string()),
+        Pat::Array(array) => {
+            for element in array.elems.iter().flatten() {
+                pattern_names(element, names);
+            }
+        }
+        Pat::Rest(rest) => pattern_names(&rest.arg, names),
+        Pat::Assign(assign) => pattern_names(&assign.left, names),
+        Pat::Object(object) => {
+            for prop in &object.props {
+                match prop {
+                    ObjectPatProp::KeyValue(pair) => pattern_names(&pair.value, names),
+                    ObjectPatProp::Assign(shorthand) => {
+                        names.push(shorthand.key.id.sym.to_string());
+                    }
+                    ObjectPatProp::Rest(rest) => pattern_names(&rest.arg, names),
+                }
+            }
+        }
+        Pat::Invalid(_) | Pat::Expr(_) => {}
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedComponent {
     pub name: String,
@@ -120,6 +273,18 @@ pub struct ParsedComponent {
     /// match any component (`import { getIssue } from "../content/essays"`).
     /// See `ProjectScanner::build_compiler`.
     pub import_sources: Vec<String>,
+    /// T-0082 · every runtime import of the file, with what it binds.
+    pub import_bindings: Vec<ImportEdge>,
+    /// T-0082 · the file's export table: aliases and re-exports. File-level,
+    /// like the imports.
+    pub export_bindings: Vec<ExportEdge>,
+    /// T-0082 · the specifiers of the file's `export * from "…"`.
+    pub star_exports: Vec<String>,
+    /// T-0082 · the capitalized names this component uses, sorted: every
+    /// `<Inner />` tag, every `Inner` in value position, and the members
+    /// (`ui.Button`) of either form. A superset of what it renders — see
+    /// [`ReferenceCollector`].
+    pub references: Vec<String>,
     pub estimated_size: usize,
     pub is_default_export: bool,
     pub props: Vec<String>,
@@ -166,19 +331,34 @@ struct ComponentVisitor {
     /// Parallel to `current_imports` but keyed by the module specifier
     /// (`from "..."`) rather than the bound name — see `import_sources`.
     current_import_sources: Vec<String>,
+    /// T-0082 · the same imports, paired with what each binds.
+    current_import_bindings: Vec<ImportEdge>,
+    /// T-0082 · the export table, and the `export *` specifiers.
+    current_export_bindings: Vec<ExportEdge>,
+    current_star_exports: Vec<String>,
     /// The file exported at least one binding (named, default, or `export {}`).
     /// Gates synthesis of a module-only node for component-less files.
     has_export: bool,
+    /// T-0082 · the syntax context the resolver gave module-level bindings.
+    module_scope: swc_common::SyntaxContext,
 }
 
 impl ComponentVisitor {
-    const fn new(file_path: String, source_hash: u64) -> Self {
+    const fn new(
+        file_path: String,
+        source_hash: u64,
+        module_scope: swc_common::SyntaxContext,
+    ) -> Self {
         Self {
             file_path,
+            module_scope,
             source_hash,
             components: Vec::new(),
             current_imports: Vec::new(),
             current_import_sources: Vec::new(),
+            current_import_bindings: Vec::new(),
+            current_export_bindings: Vec::new(),
+            current_star_exports: Vec::new(),
             has_export: false,
         }
     }
@@ -210,6 +390,8 @@ impl ComponentVisitor {
         analysis.reads_principal |= scan_reads_principal(&[], &params);
         analysis.reads_route_params =
             is_dynamic_route_path(&self.file_path) && takes_route_params(&params);
+        // Parameter defaults can select a sibling component just like the body.
+        analysis.references = ReferenceCollector::collect(function, self.module_scope);
         analysis
     }
 
@@ -239,6 +421,7 @@ impl ComponentVisitor {
         analysis.reads_principal = scan_reads_principal(&body_stmts, &arrow.params);
         analysis.reads_route_params =
             is_dynamic_route_path(&self.file_path) && takes_route_params(&arrow.params);
+        analysis.references = ReferenceCollector::collect(arrow, self.module_scope);
         analysis
     }
 
@@ -263,6 +446,10 @@ impl ComponentVisitor {
             line_number: 0,
             imports: self.current_imports.clone(),
             import_sources: self.current_import_sources.clone(),
+            import_bindings: self.current_import_bindings.clone(),
+            export_bindings: self.current_export_bindings.clone(),
+            star_exports: self.current_star_exports.clone(),
+            references: analysis.references,
             estimated_size,
             is_default_export,
             props: Vec::new(),
@@ -293,13 +480,28 @@ impl Visit for ComponentVisitor {
         // Collect only the runtime (non-type) binding names. Inline
         // `import { value, type T }` specifiers are erased per-specifier.
         let mut names = Vec::new();
+        let source = import.src.value.to_string();
         for spec in &import.specifiers {
-            match spec {
+            let (local, imported) = match spec {
                 ImportSpecifier::Named(n) if n.is_type_only => continue,
-                ImportSpecifier::Named(n) => names.push(n.local.sym.to_string()),
-                ImportSpecifier::Default(d) => names.push(d.local.sym.to_string()),
-                ImportSpecifier::Namespace(n) => names.push(n.local.sym.to_string()),
-            }
+                ImportSpecifier::Named(n) => {
+                    let local = n.local.sym.to_string();
+                    let exported = match &n.imported {
+                        Some(swc_ecma_ast::ModuleExportName::Ident(ident)) => ident.sym.to_string(),
+                        Some(swc_ecma_ast::ModuleExportName::Str(text)) => text.value.to_string(),
+                        None => local.clone(),
+                    };
+                    (local, ImportedName::Named(exported))
+                }
+                ImportSpecifier::Default(d) => (d.local.sym.to_string(), ImportedName::Default),
+                ImportSpecifier::Namespace(n) => (n.local.sym.to_string(), ImportedName::Namespace),
+            };
+            names.push(local.clone());
+            self.current_import_bindings.push(ImportEdge {
+                local,
+                source: source.clone(),
+                imported,
+            });
         }
 
         // Record the module specifier only for a real runtime import: one that
@@ -319,6 +521,14 @@ impl Visit for ComponentVisitor {
         // `visit_fn_decl` / `visit_var_decl` (an exported component is detected
         // exactly as a non-exported one is).
         self.has_export = true;
+        // T-0082 · each name it binds is an export-table entry, component or
+        // not (see `ExportEdge`).
+        for name in exported_declaration_names(&export.decl) {
+            self.current_export_bindings.push(ExportEdge {
+                exported: name.clone(),
+                target: ExportTarget::Local(name),
+            });
+        }
         export.visit_children_with(self);
     }
 
@@ -326,7 +536,59 @@ impl Visit for ComponentVisitor {
         // `export { a, b }` and re-exports `export { x } from "./y"` — declare no
         // component but make the file an importable module.
         self.has_export = true;
+        // T-0082 · and record what each exported name is bound to, so an
+        // import of `Vote` from `export { Liker as Vote }` reaches `Liker`.
+        if !export.type_only {
+            let source = export.src.as_ref().map(|src| src.value.to_string());
+            for spec in &export.specifiers {
+                let (exported, orig) = match spec {
+                    ExportSpecifier::Named(named) if named.is_type_only => continue,
+                    ExportSpecifier::Named(named) => {
+                        let orig = module_export_name(&named.orig);
+                        let exported = named
+                            .exported
+                            .as_ref()
+                            .map_or_else(|| orig.clone(), module_export_name);
+                        (exported, ImportedName::Named(orig))
+                    }
+                    // `export * as kit from "./kit"`.
+                    ExportSpecifier::Namespace(namespace) => {
+                        (module_export_name(&namespace.name), ImportedName::Namespace)
+                    }
+                    // `export v from "./m"` (the export-default-from proposal).
+                    ExportSpecifier::Default(default) => {
+                        (default.exported.sym.to_string(), ImportedName::Default)
+                    }
+                };
+                let target = match (&source, orig) {
+                    (Some(source), ImportedName::Named(orig)) if orig == "default" => {
+                        ExportTarget::Imported {
+                            source: source.clone(),
+                            imported: ImportedName::Default,
+                        }
+                    }
+                    (Some(source), imported) => ExportTarget::Imported {
+                        source: source.clone(),
+                        imported,
+                    },
+                    (None, ImportedName::Named(orig)) => ExportTarget::Local(orig),
+                    // A namespace or default specifier needs a `from`.
+                    (None, _) => continue,
+                };
+                self.current_export_bindings
+                    .push(ExportEdge { exported, target });
+            }
+        }
         export.visit_children_with(self);
+    }
+
+    fn visit_export_all(&mut self, export: &ExportAll) {
+        // `export * from "./m"`: a barrel's other half. It used to leave the
+        // file with no export at all, so a barrel of only these was no module.
+        self.has_export = true;
+        if !export.type_only {
+            self.current_star_exports.push(export.src.value.to_string());
+        }
     }
 
     fn visit_fn_decl(&mut self, func: &FnDecl) {
@@ -381,6 +643,9 @@ impl Visit for ComponentVisitor {
                 comp.is_client_interactive =
                     comp.is_client_interactive || analysis.is_client_interactive;
                 comp.state_escapes = comp.state_escapes || analysis.state_escapes;
+                comp.references.extend(analysis.references);
+                comp.references.sort();
+                comp.references.dedup();
             } else {
                 self.push_component(name, estimated_size, true, analysis);
             }
@@ -406,6 +671,130 @@ struct ComponentAnalysis {
     reads_principal: bool,
     /// The render needs the route's `params` — see [`takes_route_params`].
     reads_route_params: bool,
+    /// T-0082 · the capitalized names this component uses.
+    references: Vec<String>,
+}
+
+/// T-0082 · the capitalized module-level names a component body uses: every
+/// `<Inner />` tag, every `Inner` in value position (`cond ? Inner : Outer`, a
+/// prop value, a lookup table), and the members (`ui.Button`, `ui.default`) of
+/// either form. Lower-case tags are host elements.
+///
+/// Only names that resolve to a **module-level** binding count — an import or
+/// a declaration of the file. A local of the same spelling (`const Secret`, a
+/// parameter, a destructured name) is a different binding, and treating it as
+/// the sibling component gave a page a component it never renders: its
+/// handlers gated by that page, its reads granted to it.
+///
+/// Still a superset of what the component renders, on purpose: a name used
+/// without being rendered (`typeof Inner`, a lookup table never read) is walked
+/// by one more page. A component the walk misses is one whose handlers no page
+/// gates.
+struct ReferenceCollector {
+    names: BTreeSet<String>,
+    /// The syntax context of module-level bindings (see `parse_source`).
+    module_scope: swc_common::SyntaxContext,
+}
+
+/// The root identifier of a member chain and its property names, when every
+/// property is a plain name or a string literal: `ui.kit.Liker` →
+/// `(ui, ["kit", "Liker"])`.
+fn member_path(member: &swc_ecma_ast::MemberExpr) -> Option<(&swc_ecma_ast::Ident, Vec<String>)> {
+    let prop = match &member.prop {
+        swc_ecma_ast::MemberProp::Ident(prop) => prop.sym.to_string(),
+        swc_ecma_ast::MemberProp::Computed(computed) => match &*computed.expr {
+            swc_ecma_ast::Expr::Lit(swc_ecma_ast::Lit::Str(value)) => value.value.to_string(),
+            _ => return None,
+        },
+        swc_ecma_ast::MemberProp::PrivateName(_) => return None,
+    };
+    let (root, mut path) = match &*member.obj {
+        swc_ecma_ast::Expr::Ident(root) => (root, Vec::new()),
+        swc_ecma_ast::Expr::Member(inner) => member_path(inner)?,
+        _ => return None,
+    };
+    path.push(prop);
+    Some((root, path))
+}
+
+fn is_component_name(name: &str) -> bool {
+    name.chars().next().is_some_and(char::is_uppercase)
+}
+
+impl ReferenceCollector {
+    fn at_module_scope(&self, ident: &swc_ecma_ast::Ident) -> bool {
+        ident.to_id().1 == self.module_scope
+    }
+
+    /// `ui.Button` for `<ui.Button />` when `ui` is module-level, else `None`.
+    fn member(&self, member: &swc_ecma_ast::JSXMemberExpr) -> Option<String> {
+        let root = match &member.obj {
+            swc_ecma_ast::JSXObject::Ident(ident) if self.at_module_scope(ident) => {
+                ident.sym.to_string()
+            }
+            swc_ecma_ast::JSXObject::Ident(_) => return None,
+            swc_ecma_ast::JSXObject::JSXMemberExpr(inner) => self.member(inner)?,
+        };
+        Some(format!("{root}.{}", member.prop.sym))
+    }
+
+    fn collect(
+        body: &impl VisitWith<Self>,
+        module_scope: swc_common::SyntaxContext,
+    ) -> Vec<String> {
+        let mut collector = Self {
+            names: BTreeSet::new(),
+            module_scope,
+        };
+        body.visit_with(&mut collector);
+        collector.names.into_iter().collect()
+    }
+}
+
+impl Visit for ReferenceCollector {
+    // Erased type references cannot render a sibling or expose its handlers.
+    fn visit_ts_type(&mut self, _: &swc_ecma_ast::TsType) {}
+
+    fn visit_ts_interface_decl(&mut self, _: &swc_ecma_ast::TsInterfaceDecl) {}
+
+    fn visit_jsx_element_name(&mut self, name: &swc_ecma_ast::JSXElementName) {
+        match name {
+            swc_ecma_ast::JSXElementName::Ident(ident)
+                if is_component_name(&ident.sym) && self.at_module_scope(ident) =>
+            {
+                self.names.insert(ident.sym.to_string());
+            }
+            swc_ecma_ast::JSXElementName::JSXMemberExpr(member) => {
+                if let Some(rendered) = self.member(member) {
+                    self.names.insert(rendered);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
+        if is_component_name(&ident.sym) && self.at_module_scope(ident) {
+            self.names.insert(ident.sym.to_string());
+        }
+    }
+
+    fn visit_member_expr(&mut self, member: &swc_ecma_ast::MemberExpr) {
+        // `ui.Liker`, `ui['Liker']` and `ui.kit.Liker` when `ui` is
+        // module-level: the path a namespace member is named by.
+        if let Some((root, path)) = member_path(member) {
+            let last = path.last().map(String::as_str).unwrap_or_default();
+            if (is_component_name(last) || last == "default") && self.at_module_scope(root) {
+                self.names
+                    .insert(format!("{}.{}", root.sym, path.join(".")));
+            }
+        }
+        // The object is a name in value position; the property is not.
+        member.obj.visit_with(self);
+        if let swc_ecma_ast::MemberProp::Computed(computed) = &member.prop {
+            computed.visit_with(self);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -449,6 +838,8 @@ impl EffectCollector {
             reads_principal: false,
             // Filled at the call site, which knows the file and the signature.
             reads_route_params: false,
+            // Filled at the call site, which holds the whole body.
+            references: Vec::new(),
         }
     }
 
@@ -694,9 +1085,9 @@ impl Visit for EffectCollector {
 /// with no error anywhere (fixed 2026-10-16). A host element's `on*`
 /// attributes are a different rule — React DOM ignores every unknown one — and
 /// stay with `eval::component::render_attrs`.
-pub(crate) fn is_event_handler_prop(name: &str) -> bool {
+pub(crate) const fn is_event_handler_prop(name: &str) -> bool {
     let bytes = name.as_bytes();
-    bytes.len() > 2 && &bytes[..2] == b"on" && bytes[2].is_ascii_uppercase()
+    matches!(bytes, [b'o', b'n', first, ..] if first.is_ascii_uppercase())
 }
 
 /// Does this call make the component's state **escape the client**?
@@ -1238,6 +1629,49 @@ mod tests {
         assert_eq!(components.len(), 1, "one synthetic module-only node");
         assert!(components[0].is_module_only);
         assert_eq!(components[0].file_path, "src/content/essays.ts");
+    }
+
+    /// T-0082 · every runtime name an `export` declaration binds is an export
+    /// table entry, component or not; types and ambient declarations are not.
+    /// A name missing from the table let an `export *` search reach past a
+    /// helper exported as `Vote` into another source's `Vote`.
+    #[test]
+    fn exported_declarations_enter_the_export_table() {
+        let parser = ComponentParser::new();
+        let source = "export const { a, b: [c], d = () => { const inner = 1; }, ...rest } = obj;\n\
+             export function format(value) { return String(value); }\n\
+             export class Store {}\n\
+             export enum Kind { One }\n\
+             export function Liker() { return <b>like</b>; }\n\
+             export type Alias = string;\n\
+             export interface Shape { x: number }\n\
+             export declare const ambient: number;\n\
+             export default function Page() { return <Liker />; }\n";
+        let components = parser.parse_source(source, "src/routes/x.tsx").unwrap();
+        let names: Vec<(&str, &str)> = components[0]
+            .export_bindings
+            .iter()
+            .map(|edge| match &edge.target {
+                ExportTarget::Local(local) => (edge.exported.as_str(), local.as_str()),
+                ExportTarget::Imported { .. } => panic!("no re-export here: {edge:?}"),
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("a", "a"),
+                ("c", "c"),
+                ("d", "d"),
+                ("rest", "rest"),
+                ("format", "format"),
+                ("Store", "Store"),
+                ("Kind", "Kind"),
+                ("Liker", "Liker"),
+            ]
+        );
+        assert!(components
+            .iter()
+            .all(|node| node.export_bindings == components[0].export_bindings));
     }
 
     #[test]

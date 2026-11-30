@@ -125,6 +125,36 @@ fn test_cache_persistence() {
     }
 }
 
+/// T-0110 · the saved cache is bincode, which is positional. Two fields skipped
+/// when empty made every saved graph unreadable; both shapes must round-trip.
+#[test]
+fn component_links_round_trip_through_the_saved_cache_empty_and_filled() {
+    let temp_dir = TempDir::new().unwrap();
+    let file_path = temp_dir.path().join("test.tsx");
+    std::fs::write(&file_path, "export default function T() { return null; }").unwrap();
+
+    let (empty, filled) = (types::ComponentId::new(1), types::ComponentId::new(2));
+    {
+        let cache = incremental::IncrementalCache::new(temp_dir.path());
+        let plain = types::Component::new(empty, "Empty".to_string());
+        let mut linked = types::Component::new(filled, "Filled".to_string());
+        linked.same_file_children = vec![empty];
+        linked.load_only_dependencies = vec![empty];
+        for component in [plain, linked] {
+            let analysis = types::ComponentAnalysis::new(component.id);
+            cache
+                .cache_analysis(component, analysis, file_path.clone())
+                .unwrap();
+        }
+        cache.save().unwrap();
+    }
+
+    let cache = incremental::IncrementalCache::new(temp_dir.path());
+    cache.load().unwrap();
+    assert!(cache.has_cached_component(empty));
+    assert!(cache.has_cached_component(filled));
+}
+
 #[test]
 fn test_change_detection() {
     use std::fs;

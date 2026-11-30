@@ -64,7 +64,10 @@ impl DirtyBitmap {
             return false;
         }
         let (word, bit) = (idx / BITS_PER_WORD, 1u64 << (idx % BITS_PER_WORD));
-        let prev = self.bits[word].fetch_or(bit, Ordering::AcqRel);
+        let Some(atomic_word) = self.bits.get(word) else {
+            return false;
+        };
+        let prev = atomic_word.fetch_or(bit, Ordering::AcqRel);
         prev & bit == 0
     }
 
@@ -74,7 +77,9 @@ impl DirtyBitmap {
             return false;
         }
         let (word, bit) = (idx / BITS_PER_WORD, 1u64 << (idx % BITS_PER_WORD));
-        self.bits[word].load(Ordering::Acquire) & bit != 0
+        self.bits
+            .get(word)
+            .is_some_and(|word| word.load(Ordering::Acquire) & bit != 0)
     }
 
     /// Clears the bit at `idx`. Returns `true` iff the bit was previously set.
@@ -83,7 +88,10 @@ impl DirtyBitmap {
             return false;
         }
         let (word, bit) = (idx / BITS_PER_WORD, 1u64 << (idx % BITS_PER_WORD));
-        let prev = self.bits[word].fetch_and(!bit, Ordering::AcqRel);
+        let Some(atomic_word) = self.bits.get(word) else {
+            return false;
+        };
+        let prev = atomic_word.fetch_and(!bit, Ordering::AcqRel);
         prev & bit != 0
     }
 

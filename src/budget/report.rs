@@ -414,6 +414,7 @@ mod tests {
             shared_slot_sources: Vec::new(),
             shared_slot_columns: Default::default(),
             action_ids: Vec::new(),
+            handler_ids: Vec::new(),
             layout_chain: Vec::new(),
             error_component: None,
             loading_component: None,

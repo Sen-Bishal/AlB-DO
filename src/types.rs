@@ -92,6 +92,22 @@ pub struct Component {
     /// `false` so existing manifests deserialize unchanged.
     #[serde(default)]
     pub is_module_only: bool,
+    /// T-0082 · components declared in this one's own file that it names —
+    /// `<Inner />` beside `export default function Panel`. The route walk
+    /// follows them as rendered children, but they are never a dependency
+    /// edge: a module cannot depend on itself, and the module loader refuses
+    /// the cycle (`ModuleRegistry::resolve_module_order`).
+    // Never `skip_serializing_if`: the saved cache is bincode, which is
+    // positional, so an omitted field makes the whole file unreadable.
+    #[serde(default)]
+    pub same_file_children: Vec<ComponentId>,
+    /// T-0082 · dependency edges that exist only so the loader loads a file:
+    /// `import { format } from "./Card"` links one node of `Card.tsx`, whose
+    /// components this one does not render. The route walk never follows
+    /// them — a page that walked `Card` for a helper would gate `Card`'s
+    /// handlers and be granted `Card`'s reads.
+    #[serde(default)]
+    pub load_only_dependencies: Vec<ComponentId>,
 }
 
 impl Component {
@@ -115,6 +131,8 @@ impl Component {
             file_path: String::new(),
             line_number: 0,
             is_module_only: false,
+            same_file_children: Vec::new(),
+            load_only_dependencies: Vec::new(),
         }
     }
 

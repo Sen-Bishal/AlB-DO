@@ -118,8 +118,8 @@ fn find_matching_span_close(body: &str) -> Option<(usize, usize)> {
     let mut idx = 0usize;
     let bytes = body.as_bytes();
 
-    while idx < bytes.len() {
-        if bytes[idx] != b'<' {
+    while let Some(&byte) = bytes.get(idx) {
+        if byte != b'<' {
             idx += 1;
             continue;
         }
@@ -158,8 +158,8 @@ pub fn canonicalize_attribute_order(html: &str) -> String {
     let bytes = html.as_bytes();
     let mut idx = 0usize;
 
-    while idx < bytes.len() {
-        if bytes[idx] != b'<' {
+    while let Some(&byte) = bytes.get(idx) {
+        if byte != b'<' {
             let next = html[idx..].find('<').map_or(bytes.len(), |off| idx + off);
             out.push_str(&html[idx..next]);
             idx = next;

@@ -122,7 +122,7 @@ pub fn dispatch_albedo_asset(path: &str) -> Option<Response<Body>> {
         )
         .header(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"))
         .body(Body::from(body))
-        .expect("static asset response builds");
+        .ok()?;
     Some(response)
 }
 
@@ -149,7 +149,7 @@ pub fn dispatch_client_npm_chunk(
             HeaderValue::from_static("public, max-age=31536000, immutable"),
         )
         .body(Body::from(chunk.script.clone()))
-        .expect("npm chunk response builds");
+        .ok()?;
     Some(response)
 }
 

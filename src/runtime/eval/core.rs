@@ -138,10 +138,9 @@ fn next_use_id() -> String {
     let mut value = n;
     loop {
         let digit = value % 36;
-        digits.insert(
-            0,
-            char::from_digit(digit, 36).expect("digit < 36 is representable"),
-        );
+        if let Some(encoded) = char::from_digit(digit, 36) {
+            digits.insert(0, encoded);
+        }
         value /= 36;
         if value == 0 {
             break;
@@ -643,10 +642,13 @@ fn classify_jsx_list(expr: &swc_ecma_ast::Expr) -> Option<JsxList<'_>> {
         return None;
     }
     // Exactly one callback argument, an arrow with 1-2 identifier params.
-    if call.args.len() != 1 || call.args[0].spread.is_some() {
+    let [arg] = call.args.as_slice() else {
+        return None;
+    };
+    if arg.spread.is_some() {
         return None;
     }
-    let Expr::Arrow(arrow) = unwrap_paren(&call.args[0].expr) else {
+    let Expr::Arrow(arrow) = unwrap_paren(&arg.expr) else {
         return None;
     };
     if arrow.params.is_empty() || arrow.params.len() > 2 {
@@ -658,7 +660,7 @@ fn classify_jsx_list(expr: &swc_ecma_ast::Expr) -> Option<JsxList<'_>> {
             _ => None, // destructured params aren't handled in this slice
         }
     };
-    let item_param = param_ident(&arrow.params[0])?;
+    let item_param = param_ident(arrow.params.first()?)?;
     let index_param = match arrow.params.get(1) {
         Some(p) => Some(param_ident(p)?),
         None => None,
@@ -1591,7 +1593,11 @@ fn find_units(haystack: &[u16], needle: &[u16], from: usize) -> Option<usize> {
     if needle.len() > haystack.len() {
         return None;
     }
-    (from..=haystack.len() - needle.len()).find(|&i| haystack[i..].starts_with(needle))
+    (from..=haystack.len() - needle.len()).find(|&i| {
+        haystack
+            .get(i..)
+            .is_some_and(|tail| tail.starts_with(needle))
+    })
 }
 
 /// The last position at or before `from` where `needle` occurs in `haystack`.
@@ -1600,9 +1606,11 @@ fn rfind_units(haystack: &[u16], needle: &[u16], from: usize) -> Option<usize> {
         return None;
     }
     let last = from.min(haystack.len() - needle.len());
-    (0..=last)
-        .rev()
-        .find(|&i| haystack[i..].starts_with(needle))
+    (0..=last).rev().find(|&i| {
+        haystack
+            .get(i..)
+            .is_some_and(|tail| tail.starts_with(needle))
+    })
 }
 
 /// The most UTF-16 code units one `repeat` / `padStart` / `padEnd` may build.
@@ -1740,7 +1748,9 @@ fn js_to_fixed(x: f64, digits: usize) -> String {
         .map_or("", |(_, fraction)| fraction)
         .as_bytes();
     let is_tie = fraction.get(digits) == Some(&b'5')
-        && fraction[digits + 1..].iter().all(|&digit| digit == b'0');
+        && fraction
+            .get(digits + 1..)
+            .is_some_and(|tail| tail.iter().all(|&digit| digit == b'0'));
     let rounded = if is_tie {
         f64::from_bits(magnitude.to_bits() + 1)
     } else {
@@ -3220,8 +3230,8 @@ impl ComponentProject {
                 .as_ref()
                 .map_or_else(|| quasi.raw.to_string(), std::string::ToString::to_string);
             result.push_str(&text);
-            if i < tpl.exprs.len() {
-                let val = self.eval_expr(module_spec, &tpl.exprs[i], env)?;
+            if let Some(expr) = tpl.exprs.get(i) {
+                let val = self.eval_expr(module_spec, expr, env)?;
                 result.push_str(&js_string(&val));
             }
         }
@@ -4434,7 +4444,11 @@ impl ComponentProject {
                 let n = given(0).map_or(0.0, integer_or_zero);
                 let i = if n < 0.0 { len as f64 + n } else { n };
                 Ok(if i >= 0.0 && (i as usize) < len {
-                    Value::String(from_utf16(&units[i as usize..=i as usize]))
+                    Value::String(from_utf16(
+                        units
+                            .get(i as usize..=i as usize)
+                            .ok_or_else(|| anyhow!("string index is outside UTF-16 data"))?,
+                    ))
                 } else {
                     Value::Null
                 })
@@ -4442,7 +4456,11 @@ impl ComponentProject {
             "charAt" => {
                 let n = given(0).map_or(0.0, integer_or_zero);
                 if n >= 0.0 && (n as usize) < len {
-                    string(&units[n as usize..=n as usize])
+                    string(
+                        units
+                            .get(n as usize..=n as usize)
+                            .ok_or_else(|| anyhow!("string index is outside UTF-16 data"))?,
+                    )
                 } else {
                     string(&[])
                 }
@@ -4455,11 +4473,16 @@ impl ComponentProject {
                     "includes" => Ok(Value::Bool(
                         find_units(&units, &needle, position(1, 0)).is_some(),
                     )),
-                    "startsWith" => Ok(Value::Bool(units[position(1, 0)..].starts_with(&needle))),
+                    "startsWith" => Ok(Value::Bool(
+                        units
+                            .get(position(1, 0)..)
+                            .is_some_and(|tail| tail.starts_with(&needle)),
+                    )),
                     "endsWith" => {
                         let end = position(1, len);
                         Ok(Value::Bool(
-                            end >= needle.len() && units[end - needle.len()..end] == needle[..],
+                            end >= needle.len()
+                                && units.get(end - needle.len()..end) == Some(needle.as_slice()),
                         ))
                     }
                     _ => Ok(json_int(
@@ -4483,17 +4506,31 @@ impl ComponentProject {
             "slice" => {
                 let start = given(0).map_or(0, |value| relative_index(value, len));
                 let end = given(1).map_or(len, |value| relative_index(value, len));
-                string(if start < end { &units[start..end] } else { &[] })
+                string(if start < end {
+                    units
+                        .get(start..end)
+                        .ok_or_else(|| anyhow!("string slice is outside UTF-16 data"))?
+                } else {
+                    &[]
+                })
             }
             "substring" => {
                 let (a, b) = (position(0, 0), position(1, len));
-                string(&units[a.min(b)..a.max(b)])
+                string(
+                    units
+                        .get(a.min(b)..a.max(b))
+                        .ok_or_else(|| anyhow!("substring is outside UTF-16 data"))?,
+                )
             }
             "substr" => {
                 let start = given(0).map_or(0, |value| relative_index(value, len));
                 let count = given(1).map_or((len - start) as f64, integer_or_zero);
                 let end = start + count.clamp(0.0, (len - start) as f64) as usize;
-                string(&units[start..end])
+                string(
+                    units
+                        .get(start..end)
+                        .ok_or_else(|| anyhow!("substr is outside UTF-16 data"))?,
+                )
             }
             "split" => {
                 let limit = given(1).map_or(u32::MAX, to_uint32) as usize;
@@ -4524,13 +4561,19 @@ impl ComponentProject {
                 }
                 let mut from = 0;
                 while let Some(at) = find_units(&units, &separator, from) {
-                    parts.push(Value::String(from_utf16(&units[from..at])));
+                    parts.push(Value::String(from_utf16(units.get(from..at).ok_or_else(
+                        || anyhow!("split position is outside UTF-16 data"),
+                    )?)));
                     if parts.len() == limit {
                         return Ok(Value::Array(parts));
                     }
                     from = at + separator.len();
                 }
-                parts.push(Value::String(from_utf16(&units[from..])));
+                parts.push(Value::String(from_utf16(
+                    units
+                        .get(from..)
+                        .ok_or_else(|| anyhow!("split tail is outside UTF-16 data"))?,
+                )));
                 Ok(Value::Array(parts))
             }
             "padStart" | "padEnd" => {
@@ -4652,12 +4695,26 @@ impl ComponentProject {
         let mut out = String::with_capacity(s.len());
         let mut copied = 0;
         for at in matches {
-            out.push_str(&from_utf16(&units[copied..at]));
-            let matched = from_utf16(&units[at..at + pattern.len()]);
+            out.push_str(&from_utf16(units.get(copied..at).ok_or_else(|| {
+                anyhow!("replacement position is outside UTF-16 data")
+            })?));
+            let matched = from_utf16(
+                units
+                    .get(at..at + pattern.len())
+                    .ok_or_else(|| anyhow!("replacement match is outside UTF-16 data"))?,
+            );
             match (&template, callback) {
                 (Some(template), _) => {
-                    let before = from_utf16(&units[..at]);
-                    let after = from_utf16(&units[at + pattern.len()..]);
+                    let before = from_utf16(
+                        units
+                            .get(..at)
+                            .ok_or_else(|| anyhow!("replacement prefix is outside UTF-16 data"))?,
+                    );
+                    let after = from_utf16(
+                        units
+                            .get(at + pattern.len()..)
+                            .ok_or_else(|| anyhow!("replacement suffix is outside UTF-16 data"))?,
+                    );
                     out.push_str(&substitute(template, &matched, &before, &after));
                 }
                 (None, Some(callback)) => {
@@ -4678,7 +4735,11 @@ impl ComponentProject {
             }
             copied = at + pattern.len();
         }
-        out.push_str(&from_utf16(&units[copied..]));
+        out.push_str(&from_utf16(
+            units
+                .get(copied..)
+                .ok_or_else(|| anyhow!("replacement tail is outside UTF-16 data"))?,
+        ));
         Ok(Value::String(out))
     }
 
@@ -4780,7 +4841,10 @@ impl ComponentProject {
                 Ok(if method.ends_with("Index") {
                     index_value(found)
                 } else {
-                    found.map_or(Value::Null, |i| items[i].clone())
+                    found
+                        .and_then(|i| items.get(i))
+                        .cloned()
+                        .unwrap_or(Value::Null)
                 })
             }
             "some" | "every" => {
@@ -4816,7 +4880,7 @@ impl ComponentProject {
                 let n = arg(0)?.map_or(0.0, |v| integer_or_zero(&v));
                 let i = if n < 0.0 { items.len() as f64 + n } else { n };
                 Ok(if i >= 0.0 && (i as usize) < items.len() {
-                    items[i as usize].clone()
+                    items.get(i as usize).cloned().unwrap_or(Value::Null)
                 } else {
                     Value::Null
                 })
@@ -4826,7 +4890,10 @@ impl ComponentProject {
                 let start = arg(0)?.map_or(0, |v| relative_index(&v, len));
                 let end = arg(1)?.map_or(len, |v| relative_index(&v, len));
                 Ok(Value::Array(if start < end {
-                    items[start..end].to_vec()
+                    items
+                        .get(start..end)
+                        .ok_or_else(|| anyhow!("array slice is outside array data"))?
+                        .to_vec()
                 } else {
                     Vec::new()
                 }))
@@ -4867,7 +4934,10 @@ impl ComponentProject {
                 let mut acc = match arg(1)? {
                     Some(initial) => initial,
                     None => match order.next() {
-                        Some(first) => items[first].clone(),
+                        Some(first) => items
+                            .get(first)
+                            .ok_or_else(|| anyhow!("reducer first index is outside array data"))?
+                            .clone(),
                         None => {
                             return Err(anyhow!(
                                 "`.{method}()` of an empty array with no initial value \
@@ -4881,7 +4951,14 @@ impl ComponentProject {
                         module_spec,
                         method,
                         reducer,
-                        vec![acc, items[i].clone(), json_int(i as i64)],
+                        vec![
+                            acc,
+                            items
+                                .get(i)
+                                .ok_or_else(|| anyhow!("reducer index is outside array data"))?
+                                .clone(),
+                            json_int(i as i64),
+                        ],
                         env,
                     )?;
                 }
@@ -5834,8 +5911,8 @@ impl ComponentProject {
 
             let children = self.read_children_as_values(module_spec, &element.children, env)?;
             if !children.is_empty() {
-                if children.len() == 1 {
-                    props.insert("children".to_string(), children[0].clone());
+                if let [child] = children.as_slice() {
+                    props.insert("children".to_string(), child.clone());
                 } else {
                     props.insert("children".to_string(), Value::Array(children));
                 }
@@ -6105,14 +6182,22 @@ impl ComponentProject {
     }
 
     /// T-0045 · the key a component tag is known by in the island skip set,
-    /// placeholder map and props channel. The bare tag, except when an identity
-    /// table is installed and the tag resolves — through the same import
-    /// binding [`Self::render_component_ref`] follows — to a `(module,
-    /// function)` the table lists.
+    /// placeholder map and props channel: the name of the function the tag
+    /// renders, resolved through the same import binding
+    /// [`Self::render_component_ref`] follows — or, when an identity table is
+    /// installed and lists that `(module, function)`, its island key.
+    ///
+    /// T-0082 · the function's name, not the tag's. Both sets are keyed by
+    /// component name, so `import Wall from "./Feed"` of `LiveFeed` looked up
+    /// `Wall`, missed, and rendered the Tier-B child inline in its Tier-A
+    /// parent — where `useSharedSlot` cannot run, so the whole page failed its
+    /// static render. The bare tag remains the answer only for a tag no import
+    /// resolves.
     fn island_key(&self, module_spec: &str, tag: &str) -> String {
+        let target = self.component_target(module_spec, tag);
         let resolved = (|| {
             let table = installed_island_identities()?;
-            let (target, local) = self.component_target(module_spec, tag)?;
+            let (target, local) = target.clone()?;
             let candidates = table.get(&local)?;
             let spec = island_module_path_key(&target);
             // A project-relative path can itself end in another module's path.
@@ -6128,7 +6213,9 @@ impl ComponentProject {
                 })
                 .map(|(_, key)| key.clone())
         })();
-        resolved.unwrap_or_else(|| tag.to_string())
+        resolved
+            .or_else(|| target.map(|(_, local)| local))
+            .unwrap_or_else(|| tag.to_string())
     }
 
     /// `(module spec, function name)` a component tag renders, or `None` when
@@ -6376,7 +6463,9 @@ impl ComponentProject {
         // locals (useMemo / derived const) substituted in, plus its slot deps —
         // the same shape the derived rung lowers, so a `{ready && …}` where
         // `ready` is a `useMemo` recomputes correctly client-side.
-        let (resolved_cond, deps) = deps.expect("eligible implies deps present");
+        let Some((resolved_cond, deps)) = deps else {
+            return Ok(());
+        };
 
         // Pre-render both branches (both are static, so both are crash-free).
         let html_true = self.render_branch_html(module_spec, true_branch, env)?;
@@ -6486,7 +6575,9 @@ impl ComponentProject {
             return Ok(());
         }
 
-        let (resolved_array, deps) = deps.expect("eligible implies deps present");
+        let Some((resolved_array, deps)) = deps else {
+            return Ok(());
+        };
         let wrapper_id = next_element_stable_id(module_spec);
         html.push_str(&format!(
             "<span {ALBEDO_ID_ATTR}=\"{wrapper_id}\" style=\"display:contents\">{inner}</span>"

@@ -36,24 +36,21 @@ fn escape_inline_script(js: &str) -> String {
 pub fn inject_island_marker(html: &str, component_id: u64) -> String {
     let marker = format!(" data-albedo-island=\"{component_id}\"");
     let bytes = html.as_bytes();
-    if bytes.is_empty() || bytes[0] != b'<' {
+    if bytes.first() != Some(&b'<') {
         return html.to_string();
     }
     let mut i = 1;
     // skip tag name
-    while i < bytes.len()
-        && bytes[i] != b'>'
-        && bytes[i] != b' '
-        && bytes[i] != b'\n'
-        && bytes[i] != b'/'
+    while bytes
+        .get(i)
+        .is_some_and(|c| !matches!(c, b'>' | b' ' | b'\n' | b'/'))
     {
         i += 1;
     }
     // walk attributes, respecting quoted values
     let mut in_quote = false;
     let mut quote_char = b'"';
-    while i < bytes.len() {
-        let c = bytes[i];
+    while let Some(&c) = bytes.get(i) {
         if in_quote {
             if c == quote_char {
                 in_quote = false;

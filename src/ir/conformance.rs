@@ -64,6 +64,10 @@ pub const LOCKED_WIRE_VERSION: u32 = 5;
 /// to keep the surface infallible — wrapping the literal `0..64` constant
 /// in a `Result` propagation would be noise without an information gain.
 #[must_use]
+#[allow(
+    clippy::expect_used,
+    reason = "literal InstructionRange 0..64 has start <= end"
+)]
 pub fn canonical_v1_frame() -> OpcodeFrame {
     OpcodeFrame {
         frame_id: 1,

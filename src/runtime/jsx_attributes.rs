@@ -320,7 +320,13 @@ pub fn safe_url_js() -> String {
          if(c==='\\t'||c==='\\n'||c==='\\r')continue;\
          t+=(c>='A'&&c<='Z')?String.fromCharCode(c.charCodeAt(0)+32):c;}}\
          return (t==='javascript:'||t.slice(0,9)==='vbscript:')?{blocked}:s;}}",
-        blocked = serde_json::to_string(BLOCKED_URL).expect("a string serializes"),
+        blocked = {
+            #[allow(
+                clippy::expect_used,
+                reason = "serializing a string to a String cannot fail"
+            )]
+            serde_json::to_string(BLOCKED_URL).expect("a string serializes")
+        },
     )
 }
 

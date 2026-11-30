@@ -101,27 +101,7 @@ const NOT_COMPARABLE: &[(&str, &str, &str)] = &[
 
 /// Known divergences, each with a reason. See the module header: entries here
 /// fail the gate if they start passing.
-const QUARANTINE: &[(&str, &str, Contract, &str)] = &[
-    (
-        "render_quickjs/form_errors",
-        "Component.tsx",
-        Contract::Structural,
-        "P6 form error-span PLACEMENT. The pure-Rust renderer interleaves each \
-         field's `data-albedo-error` span after that field, using a render-time \
-         scope stack; the QuickJS shim is bottom-up — children are stringified \
-         before the enclosing form runs — so it appends the whole set at the \
-         form's end. Same spans, same ids, same form; different position. \
-         Acknowledged in `quickjs_engine.rs` where the shim appends them. Only \
-         observable when an error message is actually visible.",
-    ),
-    (
-        "render_quickjs/form_errors",
-        "Component.tsx",
-        Contract::Reactive,
-        "Same as the structural case above — the placement difference is not \
-         mode-dependent.",
-    ),
-];
+const QUARANTINE: &[(&str, &str, Contract, &str)] = &[];
 
 // ---------------------------------------------------------------------------
 // Discovery

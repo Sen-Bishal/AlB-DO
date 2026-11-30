@@ -61,6 +61,29 @@ impl ComponentGraph {
         Ok(())
     }
 
+    /// T-0082 · record what the route walk follows beyond the dependency
+    /// edges (`same_file_children`) and which edges it skips
+    /// (`load_only_dependencies`). Both name nodes already in the graph; the
+    /// scanner sets them once every node has an id.
+    ///
+    /// # Errors
+    /// [`CompilerError::ComponentNotFound`] when `id` names no node.
+    pub fn set_walk_edges(
+        &self,
+        id: ComponentId,
+        same_file_children: Vec<ComponentId>,
+        load_only_dependencies: Vec<ComponentId>,
+    ) -> Result<()> {
+        let mut component = self
+            .components
+            .get_mut(&id)
+            .ok_or(CompilerError::ComponentNotFound(id))?;
+        component.same_file_children = same_file_children;
+        component.load_only_dependencies = load_only_dependencies;
+        drop(component);
+        Ok(())
+    }
+
     pub fn get(&self, id: &ComponentId) -> Option<Component> {
         self.components.get(id).map(|r| r.clone())
     }

@@ -1,10 +1,10 @@
 use crate::estimator::WeightEstimator;
 use crate::ir::{build_canonical_ir_from_parsed, CanonicalIrDocument};
-use crate::parser::{ComponentParser, ParsedComponent};
+use crate::parser::{ComponentParser, ExportTarget, ImportEdge, ImportedName, ParsedComponent};
 use crate::runtime::eval::component::{import_candidates, normalize_specifier};
 use crate::types::*;
 use crate::RenderCompiler;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -167,41 +167,117 @@ impl ProjectScanner {
             ids.push(id);
         }
 
-        // Path-keyed index of every node by its normalized module path. This is
-        // what lets a component depend on a *non-component* module (data/util)
-        // it imports by a name that matches no component name.
-        let mut path_map: HashMap<String, ComponentId> = HashMap::new();
+        // Every node, grouped by its normalized module path. A file may declare
+        // several components, so a path alone does not name one.
+        let mut by_file: FileIndex<'_> = HashMap::new();
         for (parsed, &id) in components.iter().zip(&ids) {
-            path_map.insert(normalize_specifier(&parsed.file_path), id);
+            by_file
+                .entry(normalize_specifier(&parsed.file_path))
+                .or_default()
+                .push((id, parsed));
         }
 
         for (parsed, &from_id) in components.iter().zip(&ids) {
-            // Primary: resolve each import specifier to a file PATH relative to
-            // the importer, then look it up in the path-keyed index. Catches
-            // data/util imports the name match below cannot.
-            for source in &parsed.import_sources {
-                if let Some(to_id) = resolve_import_to_id(&parsed.file_path, source, &path_map) {
-                    if to_id != from_id {
-                        compiler.add_dependency(from_id, to_id).ok();
+            let own_file = normalize_specifier(&parsed.file_path);
+            // Edges to components this one renders: dependencies the route
+            // walk follows.
+            let mut rendered: HashSet<ComponentId> = HashSet::new();
+            // Edges that only make the loader load a file.
+            let mut carriers: HashSet<ComponentId> = HashSet::new();
+            let mut same_file_imports: HashSet<ComponentId> = HashSet::new();
+
+            // T-0082 · each import links the component it names (`link_import`).
+            for binding in &parsed.import_bindings {
+                let Some(file) =
+                    resolve_import_to_file(&parsed.file_path, &binding.source, &by_file)
+                else {
+                    // Bare or aliased specifiers (`@/components/X`) name no
+                    // project file; the name match below takes them.
+                    continue;
+                };
+                let link = link_import(parsed, binding, &file, &by_file);
+                if file == own_file {
+                    same_file_imports.extend(link.rendered);
+                } else {
+                    rendered.extend(link.rendered);
+                    carriers.extend(link.load);
+                }
+            }
+
+            // T-0082 · a re-export (`export { X } from "./x"`, `export * from
+            // "./x"`) runs the file it names, so this one loads after it; it
+            // renders nothing of it.
+            let reexports = parsed
+                .export_bindings
+                .iter()
+                .filter_map(|edge| match &edge.target {
+                    ExportTarget::Imported { source, .. } => Some(source),
+                    ExportTarget::Local(_) => None,
+                })
+                .chain(&parsed.star_exports);
+            for source in reexports {
+                if let Some(file) = resolve_import_to_file(&parsed.file_path, source, &by_file) {
+                    if file != own_file {
+                        carriers.extend(by_file.get(&file).and_then(|nodes| load_node(nodes)));
                     }
                 }
             }
 
             // Fallback: the legacy name match (import binding name == component
-            // name). Kept for bare/aliased specifiers that don't resolve to a
-            // project file path; union with the path edges is idempotent.
-            // T-0045: only when the name is unique — a shared name would be a
-            // guess, and a wrong edge is worse than a missing one (the path
-            // edges above already cover every relative import).
-            for import in &parsed.imports {
-                if name_count.get(import).copied() != Some(1) {
+            // name), for specifiers that resolve to no project file. T-0045:
+            // only when the name is unique — a shared name would be a guess,
+            // and a wrong edge is worse than a missing one.
+            for binding in &parsed.import_bindings {
+                if resolve_import_to_file(&parsed.file_path, &binding.source, &by_file).is_some() {
                     continue;
                 }
-                if let Some(&to_id) = component_map.get(import) {
-                    if to_id != from_id {
-                        compiler.add_dependency(from_id, to_id).ok();
-                    }
+                if name_count.get(&binding.local).copied() != Some(1) {
+                    continue;
                 }
+                if let Some(&to_id) = component_map.get(&binding.local) {
+                    rendered.insert(to_id);
+                }
+            }
+
+            for &to_id in rendered.iter().chain(&carriers) {
+                if to_id != from_id {
+                    compiler.add_dependency(from_id, to_id).ok();
+                }
+            }
+
+            // T-0082 · components declared in the same file that this one
+            // names. No import connects them, so they shared no edge and the
+            // walk never reached them; they cannot be a dependency edge either
+            // (a module that depends on itself is a cycle to the loader).
+            let same_file_children: Vec<ComponentId> = by_file
+                .get(&own_file)
+                .into_iter()
+                .flatten()
+                .filter(|(id, sibling)| {
+                    *id != from_id
+                        && !sibling.is_module_only
+                        && (same_file_imports.contains(id)
+                            || parsed.references.binary_search(&sibling.name).is_ok())
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            let module_only = |id: &ComponentId| {
+                compiler
+                    .graph()
+                    .get(id)
+                    .is_some_and(|node| node.is_module_only)
+            };
+            let mut load_only: Vec<ComponentId> = carriers
+                .difference(&rendered)
+                .filter(|id| !module_only(id))
+                .copied()
+                .collect();
+            load_only.sort_unstable_by_key(ComponentId::as_u64);
+            if !same_file_children.is_empty() || !load_only.is_empty() {
+                compiler
+                    .graph()
+                    .set_walk_edges(from_id, same_file_children, load_only)
+                    .ok();
             }
         }
 
@@ -248,29 +324,291 @@ impl Default for ProjectScanner {
     }
 }
 
-/// Resolve one import specifier (`from "..."`) against the importer's file path
-/// to a node id, probing the same extension/`index` candidates the runtime
-/// module loader uses. Returns `None` for bare/npm specifiers (no leading `.`)
-/// and for paths that match no project node.
-fn resolve_import_to_id(
+/// The nodes of every scanned file, keyed by normalized module path.
+type FileIndex<'a> = HashMap<String, Vec<(ComponentId, &'a ParsedComponent)>>;
+
+/// T-0082 · what one import binding links, once its specifier names a
+/// scanned file.
+struct ImportLink {
+    /// The components the importer renders through it.
+    rendered: Vec<ComponentId>,
+    /// One node of the named file, so the loader loads that file, when the
+    /// binding renders nothing declared in it: a helper or a hook from a
+    /// component file (a load-only edge), a data module or a barrel (its
+    /// module-only node, which the walk never renders).
+    load: Option<ComponentId>,
+}
+
+/// The node that stands for loading a file: its default component, else its
+/// first, else its module-only node.
+fn load_node(nodes: &[(ComponentId, &ParsedComponent)]) -> Option<ComponentId> {
+    let renderable = || nodes.iter().filter(|(_, node)| !node.is_module_only);
+    renderable()
+        .find(|(_, node)| node.is_default_export)
+        .or_else(|| renderable().next())
+        .or_else(|| nodes.first())
+        .map(|(id, _)| *id)
+}
+
+/// T-0082 · an import links to the exact component it names, through the
+/// export table of the file it names. It used to link to the file, through a
+/// path index that kept the LAST component declared there — so
+/// `import Vote from "./Panel"` of `export default function Liker` beside
+/// `export function Spare` linked `Spare`, the route walk never reached
+/// `Liker`, and no page gated its handlers. Matching declared names was not
+/// enough either: `export { Liker as Vote }` and a barrel's
+/// `export { default as Button } from "./Button"` name a component by a name
+/// it was never declared with (Codex, T-0082 verify round 2).
+fn link_import(
+    importer: &ParsedComponent,
+    binding: &ImportEdge,
+    file: &str,
+    by_file: &FileIndex<'_>,
+) -> ImportLink {
+    // `<ui.Button />`, `ui.Button`, `<ui.kit.Button />` through a namespace
+    // bound to `namespace_file`: each path the importer names, resolved.
+    let members = |namespace_file: &str| -> Vec<ComponentId> {
+        let prefix = format!("{}.", binding.local);
+        importer
+            .references
+            .iter()
+            .filter_map(|used| used.strip_prefix(&prefix))
+            .flat_map(|path| {
+                let segments: Vec<&str> = path.split('.').collect();
+                resolve_path(namespace_file, &segments, by_file)
+            })
+            .collect()
+    };
+    let bound = match &binding.imported {
+        ImportedName::Default => resolve_export(file, "default", by_file, &mut Memo::new()),
+        ImportedName::Named(name) => match resolve_export(file, name, by_file, &mut Memo::new()) {
+            Resolved::Missing => evaluator_lookup(file, name, by_file),
+            bound => bound,
+        },
+        ImportedName::Namespace => Resolved::Namespace(file.to_string()),
+    };
+    let rendered = match bound {
+        Resolved::Components(ids) => ids,
+        // `import { kit }` of `export * as kit from "./kit"`, used as `kit.X`.
+        Resolved::Namespace(namespace_file) => members(&namespace_file),
+        Resolved::Value | Resolved::Missing => Vec::new(),
+    };
+    let nodes = by_file.get(file).map(Vec::as_slice).unwrap_or_default();
+    let renders_this_file = rendered
+        .iter()
+        .any(|id| nodes.iter().any(|(node, _)| node == id));
+    ImportLink {
+        load: if renders_this_file {
+            None
+        } else {
+            load_node(nodes)
+        },
+        rendered,
+    }
+}
+
+/// T-0082 · what ALBEDO's static evaluator renders for `import { name } from
+/// "./file"` when `file` has no export of that name: the component `file`
+/// declares under it, exported or not. ES leaves such an import undefined,
+/// but the evaluator looks the name up among the declarations of that one
+/// file (`render_export` → `render_local`), and a component that renders but
+/// no page walks is a component no page gates.
+///
+/// Only that file, because the evaluator never follows a re-export: a private
+/// declaration deeper in a barrel renders nowhere. Applying this lookup at
+/// every step of a barrel's resolution linked an earlier `export *` source's
+/// private `Vote` instead of the later source's public one, and a public page
+/// took the private handler's gate off (Codex, T-0082 verify round 4). T-0086
+/// brings the evaluator to ES; this lookup goes with it.
+fn evaluator_lookup(file: &str, name: &str, by_file: &FileIndex<'_>) -> Resolved {
+    by_file
+        .get(file)
+        .and_then(|nodes| {
+            nodes
+                .iter()
+                .find(|(_, node)| !node.is_module_only && node.name == name)
+        })
+        .map_or(Resolved::Missing, |(id, _)| Resolved::Components(vec![*id]))
+}
+
+/// T-0082 · what an exported name is bound to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Resolved {
+    /// Components: one, or every component of a file whose default export
+    /// the parser cannot see.
+    Components(Vec<ComponentId>),
+    /// A module namespace object (`export * as kit from "./kit"`,
+    /// `import * as kit; export { kit }`): the file it stands for.
+    Namespace(String),
+    /// Exported, and bound to no component: a helper, a constant, a hook, a
+    /// package's export. It renders nothing, and it ends an `export *` search:
+    /// the name was found.
+    Value,
+    /// Not an export of the file. Also an ambiguous `export *` name, which ES
+    /// binds to nothing either.
+    Missing,
+}
+
+/// T-0082 · each `(file, name)` resolved during one lookup: `None` while it is
+/// being resolved (so an export cycle ends), then its result (so a diamond of
+/// barrels reaches the same binding twice and is not taken for an ambiguity).
+type Memo = HashMap<(String, String), Option<Resolved>>;
+
+/// T-0082 · the components a dotted member path names inside the namespace of
+/// `file`: `["Button"]`, or `["kit", "Button"]` through a nested namespace.
+/// Strict ES: the evaluator renders no member tag (T-0085), so no
+/// declared-name lookup applies.
+fn resolve_path(file: &str, segments: &[&str], by_file: &FileIndex<'_>) -> Vec<ComponentId> {
+    let Some((last, namespaces)) = segments.split_last() else {
+        return Vec::new();
+    };
+    let mut current = file.to_string();
+    let mut memo = Memo::new();
+    for segment in namespaces {
+        match resolve_export(&current, segment, by_file, &mut memo) {
+            Resolved::Namespace(inner) => current = inner,
+            _ => return Vec::new(),
+        }
+    }
+    match resolve_export(&current, last, by_file, &mut memo) {
+        Resolved::Components(ids) => ids,
+        _ => Vec::new(),
+    }
+}
+
+/// T-0082 · what the export `name` of `file` is bound to, by ES rules alone:
+/// the file's export table (every explicit export, declarations included),
+/// then its default export, then its `export *` sources (never for
+/// `default`). A declaration the file does not export is not an export of
+/// it: `function Vote` beside `export * from "./public"` leaves `Vote` bound
+/// to the public one (Codex, T-0082 verify round 3). The evaluator's
+/// declared-name lookup is [`evaluator_lookup`], applied by the importer to
+/// the file it names and nowhere else.
+fn resolve_export(file: &str, name: &str, by_file: &FileIndex<'_>, memo: &mut Memo) -> Resolved {
+    let key = (file.to_string(), name.to_string());
+    match memo.get(&key) {
+        Some(Some(done)) => return done.clone(),
+        // An export cycle (`a` re-exports `b`, `b` re-exports `a`) ends here.
+        Some(None) => return Resolved::Missing,
+        None => {}
+    }
+    memo.insert(key.clone(), None);
+    let resolved = resolve_export_uncached(file, name, by_file, memo);
+    memo.insert(key, Some(resolved.clone()));
+    resolved
+}
+
+fn resolve_export_uncached(
+    file: &str,
+    name: &str,
+    by_file: &FileIndex<'_>,
+    memo: &mut Memo,
+) -> Resolved {
+    let Some(nodes) = by_file.get(file) else {
+        return Resolved::Missing;
+    };
+    // The export table is file-level: every node of the file carries it.
+    let Some(&(_, module)) = nodes.first() else {
+        return Resolved::Missing;
+    };
+    let renderable: Vec<(ComponentId, &ParsedComponent)> = nodes
+        .iter()
+        .filter(|(_, node)| !node.is_module_only)
+        .map(|(id, node)| (*id, *node))
+        .collect();
+    // Follows one import or re-export into the file `source` names.
+    let mut follow = |source: &str, imported: &ImportedName| -> Resolved {
+        let Some(next) = resolve_import_to_file(&module.file_path, source, by_file) else {
+            // A package or an unscanned file: some value the walk cannot see.
+            return Resolved::Value;
+        };
+        match imported {
+            ImportedName::Default => resolve_export(&next, "default", by_file, memo),
+            ImportedName::Named(inner) => resolve_export(&next, inner, by_file, memo),
+            ImportedName::Namespace => Resolved::Namespace(next),
+        }
+    };
+    if let Some(edge) = module
+        .export_bindings
+        .iter()
+        .find(|edge| edge.exported == name)
+    {
+        let bound = match &edge.target {
+            ExportTarget::Local(local) => {
+                if let Some((id, _)) = renderable.iter().find(|(_, node)| node.name == *local) {
+                    Resolved::Components(vec![*id])
+                } else if let Some(import) = module
+                    .import_bindings
+                    .iter()
+                    .find(|edge| edge.local == *local)
+                {
+                    // `import X from "./x"; export { X as Y }` forwards it.
+                    follow(&import.source, &import.imported)
+                } else {
+                    // A helper, a constant, a hook.
+                    Resolved::Value
+                }
+            }
+            ExportTarget::Imported { source, imported } => follow(source, imported),
+        };
+        // The table names it, so the file exports it, even when what it
+        // forwards to is missing or circular (ES refuses that module; here it
+        // still ends an `export *` search).
+        return match bound {
+            Resolved::Missing => Resolved::Value,
+            bound => bound,
+        };
+    }
+    if name == "default" {
+        // `export * from` never re-exports a default.
+        return match renderable.iter().find(|(_, node)| node.is_default_export) {
+            Some((id, _)) => Resolved::Components(vec![*id]),
+            // No default export the parser can see (`export default
+            // memo(…)`): every component of the file. A missed component is
+            // ungated; an extra one is walked by one more page.
+            None if !renderable.is_empty() => {
+                Resolved::Components(renderable.iter().map(|(id, _)| *id).collect())
+            }
+            None => Resolved::Missing,
+        };
+    }
+    // `export *` sources. ES binds the name only when they agree: two that
+    // export it with different bindings make it ambiguous, and an import of it
+    // a SyntaxError, so it renders nothing. Taking the first linked it to a
+    // page that renders neither.
+    let mut found = Resolved::Missing;
+    for source in &module.star_exports {
+        let Some(next) = resolve_import_to_file(&module.file_path, source, by_file) else {
+            continue;
+        };
+        match resolve_export(&next, name, by_file, memo) {
+            Resolved::Missing => {}
+            hit if found == Resolved::Missing => found = hit,
+            hit if hit == found => {}
+            _ => return Resolved::Missing,
+        }
+    }
+    found
+}
+
+/// T-0082 · the scanned file a relative import names, probing the same
+/// extension and `index` candidates as the runtime module loader, in its
+/// order. `None` for bare or aliased specifiers (`zod`, `@/x`) and for paths
+/// that name no scanned file.
+fn resolve_import_to_file<V>(
     importer_file_path: &str,
     source: &str,
-    path_map: &HashMap<String, ComponentId>,
-) -> Option<ComponentId> {
-    // Only project-relative specifiers resolve to a file path; bare specifiers
-    // (`zod`, `@/x`) are npm/alias and fall to the name-based fallback.
+    files: &HashMap<String, V>,
+) -> Option<String> {
     if !(source.starts_with("./") || source.starts_with("../")) {
         return None;
     }
-
     let importer_dir = Path::new(importer_file_path)
         .parent()
-        .unwrap_or(Path::new(""));
-    let base = normalize_specifier(importer_dir.join(source));
-
-    import_candidates(&base)
+        .unwrap_or_else(|| Path::new(""));
+    import_candidates(&normalize_specifier(importer_dir.join(source)))
         .into_iter()
-        .find_map(|candidate| path_map.get(&candidate).copied())
+        .find(|candidate| files.contains_key(candidate))
 }
 
 #[cfg(test)]
@@ -468,5 +806,371 @@ mod tests {
                 .collect();
             assert_eq!(deps, vec![own.to_string()], "{route} depends on {deps:?}");
         }
+    }
+
+    // ── T-0082 · an import links the component it names ─────────────────────
+
+    /// A three-component `Panel.tsx`: default `Liker`, named `Spare`, `Third`.
+    const PANEL: &str = "export default function Liker() { return <button>like</button>; }\n\
+         export function Spare() { return <span>spare</span>; }\n\
+         export function Third() { return <span>third</span>; }\n\
+         export function format(value) { return String(value); }\n";
+
+    fn graph_of(files: &[(&str, &str)]) -> RenderCompiler {
+        let parser = ComponentParser::new();
+        let mut parsed = Vec::new();
+        for (file, source) in files {
+            parsed.extend(parser.parse_source(source, file).unwrap());
+        }
+        ProjectScanner::new().build_compiler(parsed)
+    }
+
+    fn named(compiler: &RenderCompiler, name: &str) -> Component {
+        compiler
+            .graph()
+            .components()
+            .into_iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("{name} has a node"))
+    }
+
+    /// The names of what the route walk follows from `name` — the same rule as
+    /// `ManifestBuilder::sorted_children`: dependency edges less the load-only
+    /// ones, plus same-file children.
+    fn walked(compiler: &RenderCompiler, name: &str) -> Vec<String> {
+        let graph = compiler.graph();
+        let node = named(compiler, name);
+        let mut out: Vec<String> = graph
+            .get_dependencies(&node.id)
+            .into_iter()
+            .filter(|id| !node.load_only_dependencies.contains(id))
+            .chain(node.same_file_children.iter().copied())
+            .filter_map(|id| graph.get(&id))
+            .filter(|c| !c.is_module_only)
+            .map(|c| c.name)
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// No node depends on a node of its own file: the module loader would
+    /// read it as a cycle and skip the Tier-B render plan.
+    fn assert_no_self_module_edge(compiler: &RenderCompiler) {
+        let graph = compiler.graph();
+        for node in graph.components() {
+            for dep in graph.get_dependencies(&node.id) {
+                let dep = graph.get(&dep).unwrap();
+                assert_ne!(
+                    dep.file_path, node.file_path,
+                    "{} depends on {} in its own file",
+                    node.name, dep.name
+                );
+            }
+        }
+    }
+
+    /// The old path index kept the LAST component of `Panel.tsx`, so
+    /// `import Vote from "./Panel"` linked `Third` and never reached `Liker`.
+    #[test]
+    fn default_import_links_the_default_export_not_the_last_component() {
+        let compiler = graph_of(&[
+            ("src/components/Panel.tsx", PANEL),
+            (
+                "src/routes/notes.tsx",
+                "import Vote from '../components/Panel';\nexport default function Notes() { return <Vote />; }\n",
+            ),
+        ]);
+        assert_eq!(walked(&compiler, "Notes"), vec!["Liker"]);
+        assert_no_self_module_edge(&compiler);
+    }
+
+    #[test]
+    fn named_and_aliased_imports_link_the_named_component_only() {
+        let compiler = graph_of(&[
+            ("src/components/Panel.tsx", PANEL),
+            (
+                "src/routes/a.tsx",
+                "import { Spare as Extra } from '../components/Panel';\nexport default function A() { return <Extra />; }\n",
+            ),
+            (
+                "src/routes/b.tsx",
+                "import { Liker } from '../components/Panel';\nexport default function B() { return <Liker />; }\n",
+            ),
+        ]);
+        assert_eq!(walked(&compiler, "A"), vec!["Spare"]);
+        assert_eq!(walked(&compiler, "B"), vec!["Liker"]);
+    }
+
+    #[test]
+    fn namespace_import_links_each_member_named_as_a_tag_or_a_value() {
+        let compiler = graph_of(&[
+            ("src/components/Panel.tsx", PANEL),
+            (
+                "src/routes/ns.tsx",
+                "import * as ui from '../components/Panel';\nexport default function Ns({ wide }) { const Pick = wide ? ui.default : ui.Spare; return <main><ui.Third /><Pick /></main>; }\n",
+            ),
+            // `Liker` is only Panel's default export, so the namespace has no
+            // `Liker` member: ES leaves `ui.Liker` undefined and the evaluator
+            // renders no member tag (T-0085). Nothing renders it here.
+            (
+                "src/routes/ghost.tsx",
+                "import * as ui from '../components/Panel';\nexport default function Ghost() { return <ui.Liker />; }\n",
+            ),
+        ]);
+        assert_eq!(walked(&compiler, "Ns"), vec!["Liker", "Spare", "Third"]);
+        assert!(walked(&compiler, "Ghost").is_empty());
+    }
+
+    /// The old graph had no edge between components of one file, so `Inner`
+    /// was never walked. It must not become a dependency edge either.
+    #[test]
+    fn same_file_child_is_walked_but_never_a_dependency() {
+        let compiler = graph_of(&[(
+            "src/components/Box.tsx",
+            "function Inner() { return <i>in</i>; }\n\
+             function Other() { return <b>other</b>; }\n\
+             function Unused() { return <u>unused</u>; }\n\
+             export default function Box({ flag }) { const Shown = flag ? Other : Inner; return <div><Inner /><Shown /></div>; }\n",
+        )]);
+        assert_eq!(walked(&compiler, "Box"), vec!["Inner", "Other"]);
+        assert!(compiler
+            .graph()
+            .get_dependencies(&named(&compiler, "Box").id)
+            .is_empty());
+        assert_no_self_module_edge(&compiler);
+    }
+
+    /// A barrel names components by names they were never declared with.
+    /// Each of these walked nothing before the export table, so a page that
+    /// rendered a component through `components/index.ts` gated none of its
+    /// handlers.
+    #[test]
+    fn imports_resolve_through_export_tables_and_barrels() {
+        let compiler = graph_of(&[
+            (
+                "src/components/Button.tsx",
+                "export default function ButtonImpl() { return <button>b</button>; }\n",
+            ),
+            (
+                "src/components/Card.tsx",
+                "export function Card() { return <div>card</div>; }\n\
+                 export function CardAdmin() { return <div>admin</div>; }\n",
+            ),
+            (
+                "src/components/Panel.tsx",
+                "function Liker() { return <i>like</i>; }\n\
+                 function Hidden() { return <i>hidden</i>; }\n\
+                 export { Liker as default, Hidden as Shown };\n",
+            ),
+            (
+                "src/components/index.ts",
+                "export { default as Button } from './Button';\n\
+                 export * from './Card';\n\
+                 export * as kit from './Card';\n\
+                 export { Shown as Revealed } from './Panel';\n",
+            ),
+            (
+                "src/routes/named.tsx",
+                "import { Button, Card, Revealed } from '../components';\n\
+                 export default function Named() { return <main><Button /><Card /><Revealed /></main>; }\n",
+            ),
+            (
+                "src/routes/ns.tsx",
+                "import * as ui from '../components';\n\
+                 export default function Ns() { return <main><ui.Card /><ui.Button /></main>; }\n",
+            ),
+            (
+                "src/routes/kit.tsx",
+                "import { kit } from '../components';\n\
+                 export default function Kit() { return <kit.CardAdmin />; }\n",
+            ),
+            (
+                "src/routes/aliased.tsx",
+                "import Picked from '../components/Panel';\n\
+                 export default function Aliased() { return <Picked />; }\n",
+            ),
+        ]);
+        assert_eq!(
+            walked(&compiler, "Named"),
+            vec!["ButtonImpl", "Card", "Hidden"]
+        );
+        assert_eq!(walked(&compiler, "Ns"), vec!["ButtonImpl", "Card"]);
+        assert_eq!(walked(&compiler, "Kit"), vec!["CardAdmin"]);
+        assert_eq!(walked(&compiler, "Aliased"), vec!["Liker"]);
+        assert_no_self_module_edge(&compiler);
+
+        // The barrel loads after the files it re-exports, and the importer
+        // loads the barrel: module order for Tier B.
+        let graph = compiler.graph();
+        let barrel = graph
+            .components()
+            .into_iter()
+            .find(|node| node.file_path == "src/components/index.ts")
+            .expect("the barrel has a module-only node");
+        assert!(barrel.is_module_only);
+        let barrel_deps = graph.get_dependencies(&barrel.id);
+        for file in ["Button", "Card", "Panel"] {
+            assert!(
+                barrel_deps
+                    .iter()
+                    .filter_map(|id| graph.get(id))
+                    .any(|dep| dep.file_path == format!("src/components/{file}.tsx")),
+                "the barrel loads {file}.tsx"
+            );
+        }
+        assert!(graph
+            .get_dependencies(&named(&compiler, "Named").id)
+            .contains(&barrel.id));
+    }
+
+    /// A nested namespace member named in value position — not as a tag —
+    /// still reaches its component: `const Pick = ui.kit.Liker`.
+    #[test]
+    fn a_nested_namespace_member_in_value_position_is_walked() {
+        let compiler = graph_of(&[
+            ("src/components/Panel.tsx", PANEL),
+            ("src/components/index.ts", "export * as kit from './Panel';\n"),
+            (
+                "src/routes/pick.tsx",
+                "import * as ui from '../components';\n\
+                 export default function Pick() { const Chosen = ui.kit.Spare; return <Chosen />; }\n",
+            ),
+            (
+                "src/routes/literal.tsx",
+                "import * as ui from '../components';\n\
+                 export default function Literal() { const Chosen = ui['kit']['Third']; return <Chosen />; }\n",
+            ),
+        ]);
+        assert_eq!(walked(&compiler, "Pick"), vec!["Spare"]);
+        assert_eq!(walked(&compiler, "Literal"), vec!["Third"]);
+    }
+
+    /// Two barrels that re-export each other end, and walk nothing.
+    #[test]
+    fn an_export_cycle_ends() {
+        let compiler = graph_of(&[
+            ("src/lib/a.ts", "export * from './b';\nexport const a = 1;\n"),
+            ("src/lib/b.ts", "export * from './a';\nexport const b = 2;\n"),
+            (
+                "src/routes/loop.tsx",
+                "import { Missing } from '../lib/a';\nexport default function Loop() { return <Missing />; }\n",
+            ),
+        ]);
+        assert!(walked(&compiler, "Loop").is_empty());
+    }
+
+    /// Two `export *` sources that export one name with different bindings
+    /// make it ambiguous: ES binds it to nothing, and importing it is a
+    /// SyntaxError. Taking the first source linked `Panel` from `admin` to a
+    /// page that renders neither. Two other kinds of export count as bindings
+    /// here, so each is just as ambiguous with a component:
+    /// - an exported helper;
+    /// - a re-export of a name its source lacks, which ES refuses too.
+    ///
+    /// Two paths to one binding (a diamond) are not ambiguous. Each path
+    /// resolves it; a lookup that only remembered visits found the second
+    /// path "missing", took that for a binding of its own, and dropped the
+    /// component.
+    #[test]
+    fn an_ambiguous_star_export_binds_nothing_and_a_diamond_binds_once() {
+        let compiler = graph_of(&[
+            (
+                "src/components/admin.tsx",
+                "export function Panel() { return <b>admin</b>; }\n",
+            ),
+            (
+                "src/components/open.tsx",
+                "export function Panel() { return <b>open</b>; }\n",
+            ),
+            (
+                "src/components/labels.ts",
+                "export const Badge = 'label';\n",
+            ),
+            (
+                "src/components/badge.tsx",
+                "export function Badge() { return <i>badge</i>; }\n",
+            ),
+            (
+                "src/components/stale.ts",
+                "export { Gone } from './admin';\n",
+            ),
+            (
+                "src/components/gone.tsx",
+                "export function Gone() { return <s>gone</s>; }\n",
+            ),
+            ("src/components/left.ts", "export { Badge } from './badge';\n"),
+            ("src/components/right.ts", "export { Badge } from './badge';\n"),
+            (
+                "src/components/clash.ts",
+                "export * from './admin';\nexport * from './open';\nexport * from './labels';\nexport * from './badge';\nexport * from './stale';\nexport * from './gone';\n",
+            ),
+            (
+                "src/components/diamond.ts",
+                "export * from './left';\nexport * from './right';\n",
+            ),
+            (
+                "src/routes/clash.tsx",
+                "import { Panel, Badge, Gone } from '../components/clash';\nexport default function Clash() { return <main><Panel /><Badge /><Gone /></main>; }\n",
+            ),
+            (
+                "src/routes/diamond.tsx",
+                "import { Badge } from '../components/diamond';\nexport default function Diamond() { return <Badge />; }\n",
+            ),
+        ]);
+        assert!(walked(&compiler, "Clash").is_empty());
+        assert_eq!(walked(&compiler, "Diamond"), vec!["Badge"]);
+    }
+
+    /// A local that shadows a sibling component's name is not that sibling.
+    /// Read by spelling, each of these linked `Secret`, and a page rendering
+    /// `Open` gated `Secret`'s handlers (Codex, T-0082 verify).
+    #[test]
+    fn a_local_of_a_siblings_name_does_not_reach_the_sibling() {
+        let compiler = graph_of(&[(
+            "src/routes/open.tsx",
+            "function Secret() { return <button>secret</button>; }\n\
+             function Shown() { return <i>shown</i>; }\n\
+             export default function Open({ Secret: Param, rows, Alias }) {\n\
+               const { Secret: Destructured } = rows;\n\
+               const items = rows.map((Secret) => Secret.id);\n\
+               function Nested() { const Secret = 'x'; return Secret; }\n\
+               try { rows.check(); } catch (Secret) { void Secret; }\n\
+               return <main>{Param}{Destructured}{items}{Nested()}{Alias}<Shown /></main>;\n\
+             }\n",
+        )]);
+        assert_eq!(walked(&compiler, "Open"), vec!["Shown"]);
+    }
+
+    /// A helper from a file that also declares components loads the file
+    /// and renders none of it — a page importing `format` from `Panel.tsx`
+    /// is not a page that renders `Liker`.
+    #[test]
+    fn helper_import_from_a_component_file_is_load_only() {
+        let compiler = graph_of(&[
+            ("src/components/Panel.tsx", PANEL),
+            (
+                "src/routes/helper.tsx",
+                "import { format } from '../components/Panel';\nexport default function Helper() { return <p>{format(1)}</p>; }\n",
+            ),
+            (
+                "src/routes/both.tsx",
+                "import Liker, { format } from '../components/Panel';\nexport default function Both() { return <p>{format(2)}<Liker /></p>; }\n",
+            ),
+        ]);
+        let helper = named(&compiler, "Helper");
+        let liker = named(&compiler, "Liker");
+        assert!(
+            compiler
+                .graph()
+                .get_dependencies(&helper.id)
+                .contains(&liker.id),
+            "the file still loads"
+        );
+        assert_eq!(helper.load_only_dependencies, vec![liker.id]);
+        assert!(walked(&compiler, "Helper").is_empty());
+        // Rendered through another binding: an ordinary edge, walked.
+        assert!(named(&compiler, "Both").load_only_dependencies.is_empty());
+        assert_eq!(walked(&compiler, "Both"), vec!["Liker"]);
     }
 }

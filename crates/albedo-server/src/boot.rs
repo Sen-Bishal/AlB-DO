@@ -387,9 +387,11 @@ fn boot_inner(
     app_config.apply_tuning_env_overrides_from("ALBEDO_", |key| std::env::var(key).ok())?;
 
     // A1 · run compiled action bodies through the QuickJS executor in
-    // production. Sized to the host's parallelism so per-worker checkouts rarely
-    // queue; each engine is warmed at construction (see `engine_pool`). Must be
-    // enabled BEFORE `register_compiled_project`, which captures the pool into
+    // production. T-0077 · the pool starts with ONE warm engine and grows up to
+    // the host's parallelism only when checkouts queue; engines idle for
+    // `SERVE_IDLE_RETIRE` are dropped again. Inside a container or VM,
+    // `available_parallelism` follows the CPU quota, so the host sets the
+    // ceiling. Must be enabled BEFORE `register_compiled_project`, which captures the pool into
     // every action adapter. The QuickJS path is at full correctness parity with
     // the pure-Rust interpreter (counter + broadcast tests) and additionally
     // runs loops/`try`/array methods that the pure-Rust path rejects.
@@ -691,7 +693,9 @@ fn boot_inner(
         // and the interactive dashboard, opt-in for a server writing to a log.
         // See `crate::timing::request_timings_default`.
         .with_request_timings(crate::timing::request_timings_default(opts.dev_mode))
-        .with_quickjs_action_engine_pool(action_engine_pool_size);
+        .with_elastic_quickjs_engine_pool(crate::engine_pool::PoolBounds::serve(
+            action_engine_pool_size,
+        ));
 
     // Dev reload only: reuse the running server's live singletons so the
     // rebuilt world shares its broadcast registry + substrate rather than

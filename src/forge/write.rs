@@ -55,7 +55,9 @@ use crate::forge::skeleton::{materialize_slot, EditRule, ForgeCollection, ForgeS
 use crate::forge::substrate::{DataSubstrate, Transaction};
 use crate::forge::value::{Result, SqlValue, SubstrateError};
 use crate::ir::opcode::{ReconcileRow, RowKey, SlotChange};
-use crate::runtime::broadcast::{BroadcastRegistry, ListUpdate, TopicTransition};
+use crate::runtime::broadcast::{
+    BroadcastRegistry, ListUpdate, ListVariant, RowReaders, TopicTransition,
+};
 use crate::transforms::shared_slot_lists::RowProjection;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -429,7 +431,7 @@ fn splice_appended(previous: &[u8], records: &[Value], at_head: bool) -> Option<
     if previous.len() < 2 || previous.first() != Some(&b'[') || previous.last() != Some(&b']') {
         return None;
     }
-    let inner = &previous[1..previous.len() - 1];
+    let inner = previous.get(1..previous.len() - 1)?;
 
     let mut encoded = Vec::with_capacity(records.len());
     for record in records {
@@ -1174,6 +1176,14 @@ impl PendingWrites<'_> {
             mutated,
         } in touched
         {
+            // One publisher at a time on this channel, from the value it
+            // computes below to the write that stores it — see
+            // `BroadcastRegistry::publish_turn`. Without it a slow publisher
+            // stores a value computed before a faster one's row existed, and that
+            // row is gone from every page until the next write. Held to the end of
+            // this iteration, so the off-lock reconcile below is covered too.
+            let _turn = broadcast.publish_turn(&channel).await;
+
             // Both awaits happen HERE, outside the topic's critical section:
             // `write_topic_delta`'s closure runs under that topic's lock, so
             // awaiting in it would serialise every writer behind the slowest query
@@ -1222,7 +1232,28 @@ impl PendingWrites<'_> {
             // render that covers only the changed keys: a reconcile needs every row,
             // so if the classified fast path can't satisfy one it re-renders after the
             // lock (`needs_whole` below).
+            // T-0089 · a collection more than one component renders has no single
+            // row template, so `project_rows` cannot speak for it — and a write
+            // that ships only its snapshot leaves every keyed list on every one
+            // of those pages still. Render the rows once per template instead;
+            // the registry sends each subscriber the rows of a template its own
+            // route renders. Whole-view per template: the `PerRecord` fast path
+            // stays the single-template path's.
+            let templates = projector.map_or_else(Vec::new, |p| p.row_templates(&slot.topic));
+            let mut per_template: Vec<(RowReaders, RenderedRows)> = Vec::new();
+            if let Some(p) = projector.filter(|_| !templates.is_empty()) {
+                for template in &templates {
+                    if let Some(rows) = p
+                        .project_rows_for(template, &slot.topic, partition.as_deref(), &bytes)
+                        .await
+                    {
+                        per_template.push((template.readers.clone(), rows));
+                    }
+                }
+            }
+
             let (rows, partial) = match projector {
+                _ if !templates.is_empty() => (None, false),
                 Some(p) if p.projection_class(&slot.topic) == RowProjection::PerRecord => {
                     match render_changed_rows(
                         p,
@@ -1287,15 +1318,28 @@ impl PendingWrites<'_> {
             // moved `previous` out from under the changed-set guess). The reconcile is
             // then shipped after the lock, off the critical section.
             let needs_whole = Cell::new(false);
-            let _ = broadcast.write_topic_delta(&channel, |previous| {
+            let _ = broadcast.write_topic_variants(&channel, |previous| {
                 let update = match rows.as_ref() {
                     Some(rows) => row_update(slot, previous, &bytes, rows, partial, &needs_whole),
                     None => ListUpdate::None,
                 };
-                TopicTransition {
-                    value: bytes.clone(),
-                    update,
-                }
+                // Each template's rows are whole-view (`partial = false`), so
+                // their classification never needs a second render.
+                let whole = Cell::new(false);
+                let variants = per_template
+                    .iter()
+                    .map(|(readers, rows)| ListVariant {
+                        readers: readers.clone(),
+                        update: row_update(slot, previous, &bytes, rows, false, &whole),
+                    })
+                    .collect();
+                (
+                    TopicTransition {
+                        value: bytes.clone(),
+                        update,
+                    },
+                    variants,
+                )
             });
 
             // Rare, off-lock: the changed-only render could not satisfy a reconcile.
@@ -1963,6 +2007,13 @@ mod tests {
 /// these prove the *whole* write path — that a durable row lands AND the topic
 /// a component renders from reflects it afterwards.
 #[cfg(all(test, feature = "forge"))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "test code; clippy's test exemption does not see cfg(all(test, ...))"
+)]
 mod substrate_tests {
     #[tokio::test]
     async fn caller_transaction_rolls_back_forge_and_jobs_and_defers_publication() {
@@ -3214,6 +3265,108 @@ mod substrate_tests {
     /// alone": the snapshot stays in the topic (asserted below, since a reload
     /// must still show three rows) but no longer rides the wire behind every
     /// delta. That is the difference between a 179-byte append and a 126KB one.
+    /// Two writes to one collection, published concurrently, must leave the
+    /// topic holding **both** rows.
+    ///
+    /// Publication computes the next value outside the topic lock (a splice
+    /// onto the previous value, or a query) and renders rows before storing it.
+    /// Without serialisation, a write whose render is slow stores a value
+    /// computed before a faster write landed, and that faster write's row is
+    /// gone from every page until the next write — the reload shows the
+    /// database row missing. T-0089's per-template renders widened exactly this
+    /// window (`auth_roles_execution_http` lost an action's row to a job's).
+    #[tokio::test]
+    async fn concurrent_publishes_to_one_collection_keep_both_rows() {
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::Notify;
+
+        /// Renders like SSR would; the first render of `alpha` alone waits for
+        /// `release`, so the other write can race past it.
+        struct GatedRows {
+            entered: Arc<Notify>,
+            entered_release: Arc<Notify>,
+            release: Arc<Notify>,
+            gated: AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::forge::delta::RowProjector for GatedRows {
+            async fn project_rows(
+                &self,
+                collection: &str,
+                _partition: Option<&str>,
+                value: &[u8],
+            ) -> Option<crate::forge::delta::RenderedRows> {
+                let text = String::from_utf8_lossy(value).into_owned();
+                if text.contains("alpha")
+                    && !text.contains("beta")
+                    && !self.gated.swap(true, AtomicOrdering::SeqCst)
+                {
+                    self.entered.notify_one();
+                    self.entered_release.notify_one();
+                    self.release.notified().await;
+                }
+                let records: Value = serde_json::from_slice(value).ok()?;
+                let mut html = format!("<ul data-albedo-list-slot=\"{collection}\">");
+                for record in records.as_array()? {
+                    html.push_str(&format!(
+                        "<li data-albedo-key=\"{}\">{}</li>",
+                        record.get("id")?,
+                        record.get("author")?.as_str()?
+                    ));
+                }
+                html.push_str("</ul>");
+                crate::transforms::shared_slot_lists::extract_keyed_rows(&html, collection)
+            }
+        }
+
+        let db = LibSqlSubstrate::open_ephemeral().await.unwrap();
+        let schema = ForgeSchema::guestbook_default();
+        bootstrap_schema(&db, &schema).await.unwrap();
+        let broadcast = BroadcastRegistry::new();
+        hydrate_topics(&db, &broadcast, &schema).await.unwrap();
+        let seeded = topic_rows(&broadcast, "guestbook").len();
+
+        let projector = GatedRows {
+            entered: Arc::new(Notify::new()),
+            entered_release: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+            gated: AtomicBool::new(false),
+        };
+        let alpha = [append(
+            "guestbook",
+            json!({ "author": "alpha", "message": "slow" }),
+        )];
+        let beta = [append(
+            "guestbook",
+            json!({ "author": "beta", "message": "fast" }),
+        )];
+        let first = apply_writes(&db, &broadcast, &schema, &alpha, Some(&projector), None);
+        let second = async {
+            projector.entered.notified().await;
+            apply_writes(&db, &broadcast, &schema, &beta, Some(&projector), None).await
+        };
+        let release = async {
+            projector.entered_release.notified().await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            projector.release.notify_one();
+        };
+        let (first, second, ()) = tokio::join!(first, second, release);
+        first.unwrap();
+        second.unwrap();
+
+        let authors: Vec<String> = topic_rows(&broadcast, "guestbook")
+            .iter()
+            .filter_map(|row| row.get("author")?.as_str().map(str::to_string))
+            .collect();
+        assert_eq!(
+            authors.len(),
+            seeded + 2,
+            "the topic must hold both new rows, as the database does: {authors:?}"
+        );
+        assert!(authors.iter().any(|a| a == "alpha") && authors.iter().any(|a| a == "beta"));
+    }
+
     #[tokio::test]
     async fn an_append_fans_out_one_row_delta_and_nothing_else() {
         use crate::ir::opcode::{Instruction, RowKey};
@@ -3713,6 +3866,13 @@ mod substrate_tests {
 /// discarded by this module, so the SQL-constraint version of this feature would
 /// have committed, changed nothing and returned success.
 #[cfg(all(test, feature = "forge"))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "test code; clippy's test exemption does not see cfg(all(test, ...))"
+)]
 mod owner_rules_tests {
     use super::*;
     use crate::forge::skeleton::bootstrap_schema;

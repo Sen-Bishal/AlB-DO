@@ -308,8 +308,10 @@ pub struct WebTransportMuxer {
 
 impl std::fmt::Debug for WebTransportMuxer {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let snapshot: [u64; WEBTRANSPORT_STREAM_COUNT] =
-            std::array::from_fn(|idx| self.next_sequence[idx].load(Ordering::Acquire));
+        let snapshot: [u64; WEBTRANSPORT_STREAM_COUNT] = self
+            .next_sequence
+            .each_ref()
+            .map(|slot| slot.load(Ordering::Acquire));
         formatter
             .debug_struct("WebTransportMuxer")
             .field("next_sequence", &snapshot)
@@ -474,6 +476,10 @@ impl WebTransportMuxer {
         component_id: Option<ComponentId>,
         payload: FramePayload,
     ) -> WebTransportFrame {
+        #[allow(
+            clippy::indexing_slicing,
+            reason = "mux_lane_chunks validates stream_id; mux_route_chunks uses fixed stream constants"
+        )]
         let sequence = self.next_sequence[stream_id].fetch_add(1, Ordering::Relaxed);
 
         WebTransportFrame {

@@ -162,14 +162,7 @@ const NOT_EXERCISED: &[(&str, &str)] = &[
 
 /// Known divergences under hostile input. Bidirectional, like the main gate's: an entry
 /// here that starts passing fails the sweep, so a stale entry cannot outlive its bug.
-const QUARANTINE: &[(&str, &str)] = &[(
-    "render_quickjs/form_errors",
-    "P6 form error-span PLACEMENT, quarantined identically in \
-     `renderer_conformance.rs`. The evaluator interleaves each field's error span after \
-     that field; the QuickJS shim is bottom-up and appends the set at the form's end. \
-     Not an escaping difference and not made worse by hostile input — this entry exists \
-     so the sweep inherits the main gate's known state rather than re-reporting it.",
-)];
+const QUARANTINE: &[(&str, &str)] = &[];
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -283,6 +283,74 @@
     });
   });
 
+  // T-0058 · a form whose action succeeded is cleared, as it is without
+  // JavaScript: there the browser posts, the server redirects back, and the
+  // page arrives with an empty form. Without this, with JavaScript on, a "post
+  // a note" box still held the note it had just posted.
+  //
+  // Success is what the reader sees: the frame has been applied and no field
+  // error inside the form has text. A refused submit keeps what was typed, so
+  // it can be fixed rather than typed again. `reset()` restores each field's
+  // server-rendered default — a hidden input or a pre-filled field comes back
+  // as a fresh page would show it — and leaves the `{ ok }` message, which is
+  // not a field. A form that should keep its values (an edit form showing what
+  // was saved) says `data-albedo-keep`.
+  //
+  // Where the verdict lands is not always inside this form. A field's error
+  // sink id is derived from the action and the field, not the form, so two
+  // forms for one action share ids and the frame writes to whichever node the
+  // runtime mapped for that id — possibly the other form's. So the verdict is
+  // read from that node (`nodeById`): every submit of the action rewrites all
+  // of its field sinks there, clearing those it did not fill, so it holds this
+  // submit's word and nothing older. Not any sink that merely shares the id: a
+  // no-JS submit's carried error is filled into the FIRST such sink, which no
+  // later frame touches (T-0059). And a form with no error sinks at all — one
+  // rendered in a list row, where the server does not project field errors —
+  // cannot show a refusal, so it is never cleared: keeping a draft is the
+  // mistake that costs nothing.
+  function errorShown(sink) {
+    return (sink.textContent || '').trim() !== '';
+  }
+
+  function refusedAt(sink) {
+    const id = typeof sink.getAttribute === 'function' ? sink.getAttribute('data-albedo-id') : null;
+    if (!id || !/^[0-9]+$/.test(id)) {
+      return errorShown(sink);
+    }
+    if (typeof ALBEDO.nodeById === 'function') {
+      const written = ALBEDO.nodeById(id);
+      return errorShown(written || sink);
+    }
+    // A runtime without the lookup: any sink sharing the id may hold the word.
+    if (errorShown(sink)) {
+      return true;
+    }
+    const twins = document.querySelectorAll('[data-albedo-error][data-albedo-id="' + id + '"]');
+    for (let i = 0; i < twins.length; i++) {
+      if (errorShown(twins[i])) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function clearAfterSuccess(form) {
+    if (form.hasAttribute('data-albedo-keep')) {
+      return;
+    }
+    const errors = form.querySelectorAll('[data-albedo-error]');
+    if (errors.length === 0) {
+      return;
+    }
+    for (let i = 0; i < errors.length; i++) {
+      if (refusedAt(errors[i])) {
+        return;
+      }
+    }
+    // A control named or identified as `reset` shadows the instance method.
+    HTMLFormElement.prototype.reset.call(form);
+  }
+
   // Serialize a form to a flat JSON object, encode the action
   // envelope, POST it, then hand the response bytes back to the
   // bakabox frame applier so any returned `SetText` / `Navigate` /
@@ -418,9 +486,11 @@
           settle('failed');
           return;
         }
-        if (ALBEDO.applyFrameBytes) {
-          ALBEDO.applyFrameBytes(new Uint8Array(buffer));
+        if (typeof ALBEDO.applyFrameBytes !== 'function') {
+          settle('failed');
+          return;
         }
+        ALBEDO.applyFrameBytes(new Uint8Array(buffer));
         // The frame sent the page to another origin (a checkout, a billing
         // portal): the request is not over until that page arrives, so the
         // form stays in flight rather than looking idle for the second the
@@ -429,6 +499,7 @@
           return;
         }
         settle(null);
+        clearAfterSuccess(form);
       })
       .catch(function reportFormFailure(err) {
         settle('failed');

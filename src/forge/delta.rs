@@ -115,8 +115,14 @@ impl RenderedRows {
     }
 }
 
+/// # Panics
+/// Panics when the key is absent; use [`RenderedRows::get`] for a fallible lookup.
 impl Index<&str> for RenderedRows {
     type Output = String;
+    #[allow(
+        clippy::panic,
+        reason = "Index contract, like HashMap: a missing key panics; RenderedRows::get is the fallible lookup"
+    )]
     fn index(&self, key: &str) -> &String {
         self.get(key)
             .unwrap_or_else(|| panic!("no rendered row for key {key:?}"))
@@ -189,6 +195,44 @@ pub trait RowProjector: Send + Sync {
     fn projection_class(&self, _collection: &str) -> RowProjection {
         RowProjection::WholeView
     }
+
+    /// T-0089 · the distinct row templates that render `collection`, when
+    /// [`Self::project_rows`] cannot speak for it because more than one
+    /// component reads it.
+    ///
+    /// Empty — the default — means the single-template path is the whole
+    /// answer: either `project_rows` has the collection's one template, or no
+    /// component renders it. Non-empty, the write renders the rows once per
+    /// template ([`Self::project_rows_for`]) and each subscriber is sent the
+    /// rows of a template its own route renders.
+    fn row_templates(&self, _collection: &str) -> Vec<RowTemplate> {
+        Vec::new()
+    }
+
+    /// T-0089 · [`Self::project_rows`] through one named template from
+    /// [`Self::row_templates`]. Same contract: byte-identical to the rows a
+    /// request through that template renders, or `None`.
+    async fn project_rows_for(
+        &self,
+        _template: &RowTemplate,
+        _collection: &str,
+        _partition: Option<&str>,
+        _value: &[u8],
+    ) -> Option<RenderedRows> {
+        None
+    }
+}
+
+/// T-0089 · one row template of a collection several components read.
+///
+/// `key` names the render entry the projector renders it through; `readers`
+/// are every render key that renders the same template — a route's Tier-B node
+/// and the same module registered again for `generateMetadata` are one
+/// template, not two readers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowTemplate {
+    pub key: String,
+    pub readers: crate::runtime::RowReaders,
 }
 
 /// One record-level change, before rendering. The renderer-free half of a
@@ -423,19 +467,19 @@ pub fn appended_rows(
     {
         return None;
     }
-    let prefix = &previous[..previous.len() - 1];
+    let prefix = previous.get(..previous.len() - 1)?;
     if !next.starts_with(prefix) {
         return None;
     }
 
-    let tail = &next[prefix.len()..next.len() - 1];
+    let tail = next.get(prefix.len()..next.len() - 1)?;
     if tail.is_empty() {
         return Some(Vec::new());
     }
     // The appended members, re-bracketed into an array to parse. A non-empty
     // `previous` leaves the separating comma at the front of the tail; an empty
     // one (`[]`, whose prefix is just `[`) does not.
-    let body = if tail[0] == b',' { &tail[1..] } else { tail };
+    let body = tail.strip_prefix(b",").unwrap_or(tail);
     let mut json = Vec::with_capacity(body.len() + 2);
     json.push(b'[');
     json.extend_from_slice(body);
@@ -667,6 +711,11 @@ mod tests {
                 .map(|(id, author)| json!({ "id": id, "author": author }))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn missing_rendered_row_has_a_fallible_lookup() {
+        assert_eq!(RenderedRows::new().get("missing"), None);
     }
 
     #[test]

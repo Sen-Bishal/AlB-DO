@@ -635,6 +635,13 @@ fn first_i64(rows: &crate::forge::value::Rows) -> Option<i64> {
 }
 
 #[cfg(all(test, feature = "forge"))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "test code; clippy's test exemption does not see cfg(all(test, ...))"
+)]
 mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;

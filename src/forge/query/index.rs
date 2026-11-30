@@ -172,7 +172,9 @@ fn for_terms(
         Shape::Get { .. } => {}
     }
     // An index whose only column is the key adds nothing.
-    if columns.is_empty() || (columns.len() == 1 && columns[0].column == schema.key) {
+    if columns.is_empty()
+        || (columns.len() == 1 && columns.first().is_some_and(|c| c.column == schema.key))
+    {
         return None;
     }
     Some(IndexSpec {

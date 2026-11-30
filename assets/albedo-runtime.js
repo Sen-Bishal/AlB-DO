@@ -1502,6 +1502,13 @@ if (globalScope && globalScope.document) {
           }
         });
     },
+    // The node a frame's instructions for anchor `id` land on, or null. Two
+    // nodes can carry one anchor id (a form for the same action rendered
+    // twice); this is the one the applier writes, so it holds the latest
+    // frame's word — link-forms reads a submit's verdict here (T-0058).
+    nodeById: function nodeById(id) {
+      return bakabox.nodes.get(Number(id)) || null;
+    },
     registerInstructionHandler: function registerInstructionHandler(name, fn) {
       if (typeof name === 'string' && typeof fn === 'function') {
         if (!bakabox._customHandlers) bakabox._customHandlers = {};

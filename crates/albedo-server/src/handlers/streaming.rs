@@ -1431,11 +1431,13 @@ async fn stream_route_over_webtransport(
             if let Some(patches_sender) = sessions.stream_sender(session_id, WT_STREAM_SLOT_PATCHES)
             {
                 // Column projection · the same per-route columns the other two
-                // lanes cut by, from the same rule.
-                let grants = dom_render_compiler::transforms::column_reads::route_grants(
-                    &route.shared_slot_columns,
-                    &route.shared_slot_topics,
-                );
+                // lanes cut by, from the same rule — and (T-0089) the same
+                // route readers, so this lane is sent this route's rows.
+                let grants =
+                    dom_render_compiler::transforms::column_reads::route_grants_with_readers(
+                        &route,
+                        &route.shared_slot_topics,
+                    );
                 if let Some(entry) = &live {
                     if !entry.admits() {
                         return Err("WT session authority is no longer valid".to_string());
@@ -2127,6 +2129,7 @@ mod tests {
             shared_slot_sources: Vec::new(),
             shared_slot_columns: Default::default(),
             action_ids: Vec::new(),
+            handler_ids: Vec::new(),
             layout_chain: Vec::new(),
             error_component: None,
             loading_component: None,

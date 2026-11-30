@@ -470,6 +470,10 @@ fn build_vendor_chunk_module_source(packages: &[String]) -> String {
     source
 }
 
+#[allow(
+    clippy::expect_used,
+    reason = "serializing str to JSON cannot fail: it has no custom serializer or I/O"
+)]
 fn js_string_literal(value: &str) -> String {
     serde_json::to_string(value).expect("serializing JS string literal should not fail")
 }

@@ -149,12 +149,24 @@ pub struct GrantedSeed {
     pub values: Vec<(String, Vec<u8>)>,
 }
 
+/// T-0089 · the components a subscribing route renders, by their Tier-B render
+/// key. A keyed list's rows are markup from one component's template, so when
+/// several components read one topic a write carries rows per template
+/// ([`ListVariant`]) and each subscriber is sent the rows of a component its own
+/// route renders. Shared (`Arc`) because every tab on a route carries the same
+/// set.
+pub type RowReaders = Arc<[Arc<str>]>;
+
 /// One topic a subscription is granted, and the columns of it the
 /// subscribing route reads — `None` for all of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopicGrant {
     pub topic: String,
     pub columns: Option<Columns>,
+    /// T-0089 · the Tier-B components the subscribing route renders. `None`
+    /// for a subscription that is not a route's (a test, a raw topic): it is
+    /// sent only what every subscriber is sent.
+    pub readers: Option<RowReaders>,
 }
 
 impl TopicGrant {
@@ -165,8 +177,24 @@ impl TopicGrant {
         Self {
             topic: topic.into(),
             columns: None,
+            readers: None,
         }
     }
+}
+
+/// T-0089 · a keyed-list transition rendered by **one** row template, for the
+/// subscribers whose route renders that template.
+///
+/// The one-payload-per-topic rule made a collection read by two components
+/// unprojectable: no single row markup is both pages' markup, so the write
+/// shipped only its snapshot — and a snapshot cannot repaint a keyed list. A
+/// variant is that payload per template. `readers` names the render keys that
+/// use the template (one component can sit under several keys: a route's
+/// Tier-B node and its `generateMetadata` entry render the same module).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListVariant {
+    pub readers: RowReaders,
+    pub update: ListUpdate,
 }
 
 /// `value` cut down to `columns`: each object in an array keeps only those
@@ -316,6 +344,10 @@ pub struct BroadcastTopic {
     /// whole. Kept beside `subscribers` (not inside it) so every path that only
     /// needs the sinks is untouched, and written under the same value lock.
     projections: DashMap<SessionId, Columns>,
+    /// T-0089 · the components each subscriber's route renders, for picking
+    /// that subscriber's [`ListVariant`]. Kept beside `projections` for the same
+    /// reason, and written under the same lock.
+    readers: DashMap<SessionId, RowReaders>,
     /// PRISM · monotonic version of `value`, bumped on every write **under the
     /// same lock that publishes it**, so a version and the bytes it names cannot
     /// disagree.
@@ -633,6 +665,30 @@ pub struct BroadcastRegistry {
     slot_ids: DashMap<u32, String>,
     /// PRISM · source of the monotonic stamps in [`BroadcastTopic::touched`].
     tick: AtomicU64,
+    /// One publisher at a time per channel, from computing the next value to
+    /// storing it ([`Self::publish_turn`]). An entry lives only while someone
+    /// holds or waits for it, so a thousand rooms cost nothing at rest.
+    publish_turns: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+}
+
+/// A publisher's exclusive turn on one channel, from [`BroadcastRegistry::publish_turn`].
+/// Dropping it hands the turn to the next waiter.
+pub struct PublishTurn<'a> {
+    registry: &'a BroadcastRegistry,
+    channel: String,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for PublishTurn<'_> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        // Forget the lock once nobody holds or waits for it. `remove_if` runs
+        // under the shard lock a new waiter would need to clone the `Arc`, so a
+        // waiter cannot slip in between the count and the removal.
+        self.registry
+            .publish_turns
+            .remove_if(&self.channel, |_, lock| Arc::strong_count(lock) == 1);
+    }
 }
 
 /// Default ceiling on the bytes held by **evictable** topics.
@@ -650,6 +706,36 @@ pub const DEFAULT_TOPIC_VALUE_BUDGET: usize = 64 * 1024 * 1024;
 impl BroadcastRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Wait for, then hold, the exclusive right to publish `channel`.
+    ///
+    /// A write's publication computes the channel's next value **outside** the
+    /// topic lock — a splice onto the previous value or a query — and renders
+    /// rows before storing it, because neither may run under that lock. Two
+    /// writers doing that at once can each store a value computed before the
+    /// other's row existed, and the slower one wins: a row the database holds
+    /// vanishes from every page until the next write. Holding a turn across
+    /// compute → render → store closes that, provided each publisher computes
+    /// after its own commit (FORGE's do): whoever goes second sees both rows.
+    ///
+    /// Async and per channel: rooms never wait for each other, and a waiting
+    /// publisher yields its thread.
+    pub async fn publish_turn(&self, channel: &str) -> PublishTurn<'_> {
+        let lock = self
+            .publish_turns
+            .entry(channel.to_string())
+            .or_default()
+            .clone();
+        // Register cleanup before waiting: cancellation after the old holder
+        // wakes us must reclaim the entry even if we never acquire the turn.
+        let mut turn = PublishTurn {
+            registry: self,
+            channel: channel.to_string(),
+            guard: None,
+        };
+        turn.guard = Some(lock.lock_owned().await);
+        turn
     }
 
     /// Resolve `topic`, creating it on first reference. Returns the
@@ -704,6 +790,7 @@ impl BroadcastRegistry {
                 value: Mutex::new(initial),
                 subscribers: DashMap::new(),
                 projections: DashMap::new(),
+                readers: DashMap::new(),
                 version: AtomicU64::new(0),
                 identity,
                 touched: AtomicU64::new(self.tick.fetch_add(1, Ordering::Relaxed)),
@@ -1101,6 +1188,7 @@ impl BroadcastRegistry {
             // A plain subscribe is a whole-value one; a projection left from an
             // earlier grant on this session must not outlive it.
             topic_entry.projections.remove(&session);
+            topic_entry.readers.remove(&session);
             guard.clone()
         };
         topic_entry
@@ -1122,6 +1210,7 @@ impl BroadcastRegistry {
         if let Some(topic_entry) = self.topics.get(topic) {
             topic_entry.subscribers.remove(&session);
             topic_entry.projections.remove(&session);
+            topic_entry.readers.remove(&session);
         }
         if let Some(mut topics) = self.by_session.get_mut(&session) {
             topics.remove(topic);
@@ -1139,6 +1228,7 @@ impl BroadcastRegistry {
             if let Some(topic_entry) = self.topics.get(&topic) {
                 topic_entry.subscribers.remove(&session);
                 topic_entry.projections.remove(&session);
+                topic_entry.readers.remove(&session);
             }
         }
     }
@@ -1201,6 +1291,30 @@ impl BroadcastRegistry {
     where
         F: FnOnce(&[u8]) -> TopicTransition,
     {
+        self.write_topic_variants(topic, |previous| (compute(previous), Vec::new()))
+    }
+
+    /// T-0089 · [`Self::write_topic_delta`] for a topic several row templates
+    /// render. `compute` returns the transition every subscriber is sent and,
+    /// beside it, one [`ListVariant`] per template; a subscriber whose route
+    /// renders exactly one of those templates is sent that variant's frame
+    /// instead. Every other subscriber — no route readers, none matching, or
+    /// more than one matching (two lists of one topic on one page cannot share
+    /// a slot) — is sent the common frame, as before.
+    ///
+    /// One critical section, one version bump, one frame id: the variants are
+    /// alternative encodings of the same transition, not extra writes.
+    ///
+    /// # Errors
+    /// As [`Self::write_topic_delta`].
+    pub fn write_topic_variants<F>(
+        &self,
+        topic: &str,
+        compute: F,
+    ) -> Result<BroadcastDelivery, BroadcastError>
+    where
+        F: FnOnce(&[u8]) -> (TopicTransition, Vec<ListVariant>),
+    {
         let topic_entry = self
             .topics
             .get(topic)
@@ -1209,7 +1323,7 @@ impl BroadcastRegistry {
 
         // ── critical section: prev → compute → store → encode → fan out ──
         let mut guard = topic_entry.lock_value();
-        let TopicTransition { value, update } = compute(guard.as_slice());
+        let (TopicTransition { value, update }, variants) = compute(guard.as_slice());
 
         // One instruction, chosen — see "the S5 rule" in the module docs. The
         // list opcode is built first precisely so the snapshot can be skipped
@@ -1250,7 +1364,17 @@ impl BroadcastRegistry {
         // channels is N reference-count bumps, not N copies.
         let encoded = bytes::Bytes::from(encode_frame(&frame)?);
 
-        let report = self.fan_out(topic, &topic_entry, &frame, &encoded);
+        // T-0089 · each template's list opcode. A variant whose rows compact to
+        // nothing has none; its subscribers get the common frame.
+        let variants: Vec<(RowReaders, Instruction)> = variants
+            .into_iter()
+            .filter_map(|variant| {
+                let instruction = list_instruction(topic_entry.slot_id, variant.update)?;
+                Some((variant.readers, instruction))
+            })
+            .collect();
+
+        let report = self.fan_out(topic, &topic_entry, &frame, &encoded, &variants);
         drop(guard);
         topic_entry
             .touched
@@ -1304,12 +1428,25 @@ impl BroadcastRegistry {
     /// buffer. Until 2026-10-30 the channels carried `Vec<u8>`, so each send
     /// was `encoded.to_vec()` — inside the topic's lock — and an update to a
     /// whole collection, re-read in full, was copied once per open tab.
+    ///
+    /// # A subscriber is sent its own route's rows
+    ///
+    /// T-0089 · with `variants` present, a subscriber whose route renders
+    /// exactly one variant's template is sent that variant's rows — the rows
+    /// its page would render on reload, and no other page's markup — **and**
+    /// the snapshot the common frame carries, cut to its columns. The snapshot
+    /// stays because these pages were sent it before T-0089 and may paint from
+    /// it: a `{rows.length}` beside the list, an island reading the slot.
+    /// Dropping it would trade a dead list for a dead count. Zero matches, or
+    /// two, get the common frame alone, which is never wrong, only coarse.
+    /// Encoded once per (variant, column set), like the projected snapshots.
     fn fan_out(
         &self,
         topic: &str,
         topic_entry: &BroadcastTopic,
         frame: &OpcodeFrame,
         encoded: &bytes::Bytes,
+        variants: &[(RowReaders, Instruction)],
     ) -> BroadcastDelivery {
         let mut report = BroadcastDelivery::default();
         let mut to_remove: Vec<SessionId> = Vec::new();
@@ -1323,8 +1460,62 @@ impl BroadcastRegistry {
         let mut projected: std::collections::HashMap<Columns, Option<bytes::Bytes>> =
             std::collections::HashMap::new();
 
+        let common_value = match frame.instructions.as_slice() {
+            [Instruction::SlotSet { slot_id, value }] => Some((*slot_id, value.as_slice())),
+            _ => None,
+        };
+        let mut variant_frames: std::collections::HashMap<
+            (usize, Option<Columns>),
+            Option<bytes::Bytes>,
+        > = std::collections::HashMap::new();
+
         for entry in &topic_entry.subscribers {
             let session = *entry.key();
+            if let Some(index) = variant_for(topic_entry, session, variants) {
+                let columns = topic_entry
+                    .projections
+                    .get(&session)
+                    .map(|columns| columns.value().clone());
+                let bytes = variant_frames
+                    .entry((index, columns.clone()))
+                    .or_insert_with(|| {
+                        let mut instructions = vec![variants[index].1.clone()];
+                        if let Some((slot_id, value)) = common_value {
+                            instructions.push(Instruction::SlotSet {
+                                slot_id,
+                                value: match &columns {
+                                    Some(columns) => project_value(value, columns),
+                                    None => value.to_vec(),
+                                },
+                            });
+                        }
+                        encode_frame(&OpcodeFrame {
+                            frame_id: frame.frame_id,
+                            component_id: None,
+                            instructions,
+                        })
+                        .ok()
+                        .map(bytes::Bytes::from)
+                    })
+                    .clone();
+                let Some(bytes) = bytes else {
+                    report.dropped_closed.push(session);
+                    to_remove.push(session);
+                    continue;
+                };
+                match entry.value().try_send(bytes) {
+                    Ok(()) => report.delivered += 1,
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        report.dropped_full.push(session);
+                        to_remove.push(session);
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        report.dropped_closed.push(session);
+                        to_remove.push(session);
+                    }
+                }
+                continue;
+            }
             let columns = snapshot.and_then(|_| {
                 topic_entry
                     .projections
@@ -1372,6 +1563,7 @@ impl BroadcastRegistry {
             // index, and this topic's entry there is what points back here.
             topic_entry.subscribers.remove(&session);
             topic_entry.projections.remove(&session);
+            topic_entry.readers.remove(&session);
             if let Some(mut topics) = self.by_session.get_mut(&session) {
                 topics.remove(topic);
             }
@@ -1441,6 +1633,14 @@ impl BroadcastRegistry {
                         topic_arc.projections.remove(&session);
                     }
                 }
+                match &grant.readers {
+                    Some(readers) => {
+                        topic_arc.readers.insert(session, readers.clone());
+                    }
+                    None => {
+                        topic_arc.readers.remove(&session);
+                    }
+                }
                 guard.clone()
             };
             self.by_session
@@ -1464,6 +1664,28 @@ impl BroadcastRegistry {
     pub fn topic_count(&self) -> usize {
         self.topics.len()
     }
+}
+
+/// T-0089 · the index of the variant `session` is sent, if exactly one
+/// variant's template is one its route renders.
+fn variant_for(
+    topic_entry: &BroadcastTopic,
+    session: SessionId,
+    variants: &[(RowReaders, Instruction)],
+) -> Option<usize> {
+    if variants.is_empty() {
+        return None;
+    }
+    let readers = topic_entry.readers.get(&session)?;
+    let mut matching = variants.iter().enumerate().filter(|(_, (keys, _))| {
+        keys.iter()
+            .any(|key| readers.iter().any(|reader| reader == key))
+    });
+    let (index, _) = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    Some(index)
 }
 
 /// Lower a [`ListUpdate`] to the single opcode that carries it, or `None` when
@@ -1532,11 +1754,14 @@ pub fn coalesce_changes(changes: Vec<SlotChange>) -> Vec<SlotChange> {
     let mut order: Vec<SlotChange> = Vec::with_capacity(changes.len());
     let mut seen: FxHashMap<(RowKey, Vec<u8>), usize> = FxHashMap::default();
     for change in changes {
-        if let Some(&index) = seen.get(&(change.key.clone(), change.payload.clone())) {
+        if let Some(entry) = seen
+            .get(&(change.key.clone(), change.payload.clone()))
+            .and_then(|&index| order.get_mut(index))
+        {
             // Saturating: a weight overflow would flip a sign and turn an
             // insert into a retraction. Clamping is wrong too, but it is
             // wrong in the direction that keeps the row on the page.
-            order[index].weight = order[index].weight.saturating_add(change.weight);
+            entry.weight = entry.weight.saturating_add(change.weight);
         } else {
             seen.insert((change.key.clone(), change.payload.clone()), order.len());
             order.push(change);
@@ -2930,6 +3155,7 @@ mod tests {
             &[TopicGrant {
                 topic: "waitlist".to_string(),
                 columns: Some(cols(&["id"])),
+                readers: None,
             }],
         );
         match seed.instructions.as_slice() {
@@ -2960,6 +3186,7 @@ mod tests {
             [TopicGrant {
                 topic: "waitlist".to_string(),
                 columns,
+                readers: None,
             }]
         };
         let (count_tx, mut count_rx) = mpsc::channel::<bytes::Bytes>(8);
@@ -3000,6 +3227,7 @@ mod tests {
             &[TopicGrant {
                 topic: "waitlist".to_string(),
                 columns: Some(cols(&["id"])),
+                readers: None,
             }],
         );
         registry
@@ -3030,6 +3258,7 @@ mod tests {
             &[TopicGrant {
                 topic: "waitlist".to_string(),
                 columns: Some(cols(&["id"])),
+                readers: None,
             }],
         );
         registry.subscribe(session, "waitlist", tx).unwrap();
@@ -3038,5 +3267,134 @@ mod tests {
             extract_slot_set(&drain_into_vec(&mut rx)[0]).1,
             WAITLIST.to_vec()
         );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_woken_publish_waiter_reclaims_its_channel_lock() {
+        use std::future::Future;
+        use std::task::Poll;
+
+        let registry = BroadcastRegistry::new();
+        let holder = registry.publish_turn("cancelled-room").await;
+        let mut waiter = Box::pin(registry.publish_turn("cancelled-room"));
+        std::future::poll_fn(|cx| {
+            assert!(waiter.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+
+        // Wake the waiter but cancel it before it can construct a held turn.
+        drop(holder);
+        drop(waiter);
+        assert!(
+            registry.publish_turns.is_empty(),
+            "a cancelled waiter must not retain an idle per-room lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_turn_blocks_only_its_channel_and_releases_queued_waiters() {
+        let registry = BroadcastRegistry::new();
+        let holder = registry.publish_turn("busy-room").await;
+        let mut waiter = Box::pin(registry.publish_turn("busy-room"));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut waiter)
+                .await
+                .is_err()
+        );
+        let independent = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            registry.publish_turn("other-room"),
+        )
+        .await
+        .expect("another room must not wait for the busy room");
+        drop(independent);
+        drop(holder);
+        let resumed = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("the queued publisher must acquire its released turn");
+        drop(resumed);
+        assert!(registry.publish_turns.is_empty());
+    }
+
+    /// T-0089 · each subscriber is sent the variant of the template its own
+    /// route renders; one with no readers, none matching, or two matching is
+    /// sent the common frame.
+    #[test]
+    fn a_subscriber_is_sent_the_rows_of_its_own_routes_template() {
+        let registry = BroadcastRegistry::new();
+        registry.topic("items", b"[]".to_vec());
+        let readers =
+            |keys: &[&str]| -> RowReaders { keys.iter().map(|k| Arc::from(*k)).collect() };
+        let mut subscribe = |keys: Option<&[&str]>| {
+            let (tx, rx) = mpsc::channel::<bytes::Bytes>(8);
+            registry.subscribe_granted(
+                SessionId::random(),
+                tx,
+                &[TopicGrant {
+                    topic: "items".to_string(),
+                    columns: None,
+                    readers: keys.map(readers),
+                }],
+            );
+            rx
+        };
+        let mut admin = subscribe(Some(&["render::admin", "render::layout"]));
+        let mut display = subscribe(Some(&["render::display"]));
+        let mut unrelated = subscribe(Some(&["render::other"]));
+        let mut raw = subscribe(None);
+        let mut both = subscribe(Some(&["render::admin", "render::display"]));
+
+        registry
+            .write_topic_variants("items", |_| {
+                (
+                    TopicTransition {
+                        value: WAITLIST.to_vec(),
+                        update: ListUpdate::None,
+                    },
+                    vec![
+                        ListVariant {
+                            readers: readers(&["render::admin", "Admin"]),
+                            update: ListUpdate::Delta(vec![change(1, "1", "<li>admin</li>")]),
+                        },
+                        ListVariant {
+                            readers: readers(&["render::display"]),
+                            update: ListUpdate::Delta(vec![change(1, "1", "<li>display</li>")]),
+                        },
+                    ],
+                )
+            })
+            .unwrap();
+
+        let delta_payload = |rx: &mut mpsc::Receiver<bytes::Bytes>| -> Option<Vec<u8>> {
+            match instructions_of(&drain_into_vec(rx)[0]).as_slice() {
+                // A variant carries the snapshot too: these pages were sent it
+                // before T-0089 and may paint a count or an island from it.
+                [Instruction::SlotDelta { changes, .. }, Instruction::SlotSet { value, .. }] => {
+                    assert_eq!(
+                        value, WAITLIST,
+                        "the variant keeps the value beside the rows"
+                    );
+                    Some(changes[0].payload.clone())
+                }
+                [Instruction::SlotSet { .. }] => None,
+                other => panic!("unexpected frame {other:?}"),
+            }
+        };
+        assert_eq!(
+            delta_payload(&mut admin).as_deref(),
+            Some(&b"<li>admin</li>"[..])
+        );
+        assert_eq!(
+            delta_payload(&mut display).as_deref(),
+            Some(&b"<li>display</li>"[..])
+        );
+        assert_eq!(
+            delta_payload(&mut unrelated),
+            None,
+            "no template of its route"
+        );
+        assert_eq!(delta_payload(&mut raw), None, "not a route's subscription");
+        assert_eq!(delta_payload(&mut both), None, "two templates on one page");
     }
 }

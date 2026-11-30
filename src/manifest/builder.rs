@@ -62,6 +62,15 @@ struct RouteReads {
     sources: Vec<SourceTopicSpec>,
     /// Bounded column reads only; see `RouteManifest::shared_slot_columns`.
     columns: BTreeMap<String, Vec<String>>,
+    /// T-0075 · the module of every component the route renders, sorted — the
+    /// modules whose actions the route's gate covers.
+    modules: Vec<String>,
+    /// T-0075 · the inline handlers of every component the route renders.
+    handlers: Vec<RouteActionEntry>,
+    /// T-0075 · the actions named by every `<form action="action:…">` the
+    /// route renders, wherever those actions are declared — an `actions.ts`
+    /// that renders nothing is reached only through these.
+    form_actions: Vec<RouteActionEntry>,
 }
 
 /// Sentinel `parent_placeholder` for a Tier-C island mounted in a layout. It
@@ -299,11 +308,6 @@ impl<'a> ManifestBuilder<'a> {
             }
         }
 
-        // AUTH § 8.1.3 · which actions this route declares. Now a real
-        // attribution rather than a stub — the route's gate is enforced on the
-        // action path by looking each dispatched id up in here.
-        let action_ids = self.collect_route_action_ids(root_component);
-
         // Layout chain comes from discover_routes when `<root>/routes/`
         // exists. Empty otherwise.
         let layout_chain = self.layout_chain_for_route(route);
@@ -378,7 +382,16 @@ impl<'a> ManifestBuilder<'a> {
             partitions: shared_slot_partitions,
             sources: shared_slot_sources,
             columns: shared_slot_columns,
+            modules: rendered_modules,
+            handlers: handler_ids,
+            form_actions,
         } = self.collect_route_reads(root_component, &layout_chain);
+
+        // AUTH § 8.1.3 · T-0075 · the actions this route renders — declared in
+        // its route file, its layouts or any component it renders — read off
+        // the same walk as its reads. The route's gate is enforced on the
+        // action path by looking each dispatched id up in here.
+        let action_ids = self.collect_route_action_ids(&rendered_modules, form_actions);
 
         let mut manifest = RouteManifest {
             route: route.to_string(),
@@ -392,6 +405,7 @@ impl<'a> ManifestBuilder<'a> {
             shared_slot_sources,
             shared_slot_columns,
             action_ids,
+            handler_ids,
             layout_chain: layout_chain
                 .iter()
                 .map(|layout| layout.name.clone())
@@ -524,8 +538,8 @@ impl<'a> ManifestBuilder<'a> {
         self.boundary_name(self.component_id_for_rel_path(rel.as_path())?)
     }
 
-    /// Collect the TS-action handler names + wire IDs **this route's leaf
-    /// module declares**.
+    /// The TS-action names + wire IDs declared in **any module this route
+    /// renders**: its route file, its layouts, and every component they render.
     ///
     /// ## This was a stub, and the stub was load-bearing
     ///
@@ -533,7 +547,7 @@ impl<'a> ManifestBuilder<'a> {
     /// C would fill it — so `RouteManifest.action_ids` was `[]` in every
     /// manifest the compiler has ever emitted, and any consumer of it was
     /// reading a field that could not be non-empty. AUTH § 8.1.3's action gate
-    /// is that consumer: it asks *which route declared this action* in order to
+    /// is that consumer: it asks *which route renders this action* in order to
     /// apply that route's `export const auth`. Against the stub the gate
     /// compiled, tested green against a hand-written manifest, and refused
     /// nothing in a real build.
@@ -544,41 +558,51 @@ impl<'a> ManifestBuilder<'a> {
     /// the *input it judges* is unreachable, so every test that supplies the
     /// input itself passes.
     ///
-    /// ## Where the attribution comes from
+    /// ## T-0075 · the leaf alone was the fourth time
     ///
-    /// The same place [`Self::extract_route_auth`] reads its declaration: the
-    /// route leaf's parsed module. `action_declarations` is populated by the
-    /// `action()` extractor on every parse, so both halves of the rule — the
-    /// gate and the actions it governs — are read off one module, and a route
-    /// cannot acquire a gate that names actions from a different file.
+    /// The fix for the stub read the route **leaf** module only. An action
+    /// declared beside its form in a component, or in a layout, belonged to no
+    /// route, so no gate covered it: a gated page answered 401 to a stranger
+    /// while the action its form posts to ran for them (found by `albedo
+    /// exposure`, reproduced over HTTP). The modules come from the same walk as
+    /// the route's reads now, so what a route can be made to *do* and what it
+    /// can be made to *show* cannot disagree.
     ///
     /// `action_id` is `FNV-1a-32(name)` via [`allocate_form_action_id`], the
     /// same hash the renderers stamp into `data-albedo-action` and the form path
     /// recomputes from the URL segment, so this introduces no second naming
-    /// scheme.
-    fn collect_route_action_ids(&self, root_component: ComponentId) -> Vec<RouteActionEntry> {
+    /// scheme. Module order then declaration order, so the manifest is
+    /// byte-stable.
+    ///
+    /// Plus every action a rendered form names (`form_actions`), declared
+    /// wherever: a form is the element that invokes a named action, so a page
+    /// rendering one is a page the action is run from. An `actions.ts` that
+    /// renders nothing is reached only this way (Codex, T-0075 verify).
+    fn collect_route_action_ids(
+        &self,
+        modules: &[String],
+        form_actions: Vec<RouteActionEntry>,
+    ) -> Vec<RouteActionEntry> {
         let Some(compiled) = self.compiled_render_project.as_ref() else {
             return Vec::new();
         };
-        let Some(component) = self.components.get(&root_component) else {
-            return Vec::new();
-        };
-        let Some(entry) = self.component_entry_for_project(component, compiled.root.as_path())
-        else {
-            return Vec::new();
-        };
-        let Some(module) = compiled.project.module(entry.as_str()) else {
-            return Vec::new();
-        };
-
-        module
-            .action_declarations
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut out: Vec<RouteActionEntry> = modules
             .iter()
+            .filter_map(|spec| compiled.project.module(spec))
+            .flat_map(|module| module.action_declarations.iter())
+            .filter(|declaration| seen.insert(declaration.name.clone()))
             .map(|declaration| RouteActionEntry {
                 action_id: allocate_form_action_id(&declaration.name),
                 name: declaration.name.clone(),
             })
-            .collect()
+            .collect();
+        out.extend(
+            form_actions
+                .into_iter()
+                .filter(|entry| seen.insert(entry.name.clone())),
+        );
+        out
     }
 
     /// Resolve the layout chain for `route` by looking up the route's
@@ -599,7 +623,7 @@ impl<'a> ManifestBuilder<'a> {
             .iter()
             .filter_map(|layout_rel| self.component_id_for_rel_path(layout_rel.as_path()))
             .filter_map(|id| {
-                let component = self.components.get(&id)?;
+                let component = self.component_for_render(id)?;
                 Some(LayoutRef {
                     id,
                     name: component.name.clone(),
@@ -614,7 +638,7 @@ impl<'a> ManifestBuilder<'a> {
     /// plan key, so two `export default function Error()` files don't share one
     /// render plan.
     fn boundary_name(&self, id: ComponentId) -> Option<String> {
-        let component = self.components.get(&id)?;
+        let component = self.component_for_render(id)?;
         Some(crate::manifest::schema::qualified_component_name(
             &component.name,
             self.shared_name_key(component),
@@ -992,6 +1016,9 @@ impl<'a> ManifestBuilder<'a> {
         let mut partitions: BTreeSet<PartitionTopicSpec> = BTreeSet::new();
         let mut sources: BTreeSet<SourceTopicSpec> = BTreeSet::new();
         let mut columns: BTreeMap<String, ColumnReads> = BTreeMap::new();
+        let mut modules: BTreeSet<String> = BTreeSet::new();
+        let mut handlers: BTreeMap<u32, String> = BTreeMap::new();
+        let mut form_actions: BTreeMap<String, u32> = BTreeMap::new();
         while let Some(id) = stack.pop() {
             if !visited.insert(id) {
                 continue;
@@ -1006,6 +1033,23 @@ impl<'a> ManifestBuilder<'a> {
             else {
                 continue;
             };
+            // T-0075 · what this component can be made to do from the browser:
+            // the actions its module declares and the inline handlers bound to
+            // its elements. Both belong to this route's gate because this route
+            // renders them — the same equality the reads below rest on.
+            modules.insert(meta.module_spec.clone());
+            for form in &meta.forms {
+                form_actions.insert(form.action_name.clone(), form.action_id);
+            }
+            for (handler, proxy_id) in meta.handlers.iter().zip(&meta.proxy_ids) {
+                handlers.insert(
+                    *proxy_id,
+                    format!(
+                        "{}:{}#{}",
+                        meta.function_name, handler.event_name, handler.handler_idx
+                    ),
+                );
+            }
             topics.extend(meta.static_topics().map(str::to_string));
             partitions.extend(meta.partition_specs());
             sources.extend(meta.source_specs());
@@ -1039,6 +1083,15 @@ impl<'a> ManifestBuilder<'a> {
                     ColumnReads::Only(fields) => Some((key, fields.into_iter().collect())),
                     ColumnReads::All => None,
                 })
+                .collect(),
+            modules: modules.into_iter().collect(),
+            handlers: handlers
+                .into_iter()
+                .map(|(action_id, name)| RouteActionEntry { name, action_id })
+                .collect(),
+            form_actions: form_actions
+                .into_iter()
+                .map(|(name, action_id)| RouteActionEntry { name, action_id })
                 .collect(),
         }
     }
@@ -1088,6 +1141,16 @@ impl<'a> ManifestBuilder<'a> {
         // real placeholder div inline (instead of nothing) at its authored spot.
         let _island_anchor_guard =
             crate::runtime::eval::core::install_island_placeholders(layout_island_map);
+        // T-0082 · and defer only those islands. A layout is rendered once, at
+        // build time, so every other child is the layout's static markup —
+        // `collect_layout_islands` walks Tier-B children as exactly that. The
+        // route's skip set (every Tier-B and Tier-C name) used to cover layout
+        // renders too, so a Tier-B child of a layout — a form whose module
+        // imports `albedo` — had no anchor and rendered as nothing. It survived
+        // only when imported under another name, because the skip lookup used
+        // the tag; resolving the tag to its component closed that by accident.
+        let layout_skip: HashSet<String> = layout_island_map.keys().cloned().collect();
+        let _layout_skip_guard = crate::runtime::eval::core::install_island_skip_set(&layout_skip);
 
         let mut accumulated = leaf_html;
         for layout in layout_chain.iter().rev() {
@@ -1215,12 +1278,14 @@ impl<'a> ManifestBuilder<'a> {
                         if !emitted.insert(id) {
                             continue;
                         }
-                        let node = self.build_tier_c_node(
+                        let Some(node) = self.build_tier_c_node(
                             id,
                             Some(LAYOUT_ISLAND_PARENT.to_string()),
                             order_counter,
                             assets,
-                        );
+                        ) else {
+                            continue;
+                        };
                         map.insert(self.island_key(id), node.placeholder_id.clone());
                         nodes.push(node);
                     }
@@ -1273,7 +1338,9 @@ impl<'a> ManifestBuilder<'a> {
                 // `traverse` mints for the node, or the serve path replaces
                 // nothing and the hole stays empty forever.
                 Some(tier @ (Tier::B | Tier::C)) => {
-                    let component = self.component_or_panic(id);
+                    let Some(component) = self.component_for_render(id) else {
+                        continue;
+                    };
                     let prefix = if tier == Tier::B { 'b' } else { 'c' };
                     map.insert(
                         self.island_key(id),
@@ -1338,7 +1405,7 @@ impl<'a> ManifestBuilder<'a> {
                 // Tier-A's HTML — they remain separate async islands)
                 // keep their original body-anchor placement.
                 if !inlined_under_tier_a {
-                    tier_a_root.push(self.render_static(
+                    tier_a_root.extend(self.render_static(
                         id,
                         parent_placeholder.clone(),
                         order_counter,
@@ -1360,18 +1427,22 @@ impl<'a> ManifestBuilder<'a> {
                 }
             }
             Tier::B => {
-                let component = self.component_or_panic(id);
+                let Some(component) = self.component_for_render(id) else {
+                    return;
+                };
                 let placeholder_id = format!(
                     "__b_{}_{}",
                     slugify(component.name.as_str()),
                     component.id.as_u64()
                 );
-                let mut node = self.build_tier_b_node(
+                let Some(mut node) = self.build_tier_b_node(
                     id,
                     parent_placeholder,
                     placeholder_id.clone(),
                     order_counter,
-                );
+                ) else {
+                    return;
+                };
 
                 self.collect_tier_a_children(
                     id,
@@ -1398,7 +1469,12 @@ impl<'a> ManifestBuilder<'a> {
                 }
             }
             Tier::C => {
-                tier_c.push(self.build_tier_c_node(id, parent_placeholder, order_counter, assets));
+                tier_c.extend(self.build_tier_c_node(
+                    id,
+                    parent_placeholder,
+                    order_counter,
+                    assets,
+                ));
             }
         }
     }
@@ -1413,7 +1489,7 @@ impl<'a> ManifestBuilder<'a> {
         for child in self.sorted_children(root) {
             match self.tier_of(child) {
                 Some(Tier::A) => {
-                    output.push(self.render_static(
+                    output.extend(self.render_static(
                         child,
                         Some(parent_placeholder.to_string()),
                         order_counter,
@@ -1431,9 +1507,9 @@ impl<'a> ManifestBuilder<'a> {
         parent_placeholder: Option<String>,
         placeholder_id: String,
         order_counter: &mut u32,
-    ) -> TierBNode {
-        let component = self.component_or_panic(id);
-        let metadata = self.metadata_or_panic(id);
+    ) -> Option<TierBNode> {
+        let component = self.component_for_render(id)?;
+        let metadata = self.metadata.get(&id)?;
 
         // Phase P · pre-render through CompiledProject + Phase K so
         // the manifest carries real HTML + the BindEvent / SetTextRef
@@ -1445,7 +1521,7 @@ impl<'a> ManifestBuilder<'a> {
             .map_or_else(|| (None, Vec::new()), |(html, bytes)| (Some(html), bytes));
 
         let component_key = self.shared_name_key(component);
-        TierBNode {
+        Some(TierBNode {
             component_id: component.name.clone(),
             component_key,
             placeholder_id,
@@ -1472,7 +1548,7 @@ impl<'a> ManifestBuilder<'a> {
             )),
             initial_html,
             initial_opcode_frame,
-        }
+        })
     }
 
     /// Phase P · render `component` through `CompiledProject` + Phase
@@ -1563,9 +1639,9 @@ impl<'a> ManifestBuilder<'a> {
         parent_placeholder: Option<String>,
         order_counter: &mut u32,
         assets: &AssetManifest,
-    ) -> TierCNode {
-        let component = self.component_or_panic(id);
-        let metadata = self.metadata_or_panic(id);
+    ) -> Option<TierCNode> {
+        let component = self.component_for_render(id)?;
+        let metadata = self.metadata.get(&id)?;
 
         let bundle_path = assets
             .chunks
@@ -1579,7 +1655,7 @@ impl<'a> ManifestBuilder<'a> {
             .cloned()
             .unwrap_or_else(|| format!("/_albedo/chunks/{}.js", slugify(component.name.as_str())));
 
-        TierCNode {
+        Some(TierCNode {
             component_id: component.name.clone(),
             component_key: self.shared_name_key(component),
             placeholder_id: format!(
@@ -1607,7 +1683,7 @@ impl<'a> ManifestBuilder<'a> {
             // the serve path cannot tell the two apart, because both need the
             // request and neither can be rendered without one.
             dynamic_prop_keys: self.dynamic_prop_keys_for_component(component),
-        }
+        })
     }
 
     fn render_static(
@@ -1615,8 +1691,8 @@ impl<'a> ManifestBuilder<'a> {
         id: ComponentId,
         parent_placeholder: Option<String>,
         order_counter: &mut u32,
-    ) -> RenderedNode {
-        let component = self.component_or_panic(id);
+    ) -> Option<RenderedNode> {
+        let component = self.component_for_render(id)?;
         let placeholder_id = format!(
             "__a_{}_{}",
             slugify(component.name.as_str()),
@@ -1627,7 +1703,7 @@ impl<'a> ManifestBuilder<'a> {
             Err(error) => self.refuse_static_render(component, error),
         };
 
-        RenderedNode {
+        Some(RenderedNode {
             component_id: component.name.clone(),
             placeholder_id,
             html,
@@ -1636,7 +1712,7 @@ impl<'a> ManifestBuilder<'a> {
                 slot: "default".to_string(),
                 order: next_order(order_counter),
             },
-        }
+        })
     }
 
     fn collect_shell_placeholders(
@@ -1947,7 +2023,9 @@ impl<'a> ManifestBuilder<'a> {
             // Static modules must participate in exact-path matching too: a
             // longer static path can end in a deferred module's path. Its own
             // key stays out of the skip set, so it still renders normally.
-            let component = &self.components[&id];
+            let Some(component) = self.components.get(&id) else {
+                continue;
+            };
             if self.shared_name_key(component).is_none() {
                 continue;
             }
@@ -1959,35 +2037,55 @@ impl<'a> ManifestBuilder<'a> {
         table
     }
 
+    fn component_for_render(&self, id: ComponentId) -> Option<&Component> {
+        if let Some(component) = self.components.get(&id) {
+            return Some(component);
+        }
+        self.static_render_failures
+            .borrow_mut()
+            .push(StaticRenderFailure {
+                kind: crate::manifest::schema::RenderFailureKind::StaticRender,
+                component: format!("{id:?}"),
+                module_path: "<component graph>".to_string(),
+                error: format!("missing component {id:?} while building the route manifest"),
+            });
+        None
+    }
+
+    /// The components `id` renders: its dependency edges, less the ones that
+    /// exist only to load a file, plus the components declared beside it
+    /// that it names (T-0082 — see `Component::same_file_children`).
     fn sorted_children(&self, id: ComponentId) -> Vec<ComponentId> {
+        let (same_file, load_only) = self
+            .components
+            .get(&id)
+            .map(|component| {
+                (
+                    component.same_file_children.as_slice(),
+                    component.load_only_dependencies.as_slice(),
+                )
+            })
+            .unwrap_or_default();
         let mut children = self
             .graph
             .get_dependencies(&id)
             .into_iter()
+            .filter(|child| !load_only.contains(child))
+            .chain(same_file.iter().copied())
             // Module-only dependencies (data/util) are linked on the server via
             // the manifest's dependency edges but have no JSX to render — never
             // walk them as renderable children (would static-render a data file).
             .filter(|child| {
-                !self
-                    .components
-                    .get(child)
-                    .is_some_and(|component| component.is_module_only)
+                *child != id
+                    && !self
+                        .components
+                        .get(child)
+                        .is_some_and(|component| component.is_module_only)
             })
             .collect::<Vec<_>>();
         children.sort_unstable_by_key(super::super::types::ComponentId::as_u64);
+        children.dedup();
         children
-    }
-
-    fn component_or_panic(&self, id: ComponentId) -> &Component {
-        self.components
-            .get(&id)
-            .unwrap_or_else(|| panic!("missing component '{id:?}' while building manifest"))
-    }
-
-    fn metadata_or_panic(&self, id: ComponentId) -> &ComponentTierMetadata {
-        self.metadata
-            .get(&id)
-            .unwrap_or_else(|| panic!("missing tier metadata for component '{id:?}'"))
     }
 }
 
@@ -2450,34 +2548,8 @@ const fn next_order(counter: &mut u32) -> u32 {
 /// Mirrors `src/bin/albedo.rs::base64_encode` so the dev path and
 /// production manifest emit identical bootstrap script payloads.
 fn base64_encode(input: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let (chunks, rem) = input.as_chunks::<3>();
-    for chunk in chunks {
-        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
-        out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
-        out.push(ALPHABET[((n >> 12) & 0x3f) as usize] as char);
-        out.push(ALPHABET[((n >> 6) & 0x3f) as usize] as char);
-        out.push(ALPHABET[(n & 0x3f) as usize] as char);
-    }
-    match rem.len() {
-        1 => {
-            let n = u32::from(rem[0]) << 16;
-            out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
-            out.push(ALPHABET[((n >> 12) & 0x3f) as usize] as char);
-            out.push('=');
-            out.push('=');
-        }
-        2 => {
-            let n = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
-            out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
-            out.push(ALPHABET[((n >> 12) & 0x3f) as usize] as char);
-            out.push(ALPHABET[((n >> 6) & 0x3f) as usize] as char);
-            out.push('=');
-        }
-        _ => {}
-    }
-    out
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(input)
 }
 
 fn slugify(value: &str) -> String {
@@ -2581,7 +2653,7 @@ fn longest_common_dir_prefix(paths: &[String]) -> usize {
     };
 
     let mut len = first.len();
-    for other in &paths[1..] {
+    for other in paths.iter().skip(1) {
         let shared = first
             .as_bytes()
             .iter()
@@ -2595,8 +2667,10 @@ fn longest_common_dir_prefix(paths: &[String]) -> usize {
     // `/tmp/ac/y` share the bytes `/tmp/a`, but the shared *directory* is
     // `/tmp/`. Slicing after an ASCII '/' is also always a valid char boundary,
     // so a multi-byte path can't panic here.
-    first.as_bytes()[..len]
+    first
+        .as_bytes()
         .iter()
+        .take(len)
         .rposition(|byte| *byte == b'/')
         .map_or(0, |index| index + 1)
 }
@@ -2622,6 +2696,36 @@ mod tests {
         WT_STREAM_SLOT_CONTROL, WT_STREAM_SLOT_PATCHES, WT_STREAM_SLOT_PREFETCH,
         WT_STREAM_SLOT_SHELL,
     };
+
+    #[test]
+    fn missing_component_with_metadata_does_not_panic() {
+        use super::{ComponentTierMetadata, ManifestBuilder};
+        use crate::manifest::schema::{AssetManifest, HydrationMode, Tier};
+        use crate::{effects::EffectProfile, graph::ComponentGraph, types::ComponentId};
+        use std::collections::HashMap;
+
+        let graph = ComponentGraph::new();
+        let root = ComponentId::new(999);
+        for tier in [Tier::A, Tier::B, Tier::C] {
+            let metadata = HashMap::from([(
+                root,
+                ComponentTierMetadata {
+                    tier,
+                    hydration_mode: HydrationMode::None,
+                    effect_profile: EffectProfile::default(),
+                },
+            )]);
+            let builder = ManifestBuilder::new(&graph, metadata, 100);
+            let route = builder.build_route_manifest("/", root, &AssetManifest::default());
+            assert!(route.tier_a_root.is_empty());
+            assert!(route.tier_b.is_empty());
+            assert!(route.tier_c.is_empty());
+            let failures = builder.take_static_render_failures();
+            assert_eq!(failures.len(), 1);
+            assert!(failures[0].error.contains("missing component"));
+            assert!(failures[0].component.contains("999"));
+        }
+    }
 
     fn strip(paths: &[&str]) -> Vec<String> {
         let owned: Vec<String> = paths.iter().map(|p| (*p).to_string()).collect();

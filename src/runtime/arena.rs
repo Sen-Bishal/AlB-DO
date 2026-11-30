@@ -123,6 +123,10 @@ struct Region {
 impl Region {
     fn new(cap: usize) -> Self {
         let cap = round_up(cap.max(ALLOC_ALIGN));
+        #[allow(
+            clippy::expect_used,
+            reason = "callers pass constants via with_default_caps; an impossible capacity is a programming error"
+        )]
         let layout = Layout::from_size_align(cap, ALLOC_ALIGN).expect("arena region layout");
         // SAFETY: cap is non-zero and the layout is valid.
         let base = unsafe { alloc::alloc(layout) };
@@ -168,6 +172,10 @@ impl Region {
 
 impl Drop for Region {
     fn drop(&mut self) {
+        #[allow(
+            clippy::expect_used,
+            reason = "self.cap is unchanged from the Layout validated by Region::new"
+        )]
         let layout = Layout::from_size_align(self.cap, ALLOC_ALIGN).expect("arena region layout");
         // SAFETY: `base`/`cap` are exactly what we allocated in `new`.
         unsafe { alloc::dealloc(self.base as *mut u8, layout) };
@@ -231,6 +239,10 @@ pub struct ArenaStats {
 }
 
 impl ArenaControl {
+    /// Create an arena with the requested persistent capacity.
+    ///
+    /// # Panics
+    /// Panics if `persistent_cap` is beyond what `Layout` can describe.
     pub fn new(persistent_cap: usize) -> Arc<Self> {
         Arc::new(Self {
             persistent: Region::new(persistent_cap),

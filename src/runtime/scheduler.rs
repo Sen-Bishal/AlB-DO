@@ -94,6 +94,10 @@ impl OvertakeZoneScheduler {
     pub fn new(config: SchedulerConfig) -> Self {
         let config = config.normalized();
         let hot_set_registry = HotSetRegistry::new();
+        #[allow(
+            clippy::expect_used,
+            reason = "new registry is empty, so cannot exceed HOT_SET_MAX"
+        )]
         let sentinel_ring =
             SentinelRing::from_registry(&hot_set_registry).expect("empty hot set is always valid");
 

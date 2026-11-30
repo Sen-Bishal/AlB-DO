@@ -1472,7 +1472,7 @@ pub fn is_valid_role_name(role: &str) -> bool {
     let bytes = role.as_bytes();
     !bytes.is_empty()
         && bytes.len() <= 32
-        && bytes[0].is_ascii_lowercase()
+        && bytes.first().is_some_and(u8::is_ascii_lowercase)
         && bytes
             .iter()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')

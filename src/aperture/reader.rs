@@ -666,6 +666,7 @@ mod tests {
         block.get_mut("github").unwrap().auth = Some(AuthDecl {
             bearer: Some("super-secret".to_string()),
             bearer_env: None,
+            basic_env: None,
             scope: Some(AuthScope::App),
         });
 

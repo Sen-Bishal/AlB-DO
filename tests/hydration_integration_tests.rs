@@ -400,8 +400,9 @@ globalThis.__ALBEDO_HYDRATE_ISLAND=function(island){{if(island.component_id===31
 // A Tier-C island is rendered server-side. The resulting HTML carries
 // `data-albedo-island="{id}"` on the root element. The client runtime
 // (`albedo-client.js`) is loaded, the island self-registers, the bootstrap
-// fires on the first click (interaction trigger), hydration adopts the server
-// node, and the second click advances local state — all with zero network.
+// wakes it on the first click (interaction trigger), hydration adopts the
+// server node, and that same click — then a second — advance local state, all
+// with zero network.
 //
 // This is the full SSR → bootstrap → hydrateIsland → setState cycle driven
 // under QuickJS with a compact DOM shim, proving the three slices (A3.1
@@ -409,8 +410,8 @@ globalThis.__ALBEDO_HYDRATE_ISLAND=function(island){{if(island.component_id===31
 
 const CLIENT_RUNTIME_A33: &str = include_str!("../assets/albedo-client.js");
 
-// Reuse the DOM shim from client_hydration.rs verbatim — same contract, same
-// shim. Inlined here so the integration tests have no cross-file const dep.
+// Phase-aware version of the DOM shim from client_hydration.rs, inlined here
+// so the integration tests have no cross-file const dependency.
 const DOM_SHIM_A33: &str = r#"
 globalThis.__net = 0;
 globalThis.fetch = function () { globalThis.__net++; return {}; };
@@ -459,15 +460,46 @@ function makeElement(tag) {
   node.getAttribute = function (k) {
     return Object.prototype.hasOwnProperty.call(node.attributes, k) ? node.attributes[k] : null;
   };
-  node.addEventListener = function (t, fn) { (node.listeners[t] || (node.listeners[t] = [])).push(fn); };
-  node.removeEventListener = function (t, fn) {
-    var l = node.listeners[t];
-    if (l) { var i = l.indexOf(fn); if (i >= 0) { l.splice(i, 1); } }
+  // Listeners keep their phase: `capture` from `true` or `{ capture: true }`,
+  // as the DOM reads the third argument.
+  function isCapture(opts) { return opts === true || !!(opts && opts.capture); }
+  node.addEventListener = function (t, fn, opts) {
+    var list = node.listeners[t] || (node.listeners[t] = []);
+    var capture = isCapture(opts);
+    for (var i = 0; i < list.length; i++) { if (list[i].fn === fn && list[i].capture === capture) { return; } }
+    list.push({ fn: fn, capture: capture });
   };
+  node.removeEventListener = function (t, fn, opts) {
+    var list = node.listeners[t];
+    var capture = isCapture(opts);
+    if (!list) { return; }
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].fn === fn && list[i].capture === capture) { list[i].removed = true; list.splice(i, 1); return; }
+    }
+  };
+  // Dispatch the way the DOM does (the part T-0057 turns on): the path is
+  // fixed when dispatch starts — capture listeners from the root down to the
+  // target's parent, then at the target its capture listeners and then the
+  // rest, then the bubble listeners back up. Each node's list is copied when
+  // the event REACHES it, so a listener added to a node the event has not
+  // reached yet is called, and one removed before its turn is not.
   node.__dispatch = function (t) {
-    var l = (node.listeners[t] || []).slice();
-    var ev = { type: t, target: node };
-    for (var i = 0; i < l.length; i++) { l[i](ev); }
+    var path = [];
+    for (var n = node; n; n = n.parentNode) { path.push(n); }
+    var ev = { type: t, target: node, currentTarget: null, defaultPrevented: false,
+      preventDefault: function () { ev.defaultPrevented = true; }, stopPropagation: function () {} };
+    function invoke(at, wantCapture) {
+      var list = (at.listeners && at.listeners[t] || []).slice();
+      ev.currentTarget = at;
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].removed || list[i].capture !== wantCapture) { continue; }
+        list[i].fn.call(at, ev);
+      }
+    }
+    for (var i = path.length - 1; i >= 1; i--) { invoke(path[i], true); }
+    invoke(node, true);
+    invoke(node, false);
+    for (var j = 1; j < path.length; j++) { invoke(path[j], false); }
   };
   Object.defineProperty(node, 'firstChild', {
     get: function () { return node.childNodes.length ? node.childNodes[0] : null; },
@@ -624,19 +656,24 @@ globalThis.__button = button;
         ctx.eval::<(), _>(bootstrap_script)
             .expect("bootstrap should evaluate");
 
-        // First click → bootstrap listener fires → hydrateIslandDescriptor →
-        // adopts server button, wires component's onClick.
+        // First click → the bootstrap's capture listener wakes the island →
+        // hydrateIslandDescriptor adopts the server button and wires the
+        // component's onClick → the SAME click reaches that onClick (T-0057):
+        // setN(5+1) → "count: 6". Before T-0057 the wake listener ran after
+        // the click had passed its target, and this click was lost.
         ctx.eval::<(), _>("globalThis.__button.__dispatch('click');")
             .expect("first click should dispatch");
+        ctx.eval::<(), _>("globalThis.__afterFirst = globalThis.__button.firstChild.nodeValue;")
+            .expect("first-click text should read");
 
-        // Second click → component's onClick fires → setN(5+1) → reconcile →
-        // text node patches to "count: 6".
+        // Second click → the component's onClick alone → "count: 7".
         ctx.eval::<(), _>("globalThis.__button.__dispatch('click');")
             .expect("second click should dispatch");
 
         ctx.eval::<String, _>(
             r"JSON.stringify({
   hydrated: globalThis.__button.getAttribute('data-albedo-hydrated'),
+  afterFirst: globalThis.__afterFirst,
   text: globalThis.__button.firstChild.nodeValue,
   sameNode: globalThis.__domRoot.firstChild === globalThis.__button,
   network: globalThis.__net,
@@ -653,10 +690,15 @@ globalThis.__button = button;
         value["hydrated"], "true",
         "island root must be marked hydrated"
     );
-    // The second click advanced local state — no server round-trip.
+    // The click that woke the island was handled by it (T-0057), and the
+    // second advanced it again — no server round-trip either time.
     assert_eq!(
-        value["text"], "count: 6",
-        "client state must advance on click"
+        value["afterFirst"], "count: 6",
+        "the click that wakes the island must reach its handler"
+    );
+    assert_eq!(
+        value["text"], "count: 7",
+        "client state must advance on every click"
     );
     // The server DOM node was adopted, not recreated.
     assert_eq!(
@@ -667,6 +709,176 @@ globalThis.__button = button;
     assert_eq!(
         value["network"], 0,
         "Tier-C interaction must not round-trip"
+    );
+}
+
+// ── T-0057 · the event that wakes an island is the island's ──────────────────
+//
+// An `interaction` island sleeps until the reader touches it. The bootstrap's
+// wake listener sat on the island ROOT in the bubble phase, so it ran after the
+// event had already passed the button inside: the handlers hydration attached
+// were too late for it, and nothing replayed it. A real mouse survived only
+// because `pointerdown` woke the island before its `click`; a bare `click` —
+// `element.click()`, a label activating its control, a screen reader's
+// activation — was lost. In Chrome, one `element.click()` left the counter at 0.
+//
+// The fix listens in the CAPTURE phase and hydrates there, before the event
+// reaches the button, so the event arrives at handlers that now exist. These
+// run under the propagating shim above (DOM_SHIM_A33 `__dispatch`).
+const NESTED_COUNTER_TSX: &str = r#"
+import { useState } from "react";
+export default function Counter(props) {
+  const [n, setN] = useState(props.start || 0);
+  return <div className="probe"><button onClick={() => setN(n + 1)}>{"count: " + n}</button></div>;
+}
+"#;
+
+/// Renders a nested one-button island (root `div` > `button`) at count 5,
+/// boots it under QuickJS, dispatches `events` on the BUTTON in order, and
+/// reports the button's text, how many wake listeners are left on the root,
+/// and whether anything touched the network.
+fn nested_island_after(events: &[&str]) -> serde_json::Value {
+    const ISLAND_ID: u64 = 78;
+    let mut renderer = create_renderer();
+    let manifest = RenderManifestV2 {
+        schema_version: "2.0".to_string(),
+        generated_at: "2026-11-16T00:00:00Z".to_string(),
+        components: vec![component(
+            ISLAND_ID,
+            "Counter",
+            "components/counter",
+            Tier::C,
+            HydrationMode::OnInteraction,
+            Vec::new(),
+        )],
+        parallel_batches: vec![vec![ISLAND_ID]],
+        critical_path: vec![ISLAND_ID],
+        vendor_chunks: Vec::new(),
+        ..RenderManifestV2::legacy_defaults()
+    };
+    let mut sources = std::collections::HashMap::new();
+    sources.insert(
+        "components/counter".to_string(),
+        "(props) => '<div class=\"probe\"><button>count: ' + (props.start || 0) + '</button></div>'"
+            .to_string(),
+    );
+    renderer
+        .register_manifest_modules(&manifest, &sources)
+        .expect("manifest registration should succeed");
+    let result = renderer
+        .render_route_with_manifest_hydration(
+            &RouteRenderRequest {
+                entry: "components/counter".to_string(),
+                props_json: r#"{"start":5}"#.to_string(),
+                module_order: Vec::new(),
+                hydration_payload: None,
+                host_json: None,
+            },
+            &manifest,
+        )
+        .expect("render should succeed");
+    let island_script =
+        compile_client_island_module("components/counter", NESTED_COUNTER_TSX, ISLAND_ID)
+            .expect("nested counter should compile to a browser module");
+    let bootstrap_tag = result
+        .head_tags
+        .iter()
+        .find(|tag| tag.contains(HYDRATION_BOOTSTRAP_ELEMENT_ID))
+        .expect("bootstrap script tag must be present");
+    let bootstrap_script = script_body(bootstrap_tag);
+    let payload_json = serde_json::to_string(&result.hydration_payload)
+        .expect("hydration payload should be JSON-serialisable");
+    let events_json = serde_json::to_string(events).expect("events serialise");
+
+    let runtime = Runtime::new().expect("quickjs runtime should initialise");
+    let context = Context::full(&runtime).expect("quickjs context should initialise");
+    let summary: String = context.with(|ctx| {
+        ctx.eval::<(), _>(DOM_SHIM_A33)
+            .expect("DOM shim should evaluate");
+        ctx.eval::<(), _>(CLIENT_RUNTIME_A33)
+            .expect("client runtime should evaluate");
+        ctx.eval::<(), _>(island_script.as_str())
+            .expect("island script should evaluate");
+        ctx.eval::<(), _>(format!("globalThis.__payloadText = {payload_json};").as_str())
+            .expect("payload setup should evaluate");
+        ctx.eval::<(), _>(
+            format!(
+                r"
+var page = document.createElement('main');
+var root = document.createElement('div');
+root.setAttribute('class', 'probe');
+root.setAttribute('data-albedo-island', '{ISLAND_ID}');
+var button = document.createElement('button');
+button.appendChild(document.createTextNode('count: 5'));
+root.appendChild(button);
+page.appendChild(root);
+globalThis.__domRoot = page;
+globalThis.__root = root;
+globalThis.__button = button;
+"
+            )
+            .as_str(),
+        )
+        .expect("DOM setup should evaluate");
+        ctx.eval::<(), _>(bootstrap_script)
+            .expect("bootstrap should evaluate");
+        ctx.eval::<(), _>(
+            format!(
+                "{events_json}.forEach(function (t) {{ globalThis.__button.__dispatch(t); }});"
+            )
+            .as_str(),
+        )
+        .expect("events should dispatch");
+        ctx.eval::<String, _>(
+            r"JSON.stringify({
+  text: globalThis.__button.firstChild.nodeValue,
+  hydrated: globalThis.__root.getAttribute('data-albedo-hydrated'),
+  wakeListenersLeft: ['click', 'keydown', 'pointerdown', 'touchstart'].reduce(function (sum, t) {
+    return sum + (globalThis.__root.listeners[t] || []).length;
+  }, 0),
+  network: globalThis.__net,
+})",
+        )
+        .expect("summary should serialize")
+    });
+    serde_json::from_str(&summary).expect("summary should be valid JSON")
+}
+
+#[test]
+fn a_bare_click_on_a_sleeping_island_is_handled_by_it() {
+    let after = nested_island_after(&["click"]);
+    assert_eq!(after["hydrated"], "true", "the click must wake the island");
+    assert_eq!(
+        after["text"], "count: 6",
+        "the click that woke the island must reach its handler, not be spent waking it"
+    );
+    assert_eq!(after["network"], 0);
+}
+
+#[test]
+fn a_mouse_press_then_its_click_counts_once() {
+    // A real mouse: `pointerdown` wakes the island, then the `click` lands.
+    let after = nested_island_after(&["pointerdown", "click"]);
+    assert_eq!(
+        after["text"], "count: 6",
+        "one press must count once, not twice"
+    );
+}
+
+#[test]
+fn the_wake_listeners_go_after_the_first_wake() {
+    let after = nested_island_after(&["keydown"]);
+    assert_eq!(
+        after["hydrated"], "true",
+        "a key press must wake the island"
+    );
+    assert_eq!(
+        after["wakeListenersLeft"], 0,
+        "after waking, the island root must carry none of the four wake listeners"
+    );
+    assert_eq!(
+        after["text"], "count: 5",
+        "a key press that is not activation changes nothing"
     );
 }
 
@@ -787,4 +999,174 @@ fn tier_c_island_containing_a_link_renders_instead_of_an_empty_placeholder() {
         "island marker must be present or hydration can never find the node: got {:?}",
         result.html
     );
+}
+
+// Bootstrap lifecycle probes share the propagating DOM but count actual calls,
+// so an idempotent client runtime cannot hide redundant wake attempts.
+fn interaction_bootstrap_probe(setup: &str, actions: &str) -> serde_json::Value {
+    let runtime = Runtime::new().expect("quickjs runtime should initialize");
+    let context = Context::full(&runtime).expect("quickjs context should initialize");
+    let summary: String = context.with(|ctx| {
+        ctx.eval::<(), _>(DOM_SHIM_A33)
+            .expect("DOM shim should evaluate");
+        ctx.eval::<(), _>(
+            r#"
+var page = makeElement('main');
+var roots = [];
+var calls = [];
+var errors = 0;
+globalThis.__domRoot = page;
+for (var i = 0; i < 2; i++) {
+  var root = makeElement('div');
+  root.setAttribute('data-albedo-island', String(i));
+  root.appendChild(makeElement('button'));
+  page.appendChild(root);
+  roots.push(root);
+}
+globalThis.__payloadText = JSON.stringify({version:'1.0', checksum:'abc123', islands:[
+  {component_id:0, trigger:'interaction'}, {component_id:1, trigger:'interaction'}
+]});
+globalThis.console.error = function () { errors++; };
+globalThis.__ALBEDO_HYDRATE_ISLAND = function (island) { calls.push(island.component_id); };
+"#,
+        )
+        .expect("probe setup should evaluate");
+        ctx.eval::<(), _>(setup)
+            .expect("probe variation should evaluate");
+        let bootstrap =
+            dom_render_compiler::hydration::script::build_bootstrap_script("abc123", "1.0");
+        ctx.eval::<(), _>(bootstrap.as_str())
+            .expect("bootstrap should evaluate");
+        ctx.eval::<(), _>(actions)
+            .expect("probe actions should evaluate");
+        ctx.eval(
+            r#"JSON.stringify({calls:calls, errors:errors, remaining:roots.map(function (root) {
+              return ['click','keydown','pointerdown','touchstart'].reduce(function (sum, type) {
+                return sum + (root.listeners[type] || []).length;
+              }, 0);
+            })})"#,
+        )
+        .expect("probe summary should serialize")
+    });
+    serde_json::from_str(&summary).expect("summary should be valid JSON")
+}
+
+#[test]
+fn every_first_wake_type_removes_all_listeners_before_reentrant_input() {
+    for first in ["click", "keydown", "pointerdown", "touchstart"] {
+        let result = interaction_bootstrap_probe(
+            r#"globalThis.__ALBEDO_HYDRATE_ISLAND = function (island) {
+              calls.push(island.component_id);
+              ['click','keydown','pointerdown','touchstart'].forEach(function (type) {
+                roots[island.component_id].firstChild.__dispatch(type);
+              });
+            };"#,
+            &format!("roots[0].firstChild.__dispatch('{first}');"),
+        );
+        assert_eq!(result["calls"], serde_json::json!([0]), "first: {first}");
+        assert_eq!(result["remaining"], serde_json::json!([0, 4]));
+    }
+}
+
+#[test]
+fn throwing_interaction_hydration_is_logged_once_and_leaves_sibling_usable() {
+    let result = interaction_bootstrap_probe(
+        r#"globalThis.__ALBEDO_HYDRATE_ISLAND = function (island) {
+          calls.push(island.component_id);
+          if (island.component_id === 0) { throw new Error('broken island'); }
+        };"#,
+        r#"roots[0].firstChild.__dispatch('click');
+        roots[0].firstChild.__dispatch('pointerdown');
+        roots[1].firstChild.__dispatch('click');"#,
+    );
+    assert_eq!(result["calls"], serde_json::json!([0, 1]));
+    assert_eq!(result["errors"], 1);
+    assert_eq!(result["remaining"], serde_json::json!([0, 0]));
+}
+
+#[test]
+fn malformed_or_incompatible_payload_does_not_arm_interaction_listeners() {
+    for payload in [
+        "{",
+        "null",
+        r#"{"version":"wrong","checksum":"abc123"}"#,
+        r#"{"version":"1.0","checksum":"wrong"}"#,
+    ] {
+        let result = interaction_bootstrap_probe(
+            &format!(
+                "globalThis.__payloadText = {};",
+                serde_json::to_string(payload).unwrap()
+            ),
+            "roots[0].firstChild.__dispatch('click');",
+        );
+        assert_eq!(result["calls"], serde_json::json!([]));
+        assert_eq!(result["remaining"], serde_json::json!([0, 0]));
+    }
+}
+
+#[test]
+fn missing_island_does_not_prevent_a_present_sibling_from_waking() {
+    let result = interaction_bootstrap_probe(
+        "page.removeChild(roots[0]);",
+        "roots[1].firstChild.__dispatch('click');",
+    );
+    assert_eq!(result["calls"], serde_json::json!([1]));
+    assert_eq!(result["remaining"], serde_json::json!([0, 0]));
+}
+
+#[test]
+fn interaction_wake_scales_to_many_independent_islands() {
+    let result = interaction_bootstrap_probe(
+        r#"var payload = JSON.parse(globalThis.__payloadText);
+        for (var i = 2; i < 512; i++) {
+          var root = makeElement('div');
+          root.setAttribute('data-albedo-island', String(i));
+          root.appendChild(makeElement('button'));
+          page.appendChild(root);
+          roots.push(root);
+          payload.islands.push({component_id:i, trigger:'interaction'});
+        }
+        globalThis.__payloadText = JSON.stringify(payload);"#,
+        r#"roots.forEach(function (root) {
+          ['touchstart','pointerdown','click','keydown','click'].forEach(function (type) {
+            root.firstChild.__dispatch(type);
+          });
+        });"#,
+    );
+    let calls = result["calls"]
+        .as_array()
+        .expect("calls should be an array");
+    assert_eq!(calls.len(), 512);
+    for (index, call) in calls.iter().enumerate() {
+        assert_eq!(
+            call.as_u64(),
+            Some(u64::try_from(index).expect("island index should fit u64"))
+        );
+    }
+    assert!(result["remaining"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|n| n == 0));
+}
+
+#[test]
+fn keyboard_and_touch_activation_each_increment_the_counter_once() {
+    for events in [
+        vec!["keydown", "click"],
+        vec!["touchstart", "pointerdown", "click"],
+    ] {
+        let after = nested_island_after(&events);
+        assert_eq!(after["text"], "count: 6");
+        assert_eq!(after["wakeListenersLeft"], 0);
+        assert_eq!(after["network"], 0);
+    }
+}
+
+#[test]
+fn a_burst_of_bare_clicks_keeps_every_activation_without_duplicate_delivery() {
+    let after = nested_island_after(&vec!["click"; 1024]);
+    assert_eq!(after["text"], "count: 1029");
+    assert_eq!(after["wakeListenersLeft"], 0);
+    assert_eq!(after["network"], 0);
 }

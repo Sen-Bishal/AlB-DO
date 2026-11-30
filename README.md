@@ -124,7 +124,9 @@ cd my-app && albedo dev
   the link cannot spend it; tokens are single-use, stored hashed, and a newer
   link voids an older one.
 - Route gating with `export const auth = "required"`; strangers are redirected
-  to the declared sign-in route.
+  to the declared sign-in route. The gate covers every action and `on*`
+  handler the page renders, wherever it is declared; a named action rendered
+  on pages with different gates fails the build.
 - `user` reaches components as a prop, and identity is a legal **partition
   key** — so `messages.where({ owner: user.id })` is row-level security that
   cannot be authored apart from the read, because the read *is* the policy.

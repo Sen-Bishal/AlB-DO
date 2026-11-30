@@ -429,6 +429,12 @@ declare module "albedo" {
   //
   //   sources: { stripe: { base: "https://api.stripe.com", auth: { bearerEnv: "STRIPE_SECRET_KEY" } } }
   //
+  // A service that wants HTTP Basic (a key id and a secret) names both:
+  //
+  //   auth: { basicEnv: { user: "RAZORPAY_KEY_ID", password: "RAZORPAY_KEY_SECRET" } }
+  //
+  // One credential per source; an unknown key inside `auth` fails the build.
+  //
   //   const res = await fetch("https://api.stripe.com/v1/checkout/sessions", { method: "POST", body });
   //
   // Don't set that header yourself: a call that brings its own is refused.

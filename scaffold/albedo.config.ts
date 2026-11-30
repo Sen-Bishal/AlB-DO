@@ -100,6 +100,27 @@ export default {
     // roles: ["admin"],
   },
 
+  // ── EXPOSURE ─────────────────────────────────────────────────────
+  //
+  // Promises about who can do what, checked against what the app actually
+  // does. `albedo build` fails while one is broken, and while one cannot be
+  // proven — a write hidden where the compiler cannot follow it counts as a
+  // break, not a pass. EXPOSURE.md lists every promise with its verdict.
+  //
+  // Each is a sentence: "<who> <does> <name>".
+  //   who:  anyone · signed-in users · role <name>
+  //   does: reads · reads every row of · adds to · changes · writes · runs
+  // e.g. "anyone reads payments", "role support changes refunds",
+  //      "signed-in users read every row of notes", "anyone runs refund".
+  //
+  // These are yours. If one fails, the app changed — not the promise.
+  exposure: {
+    never: [
+      // A guestbook entry belongs to whoever signed it.
+      "anyone changes guestbook",
+    ],
+  },
+
   // ── EMAIL ────────────────────────────────────────────────────────
   //
   // Uncomment to send mail. `sendEmail({ to, subject, text })` then works in

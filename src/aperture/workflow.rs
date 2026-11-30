@@ -656,6 +656,7 @@ mod tests {
             auth: Some(crate::aperture::AuthDecl {
                 bearer: Some(token.to_string()),
                 bearer_env: None,
+                basic_env: None,
                 scope: None,
             }),
             headers: std::collections::BTreeMap::new(),
@@ -716,6 +717,56 @@ mod tests {
                 .contains("sk_live_secret"),
             "the journal holds what the body staged and what came back, never the key"
         );
+    }
+
+    /// T-0061 — a Basic credential follows the same rule as a bearer one: on
+    /// the wire to the declared origin, and in no record the journal keeps —
+    /// neither the secret nor its base64 form.
+    #[tokio::test]
+    async fn a_basic_credential_reaches_the_wire_and_never_the_journal() {
+        let decl: crate::aperture::SourceDecl = serde_json::from_value(serde_json::json!({
+            "base": "https://api.razorpay.test",
+            "auth": { "basicEnv": { "user": "RZP_ID", "password": "RZP_SECRET" } },
+        }))
+        .expect("parses");
+        let map = std::collections::BTreeMap::from([("razorpay".to_string(), decl)]);
+        let credentials =
+            crate::aperture::SourceRegistry::from_declarations(&map, |name| match name {
+                "RZP_ID" => Some("rzp_test_1".to_string()),
+                "RZP_SECRET" => Some("s3cret".to_string()),
+                _ => None,
+            })
+            .expect("lowers")
+            .credentials()
+            .clone();
+        let transport = Arc::new(CountingTransport::always(ok_json(r#"{"id":"sub_1"}"#)));
+        let client = client(transport.clone());
+        client.install_source_credentials(credentials);
+        let mut journal = Journal::new("w", "b");
+
+        resolve_pending(
+            &client,
+            &mut journal,
+            &[staged(
+                0,
+                "POST",
+                "https://api.razorpay.test/v1/subscriptions",
+            )],
+            None,
+        )
+        .await
+        .expect("resolves");
+
+        let sent = transport.requests();
+        let auth = sent[0]
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(_, value)| value.clone());
+        assert_eq!(auth.as_deref(), Some("Basic cnpwX3Rlc3RfMTpzM2NyZXQ="));
+        let kept = journal.to_script_value().to_string();
+        assert!(!kept.contains("s3cret"), "{kept}");
+        assert!(!kept.contains("cnpwX3Rlc3RfMTpzM2NyZXQ"), "{kept}");
     }
 
     #[tokio::test]

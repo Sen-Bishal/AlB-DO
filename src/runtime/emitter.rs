@@ -350,6 +350,10 @@ mod tests {
             reads_route_params: false,
             source_hash: 0xBEEF_0000 | u64::from(id),
             import_sources: Vec::new(),
+            import_bindings: Vec::new(),
+            export_bindings: Vec::new(),
+            star_exports: Vec::new(),
+            references: Vec::new(),
             is_module_only: false,
         }
     }

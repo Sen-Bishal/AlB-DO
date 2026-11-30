@@ -23,17 +23,27 @@
 //! on the topic's own mutex. The value therefore arrives as bytes and the
 //! host is built from those bytes alone.
 //!
-//! # Ambiguity is refused, not resolved
+//! # Two templates, two payloads
 //!
-//! A row payload is keyed by topic, so every anchor bound to that topic on
-//! every client receives the same bytes. If two components render the same
-//! collection with different templates, no single payload can serve both — so a
-//! topic claimed by more than one component projects `None`, and FORGE falls
-//! back to snapshot fan-out for it. Slower, still correct, and it fails as a
-//! whole rather than painting half the clients wrong.
+//! A row payload is keyed by topic, so one payload cannot serve two components
+//! that render the same collection with different templates. Until T-0089 such
+//! a topic projected `None` and FORGE shipped only its snapshot, on the theory
+//! that this was "slower, still correct". It was not correct: a keyed list
+//! repaints only from rows, so every page reading the collection sat still —
+//! the admin page, the display page, and the tab that wrote.
+//!
+//! Now [`RowProjector::row_templates`] names each template, FORGE renders the
+//! rows once per template, and the registry sends each subscriber the rows of
+//! the template its own route renders (`ListVariant`). A subscriber is never
+//! sent another page's markup — the leak the single-template rule existed to
+//! prevent — because the variant it receives is chosen by its own route.
+//!
+//! "Template" means the module a plan entry renders, not the plan key: a route
+//! exporting `generateMetadata` registers its leaf module under a second key,
+//! and counting keys made that one component look like two readers (T-0090).
 
 use async_trait::async_trait;
-use dom_render_compiler::forge::{RenderedRows, RowProjector};
+use dom_render_compiler::forge::{RenderedRows, RowProjector, RowTemplate};
 use dom_render_compiler::manifest::schema::PartitionKeySource;
 use dom_render_compiler::transforms::shared_slot_lists::extract_keyed_rows;
 use serde_json::Value;
@@ -100,32 +110,51 @@ impl PooledRowProjector {
     /// would otherwise be sent the gated page's row markup. With two readers
     /// there is no single template anyway; the write falls back to a snapshot,
     /// which the lanes cut to each subscriber's columns.
+    ///
+    /// T-0090 · "one component" means one **template**, not one plan key. A
+    /// route that exports `generateMetadata` registers its leaf module a second
+    /// time, under the name the serve path calls the export by; both keys
+    /// render the same module, so counting keys saw two readers where there was
+    /// one and refused every live row on that route.
     fn sole_reader(&self, collection: &str) -> Option<(&String, &TierBEntryPlan)> {
         if let Some(readers) = &self.project_readers {
             if readers.get(collection).copied().unwrap_or(0) > 1 {
                 return None;
             }
         }
-        let mut found = None;
-        for entry in &self.plan {
-            let reads = entry
-                .1
-                .shared_topics
-                .iter()
-                .any(|topic| topic == collection)
-                || entry
-                    .1
+        match self.templates(collection).as_slice() {
+            [(key, plan, _)] => Some((key, plan)),
+            _ => None,
+        }
+    }
+
+    /// Every plan entry that reads `collection`, grouped by the template it
+    /// renders — its entry module — in a stable order. Each group is
+    /// `(representative key, its plan, every key rendering that template)`.
+    fn templates(&self, collection: &str) -> Vec<(&String, &TierBEntryPlan, Vec<&String>)> {
+        let mut by_entry: std::collections::BTreeMap<&str, Vec<(&String, &TierBEntryPlan)>> =
+            std::collections::BTreeMap::new();
+        for (key, plan) in &self.plan {
+            let reads = plan.shared_topics.iter().any(|topic| topic == collection)
+                || plan
                     .shared_partitions
                     .iter()
                     .any(|spec| spec.collection == collection);
             if reads {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(entry);
+                by_entry
+                    .entry(plan.entry.as_str())
+                    .or_default()
+                    .push((key, plan));
             }
         }
-        found
+        by_entry
+            .into_values()
+            .map(|mut group| {
+                group.sort_by(|a, b| a.0.cmp(b.0));
+                let (key, plan) = group[0];
+                (key, plan, group.iter().map(|(key, _)| *key).collect())
+            })
+            .collect()
     }
 
     /// The `host` object for a projected render: the collection at the value
@@ -162,25 +191,23 @@ impl PooledRowProjector {
     /// (`<h1>{user.id}'s list</h1>`) as a room component is to render its param.
     /// Putting the principal under a made-up param name would render the right
     /// rows behind the wrong heading — or throw, which costs the whole delta.
-    fn props_for(&self, collection: &str, partition: Option<&str>) -> String {
+    fn props_for(plan: &TierBEntryPlan, collection: &str, partition: Option<&str>) -> String {
         let Some(key) = partition else {
             return "{}".to_string();
         };
         let mut params = serde_json::Map::new();
         let mut user = Value::Null;
-        if let Some((_, plan)) = self.sole_reader(collection) {
-            for spec in plan
-                .shared_partitions
-                .iter()
-                .filter(|spec| spec.collection == collection)
-            {
-                match &spec.key {
-                    PartitionKeySource::RouteParam(name) => {
-                        params.insert(name.clone(), Value::String(key.to_string()));
-                    }
-                    PartitionKeySource::Identity => {
-                        user = serde_json::json!({ "id": key });
-                    }
+        for spec in plan
+            .shared_partitions
+            .iter()
+            .filter(|spec| spec.collection == collection)
+        {
+            match &spec.key {
+                PartitionKeySource::RouteParam(name) => {
+                    params.insert(name.clone(), Value::String(key.to_string()));
+                }
+                PartitionKeySource::Identity => {
+                    user = serde_json::json!({ "id": key });
                 }
             }
         }
@@ -188,7 +215,7 @@ impl PooledRowProjector {
             .unwrap_or_else(|_| "{}".to_string())
     }
 
-    fn host_seed(&self, collection: &str, value: &[u8]) -> Option<String> {
+    fn host_seed(&self, plan: &TierBEntryPlan, collection: &str, value: &[u8]) -> Option<String> {
         // Same lowering the registry-backed seed performs: topic bytes are the
         // materialised JSON the component's `useSharedSlot` sees as a value.
         let parsed: Value = serde_json::from_slice(value).ok()?;
@@ -197,16 +224,14 @@ impl PooledRowProjector {
 
         let mut host = serde_json::Map::new();
         host.insert("shared".to_string(), Value::Object(shared));
-        if let Some((_, plan)) = self.sole_reader(collection) {
-            let topics = plan
-                .shared_partitions
-                .iter()
-                .filter(|spec| spec.collection == collection)
-                .map(|spec| (spec.binding.clone(), Value::String(collection.to_string())))
-                .collect::<serde_json::Map<String, Value>>();
-            if !topics.is_empty() {
-                host.insert("topics".to_string(), Value::Object(topics));
-            }
+        let topics = plan
+            .shared_partitions
+            .iter()
+            .filter(|spec| spec.collection == collection)
+            .map(|spec| (spec.binding.clone(), Value::String(collection.to_string())))
+            .collect::<serde_json::Map<String, Value>>();
+        if !topics.is_empty() {
+            host.insert("topics".to_string(), Value::Object(topics));
         }
         if !self.form_error_spans.is_empty() {
             host.insert(
@@ -216,40 +241,22 @@ impl PooledRowProjector {
         }
         serde_json::to_string(&Value::Object(host)).ok()
     }
-}
 
-#[async_trait]
-impl RowProjector for PooledRowProjector {
-    fn projection_class(
+    /// Render `collection` at `value` through one plan entry and lift its keyed
+    /// rows out. The one render both the sole-template path and the
+    /// per-template path (T-0089) go through.
+    async fn render_rows(
         &self,
-        collection: &str,
-    ) -> dom_render_compiler::transforms::shared_slot_lists::RowProjection {
-        use dom_render_compiler::transforms::shared_slot_lists::RowProjection;
-        // The class only applies when a single component reads the collection —
-        // the same condition `project_rows` needs a `sole_reader` for. A topic
-        // read by several components is ambiguous to the projector anyway, so it
-        // stays on the always-correct whole-view path.
-        match self.sole_reader(collection) {
-            Some((_, plan)) => plan
-                .shared_topic_classes
-                .get(collection)
-                .copied()
-                .unwrap_or(RowProjection::WholeView),
-            None => RowProjection::WholeView,
-        }
-    }
-
-    async fn project_rows(
-        &self,
+        render_fn: &str,
+        plan: &TierBEntryPlan,
         collection: &str,
         partition: Option<&str>,
         value: &[u8],
     ) -> Option<RenderedRows> {
-        let (render_fn, plan) = self.sole_reader(collection)?;
-        let render_fn = render_fn.clone();
+        let render_fn = render_fn.to_string();
         let plan = plan.clone();
-        let host_json = self.host_seed(collection, value)?;
-        let props_json = self.props_for(collection, partition);
+        let host_json = self.host_seed(&plan, collection, value)?;
+        let props_json = Self::props_for(&plan, collection, partition);
 
         let html = self
             .pool
@@ -309,5 +316,71 @@ impl RowProjector for PooledRowProjector {
             );
         }
         rows
+    }
+}
+
+#[async_trait]
+impl RowProjector for PooledRowProjector {
+    fn projection_class(
+        &self,
+        collection: &str,
+    ) -> dom_render_compiler::transforms::shared_slot_lists::RowProjection {
+        use dom_render_compiler::transforms::shared_slot_lists::RowProjection;
+        // The class only applies when a single component reads the collection —
+        // the same condition `project_rows` needs a `sole_reader` for. A topic
+        // read by several components is ambiguous to the projector anyway, so it
+        // stays on the always-correct whole-view path.
+        match self.sole_reader(collection) {
+            Some((_, plan)) => plan
+                .shared_topic_classes
+                .get(collection)
+                .copied()
+                .unwrap_or(RowProjection::WholeView),
+            None => RowProjection::WholeView,
+        }
+    }
+
+    async fn project_rows(
+        &self,
+        collection: &str,
+        partition: Option<&str>,
+        value: &[u8],
+    ) -> Option<RenderedRows> {
+        let (render_fn, plan) = self.sole_reader(collection)?;
+        self.render_rows(render_fn, plan, collection, partition, value)
+            .await
+    }
+
+    /// T-0089 · when no single template speaks for `collection`, every
+    /// template that renders it. Each subscriber is then sent the rows of a
+    /// template its own route renders — the markup its own reload would show —
+    /// so a second reader's page is never handed the first reader's rows,
+    /// which is the leak the sole-reader rule existed to prevent.
+    fn row_templates(&self, collection: &str) -> Vec<RowTemplate> {
+        if self.sole_reader(collection).is_some() {
+            return Vec::new();
+        }
+        self.templates(collection)
+            .into_iter()
+            .map(|(key, _, keys)| RowTemplate {
+                key: key.clone(),
+                readers: keys
+                    .into_iter()
+                    .map(|key| Arc::<str>::from(key.as_str()))
+                    .collect(),
+            })
+            .collect()
+    }
+
+    async fn project_rows_for(
+        &self,
+        template: &RowTemplate,
+        collection: &str,
+        partition: Option<&str>,
+        value: &[u8],
+    ) -> Option<RenderedRows> {
+        let plan = self.plan.get(&template.key)?;
+        self.render_rows(&template.key, plan, collection, partition, value)
+            .await
     }
 }

@@ -378,9 +378,15 @@ fn pump(
         if n == 0 {
             break;
         }
-        hasher.update(&buffer[..n]);
+        let chunk = buffer.get(..n).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "reader exceeded the backup buffer",
+            )
+        })?;
+        hasher.update(chunk);
         if let Some(out) = output.as_deref_mut() {
-            out.write_all(&buffer[..n])?;
+            out.write_all(chunk)?;
         }
         total += n as u64;
     }
@@ -905,7 +911,7 @@ pub fn apply_staged_restore(db_path: &Path) -> Result<Option<RestoreApplied>, Ba
             sibling(db_path, &suffix)
         })
         .find(|candidate| !candidate.exists())
-        .expect("an unbounded range always has a free name");
+        .ok_or_else(|| BackupError::Io("no free pre-restore database name".to_string()))?;
 
     let moved = |from: &Path, to: &Path| -> Result<bool, BackupError> {
         match std::fs::rename(from, to) {

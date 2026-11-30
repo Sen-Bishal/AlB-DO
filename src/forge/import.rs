@@ -281,6 +281,13 @@ const fn type_name(ty: FieldType) -> &'static str {
 }
 
 #[cfg(all(test, feature = "forge"))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "test code; clippy's test exemption does not see cfg(all(test, ...))"
+)]
 mod tests {
     use super::*;
     use crate::forge::declare::CollectionDecl;

@@ -253,16 +253,16 @@ pub fn percent_decode_bytes(raw: &str) -> Vec<u8> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
+    while let Some(&byte) = bytes.get(i) {
+        if let (b'%', Some(&hi), Some(&lo)) = (byte, bytes.get(i + 1), bytes.get(i + 2)) {
             let hex = |b: u8| (b as char).to_digit(16);
-            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+            if let (Some(hi), Some(lo)) = (hex(hi), hex(lo)) {
                 out.push((hi * 16 + lo) as u8);
                 i += 3;
                 continue;
             }
         }
-        out.push(bytes[i]);
+        out.push(byte);
         i += 1;
     }
     out

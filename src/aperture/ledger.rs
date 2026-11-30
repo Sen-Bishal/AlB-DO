@@ -287,7 +287,7 @@ impl<'a> JournalLedger<'a> {
             return Ok(None);
         }
 
-        let build_id = match rows.rows[0].get(1) {
+        let build_id = match rows.rows.first().and_then(|row| row.get(1)) {
             Some(SqlValue::Text(id)) => id.clone(),
             _ => return Ok(None),
         };

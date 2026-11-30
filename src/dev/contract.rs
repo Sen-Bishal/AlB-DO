@@ -93,6 +93,11 @@ pub struct DevConfig {
     /// Inbound webhooks — the `webhooks` block. See [`crate::webhook`].
     #[serde(default)]
     pub webhooks: BTreeMap<String, crate::webhook::WebhookDecl>,
+
+    /// EXPOSURE · the owner's promises — the `exposure` block. See
+    /// [`crate::doctor::exposure`].
+    #[serde(default)]
+    pub exposure: crate::doctor::exposure::ExposureDecl,
 }
 
 /// Canonicalize one `redirects` entry to `scheme://host[:port]`, lowercase.
@@ -149,6 +154,7 @@ impl Default for DevConfig {
             email: None,
             redirects: Vec::new(),
             webhooks: BTreeMap::new(),
+            exposure: crate::doctor::exposure::ExposureDecl::default(),
         }
     }
 }
@@ -562,6 +568,10 @@ pub struct ResolvedDevContract {
     /// [`DevConfig::webhooks`].
     #[serde(default)]
     pub webhooks: BTreeMap<String, crate::webhook::WebhookDecl>,
+
+    /// [`DevConfig::exposure`].
+    #[serde(default)]
+    pub exposure: crate::doctor::exposure::ExposureDecl,
 }
 
 pub fn parse_dev_cli_args(raw_args: &[String]) -> Result<DevCliOptions, String> {
@@ -575,8 +585,7 @@ pub fn parse_dev_cli_args(raw_args: &[String]) -> Result<DevCliOptions, String> 
         }
     }
 
-    while idx < raw_args.len() {
-        let arg = &raw_args[idx];
+    while let Some(arg) = raw_args.get(idx) {
         match arg.as_str() {
             "--root" => {
                 idx += 1;
@@ -942,6 +951,7 @@ pub fn resolve_dev_contract(
             .map(|raw| parse_redirect_origin(raw).unwrap_or_else(|_| raw.clone()))
             .collect(),
         webhooks: config.webhooks,
+        exposure: config.exposure,
     })
 }
 

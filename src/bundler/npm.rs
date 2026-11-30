@@ -345,7 +345,7 @@ fn resolve_exports_subpath(exports: &serde_json::Value, subpath: &str) -> Option
         return None;
     }
 
-    let map = exports.as_object().expect("checked above");
+    let map = exports.as_object()?;
 
     // Exact match first.
     if let Some(target) = map.get(subpath) {
@@ -613,10 +613,13 @@ fn has_module_keyword(source: &str) -> bool {
         while let Some(offset) = source[from..].find(keyword) {
             let start = from + offset;
             let end = start + keyword.len();
-            let before_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+            let before_ok = start
+                .checked_sub(1)
+                .and_then(|i| bytes.get(i))
+                .is_none_or(|&b| !is_ident_byte(b));
             // `exports` / `imported` must not count; `export{`, `export ` and
             // `export*` must.
-            let after_ok = end >= bytes.len() || !is_ident_byte(bytes[end]);
+            let after_ok = bytes.get(end).is_none_or(|&b| !is_ident_byte(b));
             if before_ok && after_ok {
                 return true;
             }
@@ -1012,7 +1015,7 @@ fn export_map(module: &Module) -> ExportMap {
                 // With a source this is a re-export edge; without one it is a
                 // local binding exported under a name.
                 let source = named.src.as_ref().map(|src| src.value.to_string());
-                if source.is_none() {
+                let Some(source) = source else {
                     // `export { a, b }` — the bindings are local, so the file is
                     // its own provider and its imports are demanded with it.
                     for specifier in &named.specifiers {
@@ -1025,8 +1028,7 @@ fn export_map(module: &Module) -> ExportMap {
                         }
                     }
                     continue;
-                }
-                let source = source.expect("checked above");
+                };
                 for specifier in &named.specifiers {
                     match specifier {
                         ExportSpecifier::Named(entry) => {
@@ -1576,8 +1578,7 @@ impl<'a> DemandWalk<'a> {
     /// A live file needs its own imports, and theirs, whole.
     fn close_over_imports(&mut self) -> Result<(), NpmBundleError> {
         let mut index = 0usize;
-        while index < self.live.len() {
-            let (package, path) = self.live[index].clone();
+        while let Some((package, path)) = self.live.get(index).cloned() {
             index += 1;
 
             if self.live.len() > MAX_GRAPH_FILES {
@@ -1991,8 +1992,8 @@ pub fn bundle_npm_dependency(
     // Alias: the bare specifier resolves to the entry record.
     let alias_script = format!(
         "globalThis.__ALBEDO_NPM_ALIASES[{}] = {};",
-        serde_json::to_string(specifier).expect("specifier serializes"),
-        serde_json::to_string(&entry_key).expect("key serializes"),
+        serde_json::Value::String(specifier.to_string()),
+        serde_json::Value::String(entry_key.clone()),
     );
     let alias_hash = stable_source_hash(&alias_script);
     artifacts.push(NpmArtifact {

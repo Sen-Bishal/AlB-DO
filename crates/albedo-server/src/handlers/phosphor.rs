@@ -272,8 +272,14 @@ impl Lane {
 
     /// Drop every route subscription this lane holds.
     fn drop_routes(&self) {
-        let routes =
-            std::mem::take(&mut *self.routes.lock().expect("phosphor route table poisoned"));
+        // A poisoned table still owns complete route subscriptions; drain them
+        // so their sessions cannot outlive the lane.
+        let routes = std::mem::take(
+            &mut *self
+                .routes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         for (_, sub) in routes {
             sub.registry.cleanup_session(sub.session);
         }
@@ -502,8 +508,12 @@ struct LaneGuard {
 impl Drop for LaneGuard {
     fn drop(&mut self) {
         if let Some((_, lane)) = self.phosphor.lanes.remove(&self.lane_id) {
-            let routes =
-                std::mem::take(&mut *lane.routes.lock().expect("phosphor route table poisoned"));
+            let routes = std::mem::take(
+                &mut *lane
+                    .routes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
             for (_, sub) in routes {
                 sub.registry.cleanup_session(sub.session);
             }
@@ -522,6 +532,10 @@ fn patch_event(route: &str, nonce: Option<&str>, frame: &[u8], id: u64) -> SseEv
         n: Option<&'a str>,
         f: String,
     }
+    #[allow(
+        clippy::expect_used,
+        reason = "Envelope contains only strings; JSON string serialization cannot fail"
+    )]
     let data = serde_json::to_string(&Envelope {
         r: route,
         n: nonce,
@@ -585,7 +599,7 @@ pub async fn handle_subscribe(
     if !lane
         .budget
         .lock()
-        .expect("phosphor budget poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .try_take()
     {
         return plain(
@@ -596,6 +610,10 @@ pub async fn handle_subscribe(
 
     match subscribe_routes(&lane, authority, request).await {
         Ok(outcome) => {
+            #[allow(
+                clippy::expect_used,
+                reason = "SubscribeOutcome contains only vectors of strings; JSON serialization cannot fail"
+            )]
             let body = serde_json::to_string(&outcome).expect("outcome serializes");
             let mut response = Response::new(Body::from(body));
             response.headers_mut().insert(
@@ -646,26 +664,29 @@ async fn subscribe_routes(
 
         // ── step 2: circuit + atomic seed snapshot, under the table lock ──
         let (seed_instructions, seed_values, start_gate) = {
-            let mut routes = lane.routes.lock().expect("phosphor route table poisoned");
-            let sub = if let Some(existing) = routes.get_mut(&add.p) {
-                existing.refs += 1;
-                existing
-            } else {
-                if routes.len() >= MAX_ROUTES_PER_LANE {
-                    return Err(StatusCode::TOO_MANY_REQUESTS);
+            let mut routes = lane
+                .routes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !routes.contains_key(&add.p) && routes.len() >= MAX_ROUTES_PER_LANE {
+                return Err(StatusCode::TOO_MANY_REQUESTS);
+            }
+            let sub = match routes.entry(add.p.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    let existing = entry.into_mut();
+                    existing.refs += 1;
+                    existing
                 }
-                let (tx, rx) = mpsc::channel::<bytes::Bytes>(CIRCUIT_CHANNEL_CAPACITY);
-                routes.insert(
-                    add.p.clone(),
-                    RouteSub {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let (tx, rx) = mpsc::channel::<bytes::Bytes>(CIRCUIT_CHANNEL_CAPACITY);
+                    entry.insert(RouteSub {
                         session: SessionId::random(),
                         registry: authority.registry(),
                         sender: tx,
                         pending_rx: Some(rx),
                         refs: 1,
-                    },
-                );
-                routes.get_mut(&add.p).expect("just inserted")
+                    })
+                }
             };
             // Re-subscribing an existing session with the same sender is a
             // sink replacement with itself — a no-op registration that still
@@ -682,7 +703,9 @@ async fn subscribe_routes(
             } = sub
                 .registry
                 .subscribe_granted(sub.session, sub.sender.clone(), &grants);
-            (instructions, values, sub.pending_rx.take())
+            let start_gate = sub.pending_rx.take();
+            drop(routes);
+            (instructions, values, start_gate)
         };
 
         // ── step 3: seed rides the trunk before anything from the circuit ──
@@ -725,7 +748,10 @@ async fn subscribe_routes(
 
     for path in request.remove {
         let released = {
-            let mut routes = lane.routes.lock().expect("phosphor route table poisoned");
+            let mut routes = lane
+                .routes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             match routes.get_mut(&path) {
                 Some(sub) => {
                     sub.refs = sub.refs.saturating_sub(1);

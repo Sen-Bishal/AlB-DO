@@ -210,9 +210,9 @@ pub(crate) fn build_canonical_components_and_edges_from_parsed(
     let mut edges = Vec::new();
 
     for component in &parsed_components {
-        let id = *id_map
-            .get(&component.name)
-            .expect("component id should be assigned");
+        let Some(&id) = id_map.get(&component.name) else {
+            continue;
+        };
         ir_components.push(CanonicalIrComponent {
             id,
             symbol: component.name.clone(),
@@ -468,6 +468,10 @@ mod tests {
             reads_route_params: false,
             source_hash: 42,
             import_sources: Vec::new(),
+            import_bindings: Vec::new(),
+            export_bindings: Vec::new(),
+            star_exports: Vec::new(),
+            references: Vec::new(),
             is_module_only: false,
         }
     }

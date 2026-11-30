@@ -75,11 +75,11 @@ impl PiArchKernel {
         let mut best_score = f64::INFINITY;
 
         for target in targets {
-            if target.lane >= LANE_COUNT {
+            let Some(&lane_load) = lane_loads.get(target.lane) else {
                 continue;
-            }
+            };
 
-            let score = self.lagrange_score(message, target, lane_loads[target.lane] as f64);
+            let score = self.lagrange_score(message, target, lane_load as f64);
             if score < best_score {
                 best_score = score;
                 best_lane = Some(target.lane);
@@ -132,8 +132,8 @@ impl PiArchLayer {
 
     pub fn lane_loads(&self) -> [usize; LANE_COUNT] {
         let mut loads = [0usize; LANE_COUNT];
-        for (idx, queue) in self.lane_queues.iter().enumerate() {
-            loads[idx] = queue.len();
+        for (load, queue) in loads.iter_mut().zip(&self.lane_queues) {
+            *load = queue.len();
         }
         loads
     }
@@ -144,7 +144,10 @@ impl PiArchLayer {
             return DispatchOutcome::DroppedNoRoute;
         };
 
-        if self.lane_queues[lane].push(message).is_ok() {
+        let Some(queue) = self.lane_queues.get(lane) else {
+            return DispatchOutcome::DroppedNoRoute;
+        };
+        if queue.push(message).is_ok() {
             DispatchOutcome::Routed { lane }
         } else {
             DispatchOutcome::DroppedQueueFull { lane }

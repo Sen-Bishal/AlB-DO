@@ -77,7 +77,9 @@ pub fn declaration(project: &CompiledProject) -> Result<Option<MiddlewareDecl>, 
         }
     };
 
-    let module = project.module(entry).expect("found above");
+    let module = project
+        .module(entry)
+        .ok_or_else(|| vec![format!("{entry} is missing from the compiled project")])?;
     if module.default_export.is_none() {
         problems.push(format!(
             "{entry} has no `export default` function, so there is nothing to run. Export the \
@@ -200,7 +202,7 @@ fn string_literal(expr: &Expr) -> Option<String> {
     match unparen(expr) {
         Expr::Lit(Lit::Str(s)) => Some(s.value.to_string()),
         Expr::Tpl(tpl) if tpl.exprs.is_empty() && tpl.quasis.len() == 1 => {
-            let quasi = &tpl.quasis[0];
+            let quasi = tpl.quasis.first()?;
             Some(
                 quasi
                     .cooked
@@ -235,14 +237,27 @@ pub fn module_graph(
     project: &CompiledProject,
     entry: &str,
 ) -> Result<Vec<(String, String)>, String> {
+    project_module_graph(project.project(), entry)
+}
+
+/// [`module_graph`] over the parsed project alone, for a caller that runs before
+/// the [`CompiledProject`] around it exists: `CompiledProject::wrap`, which
+/// graphs what each action module imports (T-0064).
+///
+/// # Errors
+/// As [`module_graph`].
+pub fn project_module_graph(
+    components: &crate::runtime::eval::ComponentProject,
+    entry: &str,
+) -> Result<Vec<(String, String)>, String> {
     let mut order = Vec::new();
     let mut visited = HashSet::new();
-    visit(project, entry, &mut visited, &mut order)?;
+    visit(components, entry, &mut visited, &mut order)?;
     Ok(order)
 }
 
 fn visit(
-    project: &CompiledProject,
+    components: &crate::runtime::eval::ComponentProject,
     spec: &str,
     visited: &mut HashSet<String>,
     order: &mut Vec<(String, String)>,
@@ -250,7 +265,6 @@ fn visit(
     if !visited.insert(spec.to_string()) {
         return Ok(());
     }
-    let components = project.project();
     let source = components
         .module_source(spec)
         .ok_or_else(|| format!("{spec}: source not found"))?;
@@ -260,7 +274,7 @@ fn visit(
             .ok_or_else(|| {
                 format!("{spec}: import \"{specifier}\" does not resolve to a file in the project")
             })?;
-        visit(project, &resolved, visited, order)?;
+        visit(components, &resolved, visited, order)?;
     }
     order.push((spec.to_string(), source.to_string()));
     Ok(())

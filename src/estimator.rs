@@ -110,6 +110,10 @@ mod tests {
             reads_route_params: false,
             source_hash: 1,
             import_sources: Vec::new(),
+            import_bindings: Vec::new(),
+            export_bindings: Vec::new(),
+            star_exports: Vec::new(),
+            references: Vec::new(),
             is_module_only: false,
         }
     }

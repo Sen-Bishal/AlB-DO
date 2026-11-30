@@ -210,19 +210,24 @@ impl ManifestSentinelRing {
         let manifest = self
             .current_manifest
             .read()
-            .expect("manifest lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let slot = self.next_slot();
-        if let Ok(mut guard) = self.slots[slot].write() {
-            *guard = Some(manifest.clone());
+        if let Some(slot) = self.slots.get(slot) {
+            if let Ok(mut guard) = slot.write() {
+                *guard = Some(manifest.clone());
+            }
         }
         manifest
     }
 
     pub fn publish(&self, new_manifest: Arc<RenderManifestV2>) {
-        if let Ok(mut guard) = self.current_manifest.write() {
-            *guard = new_manifest;
-        }
+        // Replacing an Arc is indivisible; a panicking writer leaves a valid manifest.
+        let mut guard = self
+            .current_manifest
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = new_manifest;
     }
 
     pub fn clear_slot(&self, slot: usize) {
@@ -240,5 +245,26 @@ impl ManifestSentinelRing {
     fn next_slot(&self) -> usize {
         let next = self.head.fetch_add(1, Ordering::AcqRel);
         next % self.slots.len()
+    }
+}
+
+#[cfg(test)]
+mod panic_path_tests {
+    use super::*;
+
+    #[test]
+    fn acquire_recovers_a_poisoned_manifest_lock() {
+        let manifest = Arc::new(RenderManifestV2::legacy_defaults());
+        let ring = ManifestSentinelRing::new(Arc::clone(&manifest), 1);
+        let lock = Arc::clone(&ring.current_manifest);
+        let _ = std::thread::spawn(move || {
+            let _guard = lock.write().unwrap();
+            panic!("inject a panic while holding the manifest cache lock");
+        })
+        .join();
+        assert!(Arc::ptr_eq(&manifest, &ring.acquire()));
+        let replacement = Arc::new(RenderManifestV2::legacy_defaults());
+        ring.publish(Arc::clone(&replacement));
+        assert!(Arc::ptr_eq(&replacement, &ring.acquire()));
     }
 }

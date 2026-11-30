@@ -256,6 +256,10 @@ fn component_name(route: &str) -> String {
 
 /// A JS string literal. JSON's string grammar is a subset of JavaScript's, so this
 /// is exact — quotes, backslashes, control characters and U+2028/9 included.
+#[allow(
+    clippy::expect_used,
+    reason = "serializing str to JSON cannot fail: it has no custom serializer or I/O"
+)]
 fn js_string(value: &str) -> String {
     serde_json::to_string(value).expect("a Rust string always serializes to JSON")
 }
@@ -509,26 +513,26 @@ impl<'a> Lowering<'a> {
     fn event(&mut self, event: Event<'_>, offset: usize) -> Result<(), MarkdownError> {
         // Inside these four, the parser sends text (and the matching end) only, and
         // it is collected raw rather than lowered.
-        if self.code.is_some() {
+        if let Some(code) = self.code.as_mut() {
             match event {
-                Event::Text(text) => self.code.as_mut().expect("checked").text.push_str(&text),
+                Event::Text(text) => code.text.push_str(&text),
                 Event::End(TagEnd::CodeBlock) => self.close_code(),
                 _ => {}
             }
             return Ok(());
         }
-        if self.metadata.is_some() {
+        if let Some(metadata) = self.metadata.as_mut() {
             match event {
-                Event::Text(text) => self.metadata.as_mut().expect("checked").0.push_str(&text),
+                Event::Text(text) => metadata.0.push_str(&text),
                 Event::End(TagEnd::MetadataBlock(_)) => self.close_metadata()?,
                 _ => {}
             }
             return Ok(());
         }
-        if self.html_block.is_some() {
+        if let Some(html_block) = self.html_block.as_mut() {
             match event {
                 Event::Html(html) | Event::Text(html) => {
-                    self.html_block.as_mut().expect("checked").0.push_str(&html);
+                    html_block.0.push_str(&html);
                 }
                 Event::End(TagEnd::HtmlBlock) => self.close_html_block()?,
                 _ => {}
@@ -775,6 +779,10 @@ impl<'a> Lowering<'a> {
         });
     }
 
+    #[allow(
+        clippy::expect_used,
+        reason = "pulldown_cmark balances starts/ends; the root article remains below every popped element"
+    )]
     fn pop(&mut self) -> Open {
         self.flush_text();
         // The root `<article>` is never closed by an event — the parser balances
@@ -793,6 +801,10 @@ impl<'a> Lowering<'a> {
         self.append(&jsx);
     }
 
+    #[allow(
+        clippy::expect_used,
+        reason = "the root article is created before events and never popped while appending"
+    )]
     fn append(&mut self, jsx: &str) {
         self.stack
             .last_mut()

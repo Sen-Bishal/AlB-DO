@@ -71,12 +71,25 @@ impl<'a> TopologicalSorter<'a> {
     ) -> Result<Vec<Vec<ComponentId>>> {
         let mut levels = self.sort()?;
 
+        for id in levels.iter().flatten() {
+            if analyses
+                .get(id)
+                .is_some_and(|analysis| analysis.priority.is_nan())
+            {
+                return Err(CompilerError::InvalidGraph(format!(
+                    "Component {id:?} has a NaN priority"
+                )));
+            }
+        }
+
         // Sort each level by priority (highest first)
         for level in &mut levels {
             level.sort_by(|a, b| {
-                let priority_a = analyses.get(a).map_or(0.0, |a| a.priority);
-                let priority_b = analyses.get(b).map_or(0.0, |a| a.priority);
-                priority_b.partial_cmp(&priority_a).unwrap()
+                let priority_a = analyses.get(a).map_or(0.0, |analysis| analysis.priority);
+                let priority_b = analyses.get(b).map_or(0.0, |analysis| analysis.priority);
+                priority_b
+                    .partial_cmp(&priority_a)
+                    .unwrap_or(std::cmp::Ordering::Equal)
             });
         }
 
@@ -202,6 +215,21 @@ mod tests {
         assert_eq!(levels[0].len(), 1);
         assert_eq!(levels[1].len(), 2);
         assert_eq!(levels[2].len(), 1);
+    }
+
+    #[test]
+    fn nan_priority_is_a_compile_error() {
+        let graph = ComponentGraph::new();
+        let first = graph.add_component(Component::new(ComponentId::new(0), "First".into()));
+        let second = graph.add_component(Component::new(ComponentId::new(1), "Second".into()));
+        let mut bad = ComponentAnalysis::new(first);
+        bad.priority = f64::NAN;
+        let analyses = HashMap::from([(first, bad), (second, ComponentAnalysis::new(second))]);
+
+        let error = TopologicalSorter::new(&graph)
+            .sort_with_priority(&analyses)
+            .expect_err("NaN priority must be rejected before sorting");
+        assert!(error.to_string().contains("priority"));
     }
 
     #[test]

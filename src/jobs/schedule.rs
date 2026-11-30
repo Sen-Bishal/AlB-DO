@@ -167,7 +167,10 @@ impl Schedule {
             }
         };
         let schedule =
-            cron::Schedule::from_str(expression).expect("the alias table holds valid expressions");
+            cron::Schedule::from_str(expression).map_err(|err| ScheduleError::Unparseable {
+                value: original.to_string(),
+                reason: err.to_string(),
+            })?;
         Ok(Self::Cron(Box::new(schedule)))
     }
 

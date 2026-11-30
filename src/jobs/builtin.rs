@@ -71,6 +71,10 @@ impl Builtin {
 
     /// When it runs, or `None` for a built-in that runs only when enqueued.
     #[must_use]
+    #[allow(
+        clippy::expect_used,
+        reason = "built-in schedule literals are valid cron aliases tested by the schedule parser"
+    )]
     pub fn schedule(self) -> Option<Schedule> {
         let source = match self {
             Self::ExpireSessions => "@hourly",

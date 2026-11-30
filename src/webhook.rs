@@ -545,7 +545,7 @@ impl Webhook {
                 continue;
             };
             let mut mac = Hmac::<Sha256>::new_from_slice(&self.secret)
-                .expect("HMAC accepts a key of any length");
+                .map_err(|_| Rejection::BadSignature)?;
             for part in parts {
                 mac.update(part);
             }

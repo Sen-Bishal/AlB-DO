@@ -403,8 +403,14 @@ fn route_reasons(route: &RouteManifest) -> Vec<String> {
     }
     if !route.action_ids.is_empty() {
         reasons.push(format!(
-            "declares action(s) {} — a static host has nothing to POST them to",
-            listed(route.action_ids.iter().map(|entry| entry.name.clone()))
+            "uses action(s) {} — a static host has nothing to POST to {}",
+            listed(route.action_ids.iter().map(|entry| entry.name.clone())),
+            listed(
+                route
+                    .action_ids
+                    .iter()
+                    .map(|entry| format!("/_albedo/action/{}", entry.name))
+            )
         ));
     }
 
@@ -830,6 +836,7 @@ mod tests {
             shared_slot_sources: Vec::new(),
             shared_slot_columns: Default::default(),
             action_ids: Vec::new(),
+            handler_ids: Vec::new(),
             layout_chain: Vec::new(),
             error_component: None,
             loading_component: None,

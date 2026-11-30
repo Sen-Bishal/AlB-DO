@@ -191,6 +191,10 @@ impl LibSqlSubstrate {
     /// `expect` cannot fire: the `Option` is `None` only after
     /// [`Connections::close`], which runs during drop, after which `self` is
     /// unreachable.
+    #[allow(
+        clippy::expect_used,
+        reason = "reader is present until Connections::close runs in Drop, after self is unreachable"
+    )]
     const fn reader(&self) -> &Connection {
         self.conns
             .reader
@@ -201,6 +205,10 @@ impl LibSqlSubstrate {
     /// The writer mutex.
     ///
     /// See [`Self::reader`] for why the `expect` is unreachable.
+    #[allow(
+        clippy::expect_used,
+        reason = "writer is present until Connections::close runs in Drop, after self is unreachable"
+    )]
     const fn writer(&self) -> &Arc<Mutex<Connection>> {
         self.conns
             .writer
@@ -234,11 +242,9 @@ impl LibSqlSubstrate {
                 SubstrateError::Backend(format!("{} is not a UTF-8 path", dest.display()))
             })?
             .to_owned();
-        let db = self
-            .conns
-            .db
-            .as_ref()
-            .expect("substrate used after teardown");
+        let db = self.conns.db.as_ref().ok_or_else(|| {
+            SubstrateError::Backend("snapshot database is unavailable after teardown".to_string())
+        })?;
         let conn = connect(db).await?;
         conn.execute("VACUUM INTO ?1", [target.clone()])
             .await

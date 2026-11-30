@@ -70,7 +70,7 @@ pub use bindings::{
 pub use declare::{CollectionDecl, FieldType};
 pub use delta::{
     appended_rows, classify_positioned_insert, diff_records, project_changes,
-    project_inserted_rows, PositionedInsert, RecordChange, RenderedRows, RowProjector,
+    project_inserted_rows, PositionedInsert, RecordChange, RenderedRows, RowProjector, RowTemplate,
 };
 pub use drift::{evolve_schema, Addition, Change, CollectionDrift, SchemaDrift, VerifyError};
 pub use reserve::{

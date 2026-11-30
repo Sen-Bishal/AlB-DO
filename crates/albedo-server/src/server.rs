@@ -421,7 +421,7 @@ impl LiveRuntime {
     pub(crate) fn projector(&self) -> Option<Arc<dyn dom_render_compiler::forge::RowProjector>> {
         self.row_projector
             .read()
-            .expect("row projector lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
@@ -431,7 +431,7 @@ impl LiveRuntime {
         *self
             .row_projector
             .write()
-            .expect("row projector lock poisoned") = Some(projector);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(projector);
     }
 
     /// PRISM · materialise one partition into the registry if it is not already
@@ -1225,9 +1225,11 @@ impl RuntimeState {
     /// Load the current render world. One refcount bump; the read guard is
     /// dropped before returning, so callers never hold it across an `.await`.
     fn world(&self) -> Arc<RenderWorld> {
+        // Readers clone an Arc and writers replace one complete Arc; a panic
+        // cannot leave a partially initialized render world in the lock.
         self.world
             .read()
-            .expect("render world lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 }
@@ -1327,6 +1329,8 @@ pub struct AlbedoServerBuilder {
     /// pure-Rust path. Order matters: enable the pool before registering the
     /// project, since the adapter captures the pool handle at registration.
     action_engine_pool: Option<Arc<crate::engine_pool::QuickJsEnginePool>>,
+    /// Deferred startup failure keeps fluent builder methods infallible.
+    action_engine_pool_error: Option<crate::engine_pool::PoolStartError>,
     /// Step 3 (binding mode) — the last [`CompiledProject`] registered, retained
     /// so [`Self::build`] can precompute fine-grained reactive blocks
     /// (`RendererRuntime::build_reactive_blocks`) for routes whose Tier-C
@@ -1372,6 +1376,7 @@ impl AlbedoServerBuilder {
             live: LiveRuntime::new(),
             // A1 · off by default — opt in via `with_quickjs_action_engine_pool`.
             action_engine_pool: None,
+            action_engine_pool_error: None,
             // Step 3 · set by `register_compiled_project`.
             reactive_project: None,
             // APERTURE · set by `with_build_id` from the manifest.
@@ -1422,14 +1427,34 @@ impl AlbedoServerBuilder {
     /// `compiled_project_dispatch.rs`), but additionally tolerates JS the
     /// pure-Rust evaluator rejects (loops, `try`/`catch`, array methods).
     #[must_use]
-    pub fn with_quickjs_action_engine_pool(mut self, size: usize) -> Self {
+    pub fn with_quickjs_action_engine_pool(self, size: usize) -> Self {
+        self.with_elastic_quickjs_engine_pool(crate::engine_pool::PoolBounds::fixed(size))
+    }
+
+    /// T-0077 · [`Self::with_quickjs_action_engine_pool`] with a pool sized to
+    /// traffic: `bounds.min` engines warmed now, more grown when checkouts
+    /// queue, idle ones retired. `serve` passes
+    /// [`crate::engine_pool::PoolBounds::serve`]. Same ordering rule.
+    #[must_use]
+    pub fn with_elastic_quickjs_engine_pool(
+        mut self,
+        bounds: crate::engine_pool::PoolBounds,
+    ) -> Self {
         // The job budget is the request timeout: past it the request has
         // already been answered with a timeout, so JS still running is running
         // for nobody — and holding an engine while it does.
-        self.action_engine_pool = Some(Arc::new(
-            crate::engine_pool::QuickJsEnginePool::with_size(size)
-                .with_job_budget(Duration::from_millis(self.config.server.request_timeout_ms)),
-        ));
+        match crate::engine_pool::QuickJsEnginePool::try_with_bounds(bounds) {
+            Ok(pool) => {
+                self.action_engine_pool = Some(Arc::new(pool.with_job_budget(
+                    Duration::from_millis(self.config.server.request_timeout_ms),
+                )));
+                self.action_engine_pool_error = None;
+            }
+            Err(error) => {
+                self.action_engine_pool = None;
+                self.action_engine_pool_error = Some(error);
+            }
+        }
         self
     }
 
@@ -1839,6 +1864,9 @@ impl AlbedoServerBuilder {
     }
 
     pub fn build(self) -> Result<AlbedoServer, RuntimeError> {
+        if let Some(error) = self.action_engine_pool_error {
+            return Err(RuntimeError::ServerStartup(error.to_string()));
+        }
         self.config.validate()?;
 
         // APERTURE · an action body's `fetch()` needs a client whether or not
@@ -2264,6 +2292,31 @@ impl AlbedoServerBuilder {
                         .entry(entry.action_id)
                         .or_default()
                         .push(route.auth.clone());
+                }
+            }
+            // T-0075 · an inline handler (`onClick={…}`) is part of the element
+            // it is bound to, so it is as open as the most open page rendering
+            // that element: gated by the loosest gate among them, and ungated
+            // when any of them is public. Named actions above keep "every gate
+            // must admit", and the build refuses one rendered under differing
+            // gates (`preflight::action_gates`), so the two rules never meet.
+            let mut handler_pages: std::collections::BTreeMap<
+                u32,
+                Vec<&dom_render_compiler::manifest::schema::RouteAuth>,
+            > = std::collections::BTreeMap::new();
+            for route in runtime.manifest.routes.values() {
+                for entry in &route.handler_ids {
+                    handler_pages
+                        .entry(entry.action_id)
+                        .or_default()
+                        .push(&route.auth);
+                }
+            }
+            for (proxy_id, pages) in handler_pages {
+                let gate =
+                    dom_render_compiler::manifest::schema::RouteAuth::loosest(pages.into_iter());
+                if !gate.allows_anonymous() {
+                    gated_action_ids.entry(proxy_id).or_default().push(gate);
                 }
             }
         }
@@ -3588,7 +3641,10 @@ impl DevReloadHandle {
         if let Some(inspector) = &self.inspector {
             bind_inspector(inspector, &new_world);
         }
-        *self.world.write().expect("render world lock poisoned") = new_world;
+        *self
+            .world
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = new_world;
 
         let revision = self
             .revision
@@ -3631,6 +3687,9 @@ fn render_metrics(state: &RuntimeState) -> String {
             busy: pool.busy_engines(),
             interruptions: pool.interruptions(),
             replacements: pool.replacements(),
+            spawned: pool.spawned(),
+            idle_retired: pool.idle_retired(),
+            lost: pool.lost(),
             confinements,
             confinement_failures,
         }
@@ -3887,6 +3946,42 @@ pub(crate) async fn serve_connections(
     Ok(())
 }
 
+/// T-0074 · join every `cookie` header field into one, `"; "`-separated, as
+/// RFC 9113 §8.2.3 requires before an HTTP/2 request reaches code that expects
+/// HTTP/1 headers.
+///
+/// An HTTP/2 browser sends each cookie as its own field ("cookie crumbling",
+/// for better header compression); HTTP/1.1 clients and curl send one. Every
+/// cookie reader in this crate takes `headers.get(COOKIE)` — the first field —
+/// so with two cookies one was invisible: a signed-in visitor's tab cookie, and
+/// with it every JavaScript form's CSRF check, or the other way round, the
+/// sign-in itself. Joining once at the edge fixes all of them and keeps every
+/// reader's one-header assumption true.
+///
+/// A non-UTF-8 field is left as it is (no reader could parse it either), and a
+/// single field is not touched.
+pub(crate) fn join_cookie_fields(headers: &mut axum::http::HeaderMap) {
+    use axum::http::header::COOKIE;
+    if headers.get_all(COOKIE).iter().nth(1).is_none() {
+        return;
+    }
+    let mut parts = Vec::new();
+    for value in headers.get_all(COOKIE) {
+        match value.to_str() {
+            Ok(text) => parts.push(text.trim().to_string()),
+            Err(_) => return,
+        }
+    }
+    let joined = parts
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+    if let Ok(value) = axum::http::HeaderValue::from_str(&joined) {
+        headers.insert(COOKIE, value);
+    }
+}
+
 /// One accepted connection, served to its end.
 async fn serve_one<I>(
     io: I,
@@ -3907,6 +4002,8 @@ async fn serve_one<I>(
         request
             .extensions_mut()
             .insert(axum::extract::ConnectInfo(peer));
+        // T-0074 · an HTTP/2 browser's cookies arrive one field each.
+        join_cookie_fields(request.headers_mut());
         let mut router = router.clone();
         async move { tower::Service::call(&mut router, request).await }
     });
@@ -3944,7 +4041,10 @@ impl Drop for AbortRequestOnDrop {
     }
 }
 
-async fn dispatch(State(state): State<RuntimeState>, request: Request<Body>) -> Response {
+async fn dispatch(State(state): State<RuntimeState>, mut request: Request<Body>) -> Response {
+    // T-0074 · also here, for a router mounted without `serve_one` (tests, an
+    // embedder). A no-op when the edge already joined them.
+    join_cookie_fields(request.headers_mut());
     // SHUTTER · the peer address, read as an extension rather than through the
     // `ConnectInfo` extractor so its absence is a value and not a 500. It is
     // absent exactly when the router was mounted without connect info — an
@@ -6011,10 +6111,10 @@ fn resolve_route_topics_detailed(
     topics.extend(sources.iter().map(|resolved| resolved.topic.clone()));
     // Column projection · each topic travels with the columns this route reads
     // from it, so every lane cuts the JSON it sends to what the page renders.
-    let grants = dom_render_compiler::transforms::column_reads::route_grants(
-        &route.shared_slot_columns,
-        &topics,
-    );
+    // T-0089 · and with the components this route renders, so a collection
+    // several pages render sends this lane the rows of this page's template.
+    let grants =
+        dom_render_compiler::transforms::column_reads::route_grants_with_readers(route, &topics);
     Some((grants, partitions, sources))
 }
 
@@ -6256,6 +6356,17 @@ mod tests {
     use axum::body::to_bytes;
     use bytes::Bytes;
     use tower::ServiceExt;
+
+    #[test]
+    fn pool_warmup_failure_reaches_the_boot_error() {
+        crate::engine_pool::FAIL_START_WORKER.with(|worker| worker.set(Some(0)));
+        let builder =
+            AlbedoServerBuilder::new(AppConfig::default()).with_quickjs_action_engine_pool(1);
+        crate::engine_pool::FAIL_START_WORKER.with(|worker| worker.set(None));
+        let error = builder.build().err().expect("boot must fail");
+        assert!(matches!(error, RuntimeError::ServerStartup(_)));
+        assert!(error.to_string().contains("worker 0 failed during warm-up"));
+    }
 
     #[test]
     fn external_database_acme_cache_server_path() {
@@ -8227,6 +8338,77 @@ mod tests {
             }
             other => panic!("expected Navigate, got {other:?}"),
         }
+    }
+
+    /// T-0074 · an HTTP/2 browser sends each cookie as its own `cookie` header
+    /// ("cookie crumbling", RFC 9113 §8.2.3). Before T-0074 every reader took
+    /// only the first one, so a signed-in visitor — auth cookie first, tab
+    /// cookie second — lost the tab cookie, and every JavaScript form submit
+    /// answered "CSRF token missing". Found live on albedotechnologies.dev
+    /// (Firefox and Chromium over h2; curl joins cookies itself and passed).
+    #[tokio::test]
+    async fn a_crumbled_cookie_header_still_carries_the_tab_session() {
+        use serde::Deserialize;
+
+        #[derive(Deserialize)]
+        struct Note {
+            #[allow(dead_code)]
+            body: String,
+        }
+        const ACTION_NAME: &str = "add_note";
+        let config = AppConfig {
+            server: ServerConfig::default(),
+            renderer: None,
+            layouts: Vec::new(),
+            routes: Vec::new(),
+            forge: Default::default(),
+        };
+        let server = AlbedoServerBuilder::new(config)
+            .register_form_action::<Note, _, _>(
+                ACTION_NAME,
+                |_ctx: RequestContext, _form: Note, _slots: SessionSlots| async move { Ok(vec![]) },
+            )
+            .build()
+            .unwrap();
+
+        let mut request =
+            signed_form_submit(&server, ACTION_NAME, serde_json::json!({ "body": "hi" }));
+        // The browser's shape: one field per cookie, the tab cookie NOT first.
+        let tab = request
+            .headers_mut()
+            .remove(axum::http::header::COOKIE)
+            .expect("the helper sets the tab cookie");
+        request.headers_mut().append(
+            axum::http::header::COOKIE,
+            axum::http::HeaderValue::from_static("__Host-albedo_session=some-auth-token"),
+        );
+        request
+            .headers_mut()
+            .append(axum::http::header::COOKIE, tab);
+
+        let response = server.router().oneshot(request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "a second `cookie` field must be read like the first"
+        );
+    }
+
+    #[test]
+    fn crumbled_cookie_fields_are_joined_into_one() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.append(axum::http::header::COOKIE, "a=1".parse().unwrap());
+        headers.append(axum::http::header::COOKIE, "b=2; c=3".parse().unwrap());
+        join_cookie_fields(&mut headers);
+        let all: Vec<_> = headers.get_all(axum::http::header::COOKIE).iter().collect();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0], "a=1; b=2; c=3");
+
+        // One field: untouched.
+        let mut one = axum::http::HeaderMap::new();
+        one.insert(axum::http::header::COOKIE, "a=1".parse().unwrap());
+        join_cookie_fields(&mut one);
+        assert_eq!(one.get(axum::http::header::COOKIE).unwrap(), "a=1");
     }
 
     /// Builds the action POST a browser would send for

@@ -174,8 +174,8 @@ impl LatencyStats {
         let sum: f64 = samples.iter().sum();
         Self {
             count,
-            min_ms: samples[0],
-            max_ms: samples[count - 1],
+            min_ms: samples.first().copied().unwrap_or(0.0),
+            max_ms: samples.last().copied().unwrap_or(0.0),
             mean_ms: sum / count as f64,
             p50_ms: percentile(&samples, 50.0),
             p90_ms: percentile(&samples, 90.0),
@@ -190,7 +190,10 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
         return 0.0;
     }
     let rank = ((p / 100.0) * (sorted.len() as f64 - 1.0)).round() as usize;
-    sorted[rank.min(sorted.len() - 1)]
+    sorted
+        .get(rank.min(sorted.len() - 1))
+        .copied()
+        .unwrap_or(0.0)
 }
 
 /// A single cold-hit measurement (the first request after boot).
@@ -355,7 +358,12 @@ fn do_request(
             ttfb = Some(started.elapsed());
         }
         if status == 0 {
-            header_acc.extend_from_slice(&buf[..n.min(256)]);
+            header_acc.extend_from_slice(buf.get(..n.min(256)).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "read size exceeds the response buffer",
+                )
+            })?);
             status = parse_status_line(&header_acc).unwrap_or(0);
         }
         total_bytes += n;
@@ -411,7 +419,12 @@ impl KeepAliveConn {
         // Phase 1: accumulate until headers are complete.
         let (header_end, status, content_length, chunked) = loop {
             if let Some(he) = find_header_end(&buf) {
-                let (status, cl, ch) = parse_head(&buf[..he]);
+                let (status, cl, ch) = parse_head(buf.get(..he).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "header end exceeds the response buffer",
+                    )
+                })?);
                 break (he, status, cl, ch);
             }
             let n = self.stream.read(&mut read_buf)?;
@@ -424,7 +437,12 @@ impl KeepAliveConn {
             if ttfb.is_none() {
                 ttfb = Some(started.elapsed());
             }
-            buf.extend_from_slice(&read_buf[..n]);
+            buf.extend_from_slice(read_buf.get(..n).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "read size exceeds the response buffer",
+                )
+            })?);
         };
 
         // Phase 2: accumulate until the body is fully framed.
@@ -447,7 +465,12 @@ impl KeepAliveConn {
                 // Server closed mid-body: take what we have, stop reusing.
                 break buf.len();
             }
-            buf.extend_from_slice(&read_buf[..n]);
+            buf.extend_from_slice(read_buf.get(..n).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "read size exceeds the response buffer",
+                )
+            })?);
         };
 
         let total = started.elapsed();
@@ -500,7 +523,7 @@ fn chunked_body_end(buf: &[u8], start: usize) -> Option<usize> {
     let mut pos = start;
     loop {
         let line_end = find_crlf(buf, pos)?;
-        let size_line = std::str::from_utf8(&buf[pos..line_end]).ok()?;
+        let size_line = std::str::from_utf8(buf.get(pos..line_end)?).ok()?;
         // Strip any chunk extensions (`;name=value`).
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_hex, 16).ok()?;
@@ -527,7 +550,7 @@ fn find_crlf(buf: &[u8], from: usize) -> Option<usize> {
     if from >= buf.len() {
         return None;
     }
-    buf[from..]
+    buf.get(from..)?
         .windows(2)
         .position(|w| w == b"\r\n")
         .map(|p| from + p)
@@ -542,7 +565,7 @@ fn find_crlf(buf: &[u8], from: usize) -> Option<usize> {
 /// as a string would fail and report status 0 for a perfectly good 200.
 fn parse_status_line(bytes: &[u8]) -> Option<u16> {
     let line_end = bytes.windows(2).position(|w| w == b"\r\n")?;
-    let line = std::str::from_utf8(&bytes[..line_end]).ok()?;
+    let line = std::str::from_utf8(bytes.get(..line_end)?).ok()?;
     let mut parts = line.split(' ');
     let _http = parts.next()?;
     let code = parts.next()?;

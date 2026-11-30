@@ -318,6 +318,28 @@ pub struct QuickJsEngine {
     interrupted: Rc<std::cell::Cell<bool>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_RUNTIME_CREATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_CONTEXT_CREATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn create_runtime(arena: Arc<ArenaControl>) -> rquickjs::Result<Runtime> {
+    #[cfg(test)]
+    if FAIL_RUNTIME_CREATION.replace(false) {
+        return Err(rquickjs::Error::Allocation);
+    }
+    Runtime::new_with_alloc(ArenaAllocator::new(arena))
+}
+
+fn create_context(runtime: &Runtime) -> rquickjs::Result<Context> {
+    #[cfg(test)]
+    if FAIL_CONTEXT_CREATION.replace(false) {
+        return Err(rquickjs::Error::Allocation);
+    }
+    Context::full(runtime)
+}
+
 impl QuickJsEngine {
     pub fn new() -> Self {
         Self {
@@ -611,7 +633,10 @@ impl QuickJsEngine {
         if scoped {
             self.arena.begin_request();
         }
-        let eval_result = self.context.as_ref().unwrap().with(|ctx| {
+        let context = self.context.as_ref().ok_or_else(|| {
+            RuntimeError::init("QuickJS context missing after initialization".to_string())
+        })?;
+        let eval_result = context.with(|ctx| {
             ctx.eval::<String, _>(script.as_str()).map_err(|err| {
                 RuntimeError::render(format!("failed to execute handler '{entry}': {err}"))
             })
@@ -658,7 +683,10 @@ impl QuickJsEngine {
         }
         let host_arg = host_json.unwrap_or("").to_string();
         let eval_start = Instant::now();
-        let render_result = self.context.as_ref().unwrap().with(|ctx| {
+        let context = self.context.as_ref().ok_or_else(|| {
+            RuntimeError::init("QuickJS context missing after initialization".to_string())
+        })?;
+        let render_result = context.with(|ctx| {
             let globals = ctx.globals();
             let render_fn: Function = globals.get("__ALBEDO_RENDER_COMPONENT").map_err(|err| {
                 RuntimeError::render(format!(
@@ -740,7 +768,10 @@ impl QuickJsEngine {
             self.arena.begin_request();
         }
 
-        let eval_result = self.context.as_ref().unwrap().with(|ctx| {
+        let context = self.context.as_ref().ok_or_else(|| {
+            RuntimeError::init("QuickJS context missing after initialization".to_string())
+        })?;
+        let eval_result = context.with(|ctx| {
             let globals = ctx.globals();
             let eval_fn: Function = globals.get("__ALBEDO_EVAL_METADATA").map_err(|err| {
                 RuntimeError::render(format!(
@@ -832,7 +863,10 @@ impl QuickJsEngine {
             self.arena.begin_request();
         }
 
-        let eval_result = self.context.as_ref().unwrap().with(|ctx| {
+        let context = self.context.as_ref().ok_or_else(|| {
+            RuntimeError::init("QuickJS context missing after initialization".to_string())
+        })?;
+        let eval_result = context.with(|ctx| {
             let globals = ctx.globals();
             let begin_fn: Function = globals
                 .get("__ALBEDO_MIDDLEWARE_BEGIN")
@@ -1009,7 +1043,10 @@ impl QuickJsEngine {
             self.arena.begin_request();
         }
 
-        let eval_result = self.context.as_ref().unwrap().with(|ctx| {
+        let context = self.context.as_ref().ok_or_else(|| {
+            RuntimeError::init("QuickJS context missing after initialization".to_string())
+        })?;
+        let eval_result = context.with(|ctx| {
             let globals = ctx.globals();
             let begin_fn: Function = globals.get("__ALBEDO_MIDDLEWARE_BEGIN").map_err(|err| {
                 RuntimeError::render(format!("middleware pass prologue missing: {err}"))
@@ -1174,9 +1211,10 @@ impl QuickJsEngine {
         let arena = self.arena.clone();
         let deadline = Rc::clone(&self.deadline);
         let interrupted = Rc::clone(&self.interrupted);
-        let runtime = self.runtime.get_or_insert_with(|| {
-            let runtime = Runtime::new_with_alloc(ArenaAllocator::new(arena))
-                .expect("QuickJS runtime creation failed");
+        if self.runtime.is_none() {
+            let runtime = create_runtime(arena).map_err(|err| {
+                RuntimeError::init(format!("QuickJS runtime creation failed: {err}"))
+            })?;
             // How deep JS may recurse before it gets a `stack overflow` error.
             // QuickJS's default is 1 MiB — and Windows gives a process's main
             // thread 1 MiB of stack *in total*, where `albedo build`, boot-time
@@ -1193,11 +1231,16 @@ impl QuickJsEngine {
                 }
                 stop
             })));
-            runtime
-        });
+            self.runtime = Some(runtime);
+        }
 
         if self.context.is_none() {
-            self.context = Some(Context::full(runtime).expect("QuickJS context creation failed"));
+            let runtime = self.runtime.as_ref().ok_or_else(|| {
+                RuntimeError::init("QuickJS runtime missing after creation".to_string())
+            })?;
+            self.context = Some(create_context(runtime).map_err(|err| {
+                RuntimeError::init(format!("QuickJS context creation failed: {err}"))
+            })?);
         }
 
         let bootstrap = self
@@ -1214,22 +1257,22 @@ impl QuickJsEngine {
         // cache the module replay uses.
         let fragments = prelude_fragments(&bootstrap);
         let bytecode = &mut self.bytecode;
-        self.context
-            .as_ref()
-            .unwrap()
-            .with(|ctx| -> RuntimeResult<()> {
-                for fragment in fragments.iter() {
-                    crate::runtime::confinement::eval_prelude_fragment(&ctx, fragment, bytecode)
-                        .map_err(|err| {
-                            RuntimeError::init(format!(
-                                "failed to install {}: {}",
-                                fragment.name,
-                                describe_js_error(&ctx, &err)
-                            ))
-                        })?;
-                }
-                Ok(())
-            })?;
+        let context = self.context.as_ref().ok_or_else(|| {
+            RuntimeError::init("QuickJS context missing after initialization".to_string())
+        })?;
+        context.with(|ctx| -> RuntimeResult<()> {
+            for fragment in fragments.iter() {
+                crate::runtime::confinement::eval_prelude_fragment(&ctx, fragment, bytecode)
+                    .map_err(|err| {
+                        RuntimeError::init(format!(
+                            "failed to install {}: {}",
+                            fragment.name,
+                            describe_js_error(&ctx, &err)
+                        ))
+                    })?;
+            }
+            Ok(())
+        })?;
 
         self.suspend_ledger = true;
         let preloads = (|engine: &mut Self| -> RuntimeResult<()> {
@@ -1287,7 +1330,10 @@ impl QuickJsEngine {
         let script =
             compile_module_script_for_quickjs_with_spec(specifier, code, stamp_module_spec)?;
 
-        self.context.as_ref().unwrap().with(|ctx| {
+        let context = self.context.as_ref().ok_or_else(|| {
+            RuntimeError::init("QuickJS context missing after initialization".to_string())
+        })?;
+        context.with(|ctx| {
             ctx.eval::<(), _>(script.as_str()).map_err(|err| {
                 RuntimeError::load(
                     LoadErrorKind::EngineFailure,
@@ -1493,7 +1539,10 @@ impl RuntimeEngine for QuickJsEngine {
 
         self.ensure_initialized()?;
 
-        self.context.as_ref().unwrap().with(|ctx| {
+        let context = self.context.as_ref().ok_or_else(|| {
+            RuntimeError::init("QuickJS context missing after initialization".to_string())
+        })?;
+        context.with(|ctx| {
             ctx.eval::<(), _>(compiled_script).map_err(|err| {
                 RuntimeError::load(
                     LoadErrorKind::EngineFailure,
@@ -1529,7 +1578,10 @@ impl RuntimeEngine for QuickJsEngine {
 
     fn warm(&mut self) -> RuntimeResult<()> {
         self.ensure_initialized()?;
-        self.context.as_ref().unwrap().with(|ctx| {
+        let context = self.context.as_ref().ok_or_else(|| {
+            RuntimeError::init("QuickJS context missing after initialization".to_string())
+        })?;
+        context.with(|ctx| {
             ctx.eval::<i32, _>("40 + 2")
                 .map(|_| ())
                 .map_err(|err| RuntimeError::init(format!("runtime warm-up failed: {err}")))
@@ -1574,9 +1626,18 @@ fn build_prelude_fragments(bootstrap: &BootstrapPayload) -> Vec<PreludeFragment>
             "the JSX attribute table",
             crate::runtime::jsx_attributes::build_jsx_attribute_table_script(),
         ),
+        // T-0093 · the `toLocaleString` shim rides in this fragment rather than
+        // its own: each fragment costs a module load + evaluate per realm reset.
+        // Before any project or package code, so it is the realm's method from
+        // the first statement user code runs.
         PreludeFragment::new(
             "built-in runtime helpers",
-            build_builtin_runtime_helpers_script().to_string(),
+            format!(
+                "{}
+{}",
+                build_builtin_runtime_helpers_script(),
+                crate::runtime::number_locale::build_number_locale_script()
+            ),
         ),
     ];
     if !bootstrap.dom_shim_js.trim().is_empty() {
@@ -2509,6 +2570,10 @@ fn build_form_contract_script() -> String {
     };
     // Infallible: `serde_json` cannot fail to encode a `&str`.
     let js = |value: &str| {
+        #[allow(
+            clippy::expect_used,
+            reason = "serializing a str to a String cannot fail"
+        )]
         serde_json::to_string(value).expect("encoding a &str as a JSON string cannot fail")
     };
     format!(
@@ -2520,8 +2585,14 @@ fn build_form_contract_script() -> String {
         js(CSRF_PLACEHOLDER_INPUT),
         js(ACTION_ENDPOINT_PREFIX),
         js(FORM_HIDDEN_INPUTS),
-        serde_json::to_string(&FEEDBACK_ENDPOINTS)
-            .expect("encoding a list of &str as JSON cannot fail"),
+        {
+            #[allow(
+                clippy::expect_used,
+                reason = "serializing a list of str to a String cannot fail"
+            )]
+            serde_json::to_string(&FEEDBACK_ENDPOINTS)
+                .expect("encoding a list of &str as JSON cannot fail")
+        },
         js(ENDPOINT_FEEDBACK_KEY),
         js(ENDPOINT_FEEDBACK_SPAN),
         js(FEEDBACK_ENDPOINT_ROOT),
@@ -2560,6 +2631,10 @@ pub fn build_markup_contract_script() -> String {
     use crate::runtime::eval::LAYOUT_CHILDREN_SENTINEL;
     // Infallible: `serde_json` cannot fail to encode `&str` / `&[&str]`.
     let json = |value: &serde_json::Value| {
+        #[allow(
+            clippy::expect_used,
+            reason = "these Values contain only string constants and arrays of them; serializing to a String cannot fail"
+        )]
         serde_json::to_string(value).expect("encoding string data as JSON cannot fail")
     };
     let void = serde_json::Value::Array(
@@ -2618,6 +2693,41 @@ if (typeof globalThis.h !== 'function') {
 
   const __albedo_escape_attr = function(str) {
     return __albedo_escape_text(str).replace(/"/g, '&quot;');
+  };
+
+  // T-0068 · put each field's error slot right after that field, as the
+  // pure-Rust renderer does, instead of all of them at the form's foot.
+  //
+  // `inner` is markup this shim produced a moment ago, so its shape is known:
+  // attributes double-quoted, a field's name as `name="…"` in its opening tag.
+  // A slot goes after an `<input>`'s opening tag, or after the `</select>` /
+  // `</textarea>` that closes the field. A slot whose field is not in the form
+  // (a form-level message, a field rendered elsewhere) stays at the end.
+  const __albedo_place_error_spans = function(inner, spans) {
+    // Only field slots move. Everything else in the seed — the form's success
+    // slot (`data-albedo-ok`), any slot whose field isn't here — stays at the
+    // end, in its original order: `rest` is the seed minus what was placed.
+    const slot = /<span data-albedo-id="[^"]*" data-albedo-error="([^"]*)"><\/span>/g;
+    let rest = spans;
+    let out = inner;
+    let found;
+    while ((found = slot.exec(spans)) !== null) {
+      const span = found[0];
+      const field = found[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const open = new RegExp('<(input|select|textarea)\\b[^>]*\\sname="' + field + '"[^>]*>');
+      const hit = open.exec(out);
+      if (hit === null) { continue; }
+      let at = hit.index + hit[0].length;
+      const tag = hit[1];
+      if (tag !== 'input' && !/\/>$/.test(hit[0])) {
+        const close = out.indexOf('</' + tag + '>', at);
+        if (close === -1) { continue; }
+        at = close + tag.length + 3;
+      }
+      out = out.slice(0, at) + span + out.slice(at);
+      rest = rest.replace(span, '');
+    }
+    return out + rest;
   };
 
   // Marker type for HTML strings produced by h() that are already safe to
@@ -3289,10 +3399,14 @@ if (typeof globalThis.h !== 'function') {
       // frame. Placement differs from Tier-A only for a *visible* error
       // message; on the success path (all spans cleared to empty) it is
       // indistinguishable.
+      //
+      // T-0068 · each slot now goes right after its own field
+      // (`__albedo_place_error_spans`), so the two renderers agree for a
+      // visible message too; a slot with no matching field still ends the form.
       const host = globalThis.__ALBEDO_HOST;
       const spans = host && host.formErrorSpans ? host.formErrorSpans[formAction] : null;
       if (typeof spans === 'string') {
-        inner = inner + spans;
+        inner = __albedo_place_error_spans(inner, spans);
       }
     } else if (__albedo_plain_form_needs_hidden_inputs(type, safeProps)) {
       // A plain same-origin POST form — the sign-in forms are the first
@@ -4326,9 +4440,12 @@ fn rewrite_import_for_client_with_modules(
 
     if import_source.starts_with('.') && depth < MAX_INLINE_DEPTH {
         if let Some(target_key) = resolve_relative_module(specifier, &import_source, modules) {
-            let target_source = modules
-                .get(&target_key)
-                .expect("resolve_relative_module returned a key from this map");
+            let target_source = modules.get(&target_key).ok_or_else(|| {
+                RuntimeError::load(
+                    LoadErrorKind::ModuleMissing,
+                    format!("resolved module '{target_key}' is missing"),
+                )
+            })?;
             let transpiled = transpile_module_source_for_quickjs(
                 &target_key,
                 target_source,
@@ -5885,6 +6002,26 @@ mod prelude_equivalence {
 #[cfg(test)]
 mod tests {
     use super::compile_module_script_for_quickjs;
+
+    #[test]
+    fn warm_reports_runtime_allocation_failure() {
+        use crate::runtime::engine::RuntimeEngine;
+        let mut engine = super::QuickJsEngine::new();
+        super::FAIL_RUNTIME_CREATION.set(true);
+        let error = engine.warm().expect_err("runtime allocation must fail");
+        assert!(error.to_string().contains("runtime creation failed"));
+        assert!(engine.warm().is_ok(), "initialization can be retried");
+    }
+
+    #[test]
+    fn warm_reports_context_allocation_failure() {
+        use crate::runtime::engine::RuntimeEngine;
+        let mut engine = super::QuickJsEngine::new();
+        super::FAIL_CONTEXT_CREATION.set(true);
+        let error = engine.warm().expect_err("context allocation must fail");
+        assert!(error.to_string().contains("context creation failed"));
+        assert!(engine.warm().is_ok(), "initialization can be retried");
+    }
 
     #[test]
     fn invalid_export_binding_patterns_keep_the_existing_diagnostic() {
@@ -9313,6 +9450,79 @@ return globalThis.__albedo_island_placeholder(\"__c_progress_7\", props); });",
         );
     }
 
+    /// T-0068 · each error slot follows its own field, as the pure-Rust
+    /// renderer places it — not all of them at the form's foot.
+    #[test]
+    fn quickjs_form_places_each_error_span_after_its_field() {
+        use super::QuickJsEngine;
+        use crate::runtime::engine::{BootstrapPayload, RuntimeEngine};
+
+        let mut engine = QuickJsEngine::new();
+        engine
+            .init(&BootstrapPayload::default())
+            .expect("engine init");
+        engine
+            .load_module(
+                "routes/sign5.tsx",
+                r#"
+                export default function Sign() {
+                    return <form action="action:sign_guestbook">
+                        <label><span>Author</span><input name="author" /></label>
+                        <select name="kind"><option value="a">A</option></select>
+                        <textarea name="message"></textarea>
+                        <button type="submit">Send</button>
+                    </form>;
+                }
+                "#,
+            )
+            .expect("module loads");
+        let host = r#"{"formErrorSpans":{"sign_guestbook":"<span data-albedo-id=\"111\" data-albedo-error=\"author\"></span><span data-albedo-id=\"222\" data-albedo-error=\"kind\"></span><span data-albedo-id=\"333\" data-albedo-error=\"message\"></span><span data-albedo-id=\"444\" data-albedo-error=\"ghost\"></span><span data-albedo-id=\"555\" data-albedo-ok=\"\"></span>"}}"#;
+        let html = engine
+            .render_component_with_host("routes/sign5.tsx", "{}", host)
+            .expect("component renders")
+            .html;
+        let at = |needle: &str| {
+            html.find(needle)
+                .unwrap_or_else(|| panic!("{needle} missing: {html}"))
+        };
+
+        let author_field = at(r#"name="author""#);
+        let author_span = at(r#"data-albedo-error="author""#);
+        let kind_field = at(r#"name="kind""#);
+        let kind_span = at(r#"data-albedo-error="kind""#);
+        let select_close = at("</select>");
+        let message_field = at(r#"name="message""#);
+        let message_span = at(r#"data-albedo-error="message""#);
+        let textarea_close = at("</textarea>");
+        let button = at("<button");
+        let ghost_span = at(r#"data-albedo-error="ghost""#);
+        let form_close = at("</form>");
+
+        assert!(
+            author_field < author_span && author_span < kind_field,
+            "author's slot follows its input: {html}"
+        );
+        assert!(
+            select_close < kind_span && kind_span < message_field,
+            "kind's slot follows </select>: {html}"
+        );
+        assert!(
+            textarea_close < message_span && message_span < button,
+            "message's slot follows </textarea>: {html}"
+        );
+        assert!(
+            button < ghost_span && ghost_span < form_close,
+            "an unmatched slot stays at the end: {html}"
+        );
+        // Found by the T-0066 stand-in run: the first version dropped every
+        // non-field slot, so a form's success message never appeared.
+        let ok_span = at(r#"data-albedo-ok"#);
+        assert!(
+            ghost_span < ok_span && ok_span < form_close,
+            "the success slot is kept, at the end: {html}"
+        );
+    }
+
     #[test]
     fn quickjs_form_emits_no_error_spans_without_a_seed() {
         // The host-less render path (no `formErrorSpans`) must not fabricate
@@ -9434,6 +9644,94 @@ return globalThis.__albedo_island_placeholder(\"__c_progress_7\", props); });",
                 !html.contains(CSRF_MARKER_ATTR),
                 "{action} must not receive a token: {html}",
             );
+        }
+    }
+
+    /// Every expected string below is what V8 (Node 13.6 / ICU 78) prints for
+    /// the same call, checked 2026-11-25.
+    ///
+    /// T-0093 · server-rendered `Number.prototype.toLocaleString` groups digits
+    /// the way a browser does for `en-IN` (lakh), other `en*` locales and the
+    /// no-argument call; other locales and options fall back to the original.
+    const LOCALE_COMPONENT: &str = r#"
+        export default function Locale() {
+            const cases = [
+                (1234567).toLocaleString("en-IN"),
+                (1234567).toLocaleString("en-US"),
+                (1234567).toLocaleString(),
+                (1234.5).toLocaleString("en-IN", { maximumFractionDigits: 2 }),
+                (123456789).toLocaleString("en-IN"),
+                (-1234567).toLocaleString("en-IN"),
+                (41500).toLocaleString("en-IN"),
+                (999).toLocaleString("en-IN"),
+                (0.1234).toLocaleString("en-US"),
+                (1234.5).toLocaleString("en-IN", { minimumFractionDigits: 2 }),
+                (2.5).toLocaleString("en", { maximumFractionDigits: 0 }),
+                (NaN).toLocaleString("en-IN"),
+                (Infinity).toLocaleString("en-IN"),
+                (-Infinity).toLocaleString(),
+                (1234567).toLocaleString(["en-IN", "en-US"]),
+                (-0).toLocaleString("en-US"),
+                (-0.0001).toLocaleString("en-US"),
+                (999.9995).toLocaleString("en-US"),
+                (1234.5).toLocaleString("en-IN", { minimumFractionDigits: 5 }),
+                (1234567).toLocaleString("fr-FR") === (1234567).toString() ? "fallback" : "changed",
+                (1234567).toLocaleString("en-IN", { style: "currency", currency: "INR" }) ===
+                    (1234567).toString() ? "fallback" : "changed",
+                typeof Intl,
+            ];
+            return h('pre', null, cases.join('|'));
+        }
+    "#;
+
+    #[test]
+    fn to_locale_string_groups_digits_like_a_browser() {
+        use crate::runtime::engine::{BootstrapPayload, RuntimeEngine};
+
+        let mut engine = super::QuickJsEngine::new();
+        engine
+            .init(&BootstrapPayload::default())
+            .expect("engine init");
+        engine
+            .load_module("routes/locale", LOCALE_COMPONENT)
+            .expect("module load");
+        let expected = [
+            "12,34,567",
+            "1,234,567",
+            "1,234,567",
+            "1,234.5",
+            "12,34,56,789",
+            "-12,34,567",
+            "41,500",
+            "999",
+            "0.123",
+            "1,234.50",
+            "3",
+            "NaN",
+            "∞",
+            "-∞",
+            "12,34,567",
+            "-0",
+            "-0",
+            "1,000",
+            "1,234.50000",
+            "fallback",
+            "fallback",
+            "undefined",
+        ];
+        // Twice: the second render runs after a request-boundary reset, which
+        // rebuilds the prelude the shim lives in.
+        for _ in 0..2 {
+            let out = engine
+                .render_component("routes/locale", "{}")
+                .expect("render");
+            let got = out
+                .html
+                .trim_start_matches("<pre>")
+                .trim_end_matches("</pre>")
+                .to_string();
+            let got: Vec<&str> = got.split('|').collect();
+            assert_eq!(got, expected, "rendered: {}", out.html);
         }
     }
 }

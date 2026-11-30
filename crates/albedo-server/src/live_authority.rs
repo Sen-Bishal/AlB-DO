@@ -195,7 +195,14 @@ impl LiveEntry {
             return false;
         }
         self.closed.notify_one();
-        let hooks = std::mem::take(&mut *self.hooks.lock().expect("live hooks poisoned"));
+        // Hooks are drained before user callbacks run; poisoning cannot leave
+        // a partially executed callback in this owned list.
+        let hooks = std::mem::take(
+            &mut *self
+                .hooks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         for hook in hooks {
             hook();
         }
@@ -216,7 +223,10 @@ impl LiveEntry {
     /// after `close` took the list runs here instead, so a subscription
     /// installed across an await can never outlive a close it raced.
     pub fn on_close(&self, hook: impl FnOnce() + Send + 'static) {
-        let mut hooks = self.hooks.lock().expect("live hooks poisoned");
+        let mut hooks = self
+            .hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.is_closed() {
             drop(hooks);
             hook();
@@ -362,7 +372,10 @@ impl LiveRegistry {
     }
 
     fn generation(&self) -> u64 {
-        *self.generation.lock().expect("live generation poisoned")
+        *self
+            .generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn insert(self: &Arc<Self>, kind: LiveKind, token: Option<TokenHash>) -> LiveHandle {
@@ -433,7 +446,7 @@ impl LiveRegistry {
         if expires_at != i64::MAX {
             self.expiries
                 .lock()
-                .expect("live expiries poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert((expires_at, entry.id));
         }
     }
@@ -466,7 +479,7 @@ impl LiveRegistry {
             if admitted.expires_at != i64::MAX {
                 self.expiries
                     .lock()
-                    .expect("live expiries poisoned")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&(admitted.expires_at, entry.id));
             }
         }
@@ -625,7 +638,10 @@ impl LiveRegistry {
     /// Close `principal`'s entries admitted below `epoch`. Returns how many.
     /// Bumps the authority generation first (see the module docs). O(matches).
     pub fn close_principal_below(&self, principal: &str, epoch: i64) -> usize {
-        *self.generation.lock().expect("live generation poisoned") += 1;
+        *self
+            .generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
         let ids = self
             .by_principal
             .get(principal)
@@ -642,7 +658,10 @@ impl LiveRegistry {
     /// Close entries whose admitted expiry is at or before `now`.
     pub fn close_expired(&self, now: i64) -> usize {
         let due: Vec<u64> = {
-            let mut expiries = self.expiries.lock().expect("live expiries poisoned");
+            let mut expiries = self
+                .expiries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut due = Vec::new();
             while let Some(&(at, id)) = expiries.first() {
                 if at > now {
@@ -740,6 +759,45 @@ mod tests {
             principal: Box::new(p),
             token: TokenHash::of(token),
         }
+    }
+
+    #[test]
+    fn live_closure_recovers_poisoned_valid_registries() {
+        let registry = Arc::new(LiveRegistry::new());
+        let handle = registry.register(LiveKind::Sse, &authed("u_a", "t", 0, 100));
+        let entry = handle.entry();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        entry.on_close(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        for poison in [0, 1, 2] {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match poison {
+                0 => {
+                    let _guard = entry.hooks.lock().unwrap();
+                    panic!("poison hooks");
+                }
+                1 => {
+                    let _guard = registry.generation.lock().unwrap();
+                    panic!("poison generation");
+                }
+                _ => {
+                    let _guard = registry.expiries.lock().unwrap();
+                    panic!("poison expiries");
+                }
+            }));
+        }
+        assert_eq!(registry.close_principal_below("u_a", 1), 1);
+        assert!(entry.is_closed());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let counter = calls.clone();
+        entry.on_close(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(registry.close_expired(101), 0);
+        drop(handle);
+        assert!(registry.is_empty());
     }
 
     #[test]

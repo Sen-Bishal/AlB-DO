@@ -213,7 +213,7 @@ impl EmailDecl {
         let endpoint = match (self.endpoint.as_deref(), self.provider.default_endpoint()) {
             (_, None) => None,
             (Some(raw), Some(_)) => Some(parse_endpoint(raw)?),
-            (None, Some(default)) => Some(Url::parse(default).expect("default endpoints parse")),
+            (None, Some(default)) => Some(parse_endpoint(default)?),
         };
 
         self.templates

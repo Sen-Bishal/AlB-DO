@@ -1079,6 +1079,10 @@ mod tests {
                 reads_route_params: false,
                 source_hash: 0xA1B2_C3D4_0000_0001,
                 import_sources: Vec::new(),
+                import_bindings: Vec::new(),
+                export_bindings: Vec::new(),
+                star_exports: Vec::new(),
+                references: Vec::new(),
                 is_module_only: false,
             },
             ParsedComponent {
@@ -1097,6 +1101,10 @@ mod tests {
                 reads_route_params: false,
                 source_hash: 0xA1B2_C3D4_0000_0002,
                 import_sources: Vec::new(),
+                import_bindings: Vec::new(),
+                export_bindings: Vec::new(),
+                star_exports: Vec::new(),
+                references: Vec::new(),
                 is_module_only: false,
             },
         ]
@@ -1216,6 +1224,10 @@ mod tests {
                 reads_route_params: false,
                 source_hash: 0xDEAD_0000 | u64::from(idx as u32),
                 import_sources: Vec::new(),
+                import_bindings: Vec::new(),
+                export_bindings: Vec::new(),
+                star_exports: Vec::new(),
+                references: Vec::new(),
                 is_module_only: false,
             })
             .collect()
@@ -1403,6 +1415,10 @@ mod tests {
                 reads_route_params: false,
                 source_hash: 1,
                 import_sources: Vec::new(),
+                import_bindings: Vec::new(),
+                export_bindings: Vec::new(),
+                star_exports: Vec::new(),
+                references: Vec::new(),
                 is_module_only: false,
             },
             ParsedComponent {
@@ -1424,6 +1440,10 @@ mod tests {
                 reads_route_params: false,
                 source_hash: 2,
                 import_sources: Vec::new(),
+                import_bindings: Vec::new(),
+                export_bindings: Vec::new(),
+                star_exports: Vec::new(),
+                references: Vec::new(),
                 is_module_only: false,
             },
         ];

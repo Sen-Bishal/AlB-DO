@@ -466,15 +466,8 @@ fn build_lane_patch_buf(indices: &[u32], hashes: &[u64], buf: &mut Vec<u8>) -> u
 }
 
 const fn split_patch_bufs_mut(bufs: &mut [Vec<u8>; LANE_COUNT]) -> [&mut Vec<u8>; LANE_COUNT] {
-    let (head0, rest0) = bufs.split_at_mut(1);
-    let (head1, rest1) = rest0.split_at_mut(1);
-    let (head2, head3) = rest1.split_at_mut(1);
-    [
-        head0.first_mut().expect("lane 0 buffer present"),
-        head1.first_mut().expect("lane 1 buffer present"),
-        head2.first_mut().expect("lane 2 buffer present"),
-        head3.first_mut().expect("lane 3 buffer present"),
-    ]
+    let [lane0, lane1, lane2, lane3] = bufs;
+    [lane0, lane1, lane2, lane3]
 }
 
 fn split_buckets(buckets: &[Vec<u32>; LANE_COUNT]) -> [&[u32]; LANE_COUNT] {
@@ -514,6 +507,10 @@ mod tests {
             reads_route_params: false,
             source_hash: 0xAAAA_0000 | u64::from(id),
             import_sources: Vec::new(),
+            import_bindings: Vec::new(),
+            export_bindings: Vec::new(),
+            star_exports: Vec::new(),
+            references: Vec::new(),
             is_module_only: false,
         }
     }

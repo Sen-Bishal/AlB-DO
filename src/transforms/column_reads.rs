@@ -131,8 +131,34 @@ pub fn route_grants(
             topic: topic.clone(),
             columns: columns_for_topic(columns, topic)
                 .map(|fields| std::sync::Arc::new(fields.iter().cloned().collect())),
+            readers: None,
         })
         .collect()
+}
+
+/// T-0089 · `route`'s resolved `topics` as grants that also name the Tier-B
+/// components the route renders, so a write to a collection several
+/// components render sends this route's subscribers the rows of **its**
+/// template. Every live lane builds its grants here, so the per-tab lane,
+/// PHOSPHOR and WebTransport cannot disagree about which rows a page is sent.
+#[must_use]
+pub fn route_grants_with_readers(
+    route: &crate::manifest::schema::RouteManifest,
+    topics: &[String],
+) -> Vec<crate::runtime::TopicGrant> {
+    let mut grants = route_grants(&route.shared_slot_columns, topics);
+    if route.tier_b.is_empty() {
+        return grants;
+    }
+    let readers: crate::runtime::RowReaders = route
+        .tier_b
+        .iter()
+        .map(|node| std::sync::Arc::<str>::from(node.render_fn.as_str()))
+        .collect();
+    for grant in &mut grants {
+        grant.readers = Some(readers.clone());
+    }
+    grants
 }
 
 /// What a tracked expression holds.

@@ -404,11 +404,12 @@ impl ForgeSchema {
         // and any collision lands as an adjacent duplicate.
         collections.sort_unstable_by_key(|c| c.slot_id.0);
         for pair in collections.windows(2) {
-            if pair[0].slot_id == pair[1].slot_id {
+            let [a, b] = pair else { continue };
+            if a.slot_id == b.slot_id {
                 return Err(ForgeSchemaError::SlotCollision {
-                    a: pair[0].topic.clone(),
-                    b: pair[1].topic.clone(),
-                    slot: pair[0].slot_id.0,
+                    a: a.topic.clone(),
+                    b: b.topic.clone(),
+                    slot: a.slot_id.0,
                 });
             }
         }
@@ -459,7 +460,7 @@ impl ForgeSchema {
         self.ids
             .binary_search(&slot_id.0)
             .ok()
-            .map(|i| &self.collections[i])
+            .and_then(|i| self.collections.get(i))
     }
 
     /// The collection named `topic`, if any. The allowlist that keeps a
@@ -493,7 +494,10 @@ impl ForgeSchema {
     /// holds nothing of the app's that the app did not ask for.
     #[must_use]
     pub fn empty() -> Self {
-        Self::build(Vec::new()).expect("an empty schema has nothing to collide")
+        Self {
+            ids: Box::new([]),
+            collections: Box::new([]),
+        }
     }
 
     /// A one-collection fixture — the walking-skeleton guestbook with two seed
@@ -522,7 +526,12 @@ impl ForgeSchema {
                 },
             ]),
         );
-        Self::build(vec![guestbook]).expect("the single-collection default cannot collide")
+        #[allow(
+            clippy::expect_used,
+            reason = "the one guestbook fixture has valid literal identifiers and no second slot to collide"
+        )]
+        Self::build(vec![guestbook])
+            .expect("the single-collection fixture has valid identifiers and cannot collide")
     }
 }
 
@@ -922,6 +931,13 @@ mod schema_tests {
 }
 
 #[cfg(all(test, feature = "forge"))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "test code; clippy's test exemption does not see cfg(all(test, ...))"
+)]
 mod tests {
     use super::*;
     use crate::forge::LibSqlSubstrate;

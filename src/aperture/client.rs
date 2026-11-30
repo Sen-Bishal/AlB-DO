@@ -739,7 +739,10 @@ impl CountingTransport {
     /// Every request seen, in order.
     #[must_use]
     pub fn requests(&self) -> Vec<WireRequest> {
-        self.seen.lock().expect("transport log poisoned").clone()
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -750,7 +753,7 @@ impl Transport for CountingTransport {
         self.calls.fetch_add(1, Ordering::Relaxed);
         self.seen
             .lock()
-            .expect("transport log poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(request.clone());
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
@@ -758,14 +761,14 @@ impl Transport for CountingTransport {
         let scripted = self
             .responses
             .lock()
-            .expect("transport script poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop();
         if let Some(result) = scripted {
             return result;
         }
         self.default
             .lock()
-            .expect("transport default poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .ok_or_else(|| ApertureError::Transport("script exhausted".to_string()))
     }
@@ -804,6 +807,28 @@ mod tests {
             Arc::new(ResponseCache::new(1 << 20)),
             Arc::new(EgressPolicy::new(EgressMode::Dev)),
         )
+    }
+
+    #[tokio::test]
+    async fn poisoned_test_transport_state_remains_usable() {
+        fn poison<T>(lock: &std::sync::Mutex<T>) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = lock.lock().unwrap();
+                panic!("poison without mutating transport state");
+            }));
+        }
+        let transport = Arc::new(CountingTransport::always(ok_response(b"{}", None)));
+        poison(&transport.seen);
+        poison(&transport.responses);
+        poison(&transport.default);
+        assert!(transport.requests().is_empty());
+        let client = client(transport.clone());
+        let request = ApertureRequest::get("https://x.test/poison", Duration::from_secs(60));
+        assert_eq!(
+            client.fetch(&request).await.unwrap().response.body.as_ref(),
+            b"{}"
+        );
+        assert_eq!(transport.requests().len(), 1);
     }
 
     #[tokio::test]

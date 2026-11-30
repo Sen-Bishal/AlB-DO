@@ -364,7 +364,7 @@ fn expr_to_json(expr: &Expr) -> Option<Value> {
         Expr::Lit(lit) => lit_to_json(lit),
         // A no-substitution template literal (`` `text` ``) is a string.
         Expr::Tpl(tpl) if tpl.exprs.is_empty() && tpl.quasis.len() == 1 => {
-            let quasi = &tpl.quasis[0];
+            let quasi = tpl.quasis.first()?;
             let text = quasi
                 .cooked
                 .as_ref()

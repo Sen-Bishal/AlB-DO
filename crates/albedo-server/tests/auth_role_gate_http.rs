@@ -33,7 +33,6 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const GATED_ACTION: &str = "payroll_close";
-const SHARED_ACTION: &str = "shared_close";
 const ANY_ROLE_ACTION: &str = "either_close";
 const SESSION_COOKIE: &str = "__Host-albedo_session";
 
@@ -131,19 +130,10 @@ fn manifest_json(module: &Path) -> String {
 }}"#
     );
     let mut manifest: serde_json::Value = serde_json::from_str(&original).expect("manifest JSON");
-    let shared = serde_json::json!({
-        "name": SHARED_ACTION,
-        "action_id": allocate_form_action_id(SHARED_ACTION),
-    });
-    manifest["routes"]["/"]["action_ids"] = serde_json::json!([shared]);
-    manifest["routes"]["/payroll"]["action_ids"]
-        .as_array_mut()
-        .expect("actions")
-        .push(shared.clone());
     let mut hr = manifest["routes"]["/payroll"].clone();
     hr["route"] = serde_json::json!("/hr");
     hr["auth"] = serde_json::json!({ "roles": ["hr"] });
-    hr["action_ids"] = serde_json::json!([shared]);
+    hr["action_ids"] = serde_json::json!([]);
     manifest["routes"]["/hr"] = hr;
     let mut either = manifest["routes"]["/payroll"].clone();
     either["route"] = serde_json::json!("/either");
@@ -465,15 +455,15 @@ async fn a_role_gated_route_admits_only_holders_on_every_door() {
         }
     }
 
-    // A list on one route is OR. The same action on separate routes is AND,
-    // even when a third, public route declares that action too.
-    for (who, session, hr_page, either_page, shared_refusal, either_refusal) in [
+    // A list on one route is OR. (One action on routes with different gates
+    // was AND here until T-0075: such an app is now refused at build and boot,
+    // so no served manifest can hold one — see `auth_rendered_action_gate_http`.)
+    for (who, session, hr_page, either_page, either_refusal) in [
         (
             "stranger",
             None,
             StatusCode::UNAUTHORIZED,
             StatusCode::UNAUTHORIZED,
-            Some(StatusCode::UNAUTHORIZED),
             Some(StatusCode::UNAUTHORIZED),
         ),
         (
@@ -482,14 +472,12 @@ async fn a_role_gated_route_admits_only_holders_on_every_door() {
             StatusCode::FORBIDDEN,
             StatusCode::FORBIDDEN,
             Some(StatusCode::FORBIDDEN),
-            Some(StatusCode::FORBIDDEN),
         ),
         (
             "payroll only",
             Some(&holder),
             StatusCode::FORBIDDEN,
             StatusCode::OK,
-            Some(StatusCode::FORBIDDEN),
             None,
         ),
         (
@@ -497,7 +485,6 @@ async fn a_role_gated_route_admits_only_holders_on_every_door() {
             Some(&hr_holder),
             StatusCode::OK,
             StatusCode::OK,
-            Some(StatusCode::FORBIDDEN),
             None,
         ),
         (
@@ -505,7 +492,6 @@ async fn a_role_gated_route_admits_only_holders_on_every_door() {
             Some(&both_holder),
             StatusCode::OK,
             StatusCode::OK,
-            None,
             None,
         ),
     ] {
@@ -539,10 +525,7 @@ async fn a_role_gated_route_admits_only_holders_on_every_door() {
                 "{who}: {path} live denial"
             );
         }
-        for (action, refusal) in [
-            (SHARED_ACTION, shared_refusal),
-            (ANY_ROLE_ACTION, either_refusal),
-        ] {
+        for (action, refusal) in [(ANY_ROLE_ACTION, either_refusal)] {
             let status = client
                 .post(format!("{base}/_albedo/action/{action}"))
                 .header(

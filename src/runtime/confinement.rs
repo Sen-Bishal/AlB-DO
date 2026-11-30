@@ -289,8 +289,11 @@ impl ModuleLedger {
             self.third_party_registered = true;
         }
         let script_hash = stable_source_hash(script);
-        if let Some(&position) = self.index.get(specifier) {
-            let entry = &mut self.entries[position];
+        if let Some(entry) = self
+            .index
+            .get(specifier)
+            .and_then(|&position| self.entries.get_mut(position))
+        {
             entry.script.clear();
             entry.script.push_str(script);
             entry.hash = hash;
@@ -454,29 +457,28 @@ pub(crate) fn eval_prelude_fragment(
         return Ok(());
     }
 
-    let mut cached = store().get(fragment.source_hash);
-    if cached.is_none() {
-        match rquickjs::Module::declare(ctx.clone(), fragment.name, fragment.source.as_str())
-            .and_then(|module| module.write(false))
-        {
-            Ok(bytes) => {
-                cached = Some(store().insert(fragment.source_hash, bytes));
-            }
-            Err(err) => {
-                tracing::debug!(
-                    target: "albedo.sandgate",
-                    fragment = %fragment.name,
-                    error = %err,
-                    "prelude fragment does not compile to bytecode; installing as source"
-                );
-                store().refused.insert(fragment.source_hash);
-                ctx.eval::<(), _>(fragment.source.as_str())?;
-                return Ok(());
+    let cached = store().get(fragment.source_hash);
+    let bytes = match cached {
+        Some(bytes) => bytes,
+        None => {
+            match rquickjs::Module::declare(ctx.clone(), fragment.name, fragment.source.as_str())
+                .and_then(|module| module.write(false))
+            {
+                Ok(bytes) => store().insert(fragment.source_hash, bytes),
+                Err(err) => {
+                    tracing::debug!(
+                        target: "albedo.sandgate",
+                        fragment = %fragment.name,
+                        error = %err,
+                        "prelude fragment does not compile to bytecode; installing as source"
+                    );
+                    store().refused.insert(fragment.source_hash);
+                    ctx.eval::<(), _>(fragment.source.as_str())?;
+                    return Ok(());
+                }
             }
         }
-    }
-
-    let bytes = cached.expect("bytecode compiled or found above");
+    };
 
     // SAFETY: as in `replay_entry` — produced by `Module::write` on this
     // process's own `Runtime`, keyed by the content hash of the source it came
@@ -520,37 +522,37 @@ pub(crate) fn replay_entry(
         return Ok(false);
     }
 
-    let mut cached = store().get(entry.script_hash);
-    if cached.is_none() {
-        match rquickjs::Module::declare(
-            ctx.clone(),
-            entry.specifier.as_str(),
-            entry.script.as_str(),
-        )
-        .and_then(|module| module.write(false))
-        {
-            Ok(bytes) => {
-                cached = Some(store().insert(entry.script_hash, bytes));
-            }
-            Err(err) => {
-                // Not fatal, and not silent: the engine keeps working at the
-                // slower speed and says which artifact opted out.
-                tracing::debug!(
-                    target: "albedo.sandgate",
-                    specifier = %entry.specifier,
-                    error = %err,
-                    "registration script does not compile to bytecode; replaying as source"
-                );
-                store().refused.insert(entry.script_hash);
-                ctx.eval::<(), _>(entry.script.as_str())?;
-                return Ok(false);
+    let cached = store().get(entry.script_hash);
+    let bytes = match cached {
+        Some(bytes) => bytes,
+        None => {
+            match rquickjs::Module::declare(
+                ctx.clone(),
+                entry.specifier.as_str(),
+                entry.script.as_str(),
+            )
+            .and_then(|module| module.write(false))
+            {
+                Ok(bytes) => store().insert(entry.script_hash, bytes),
+                Err(err) => {
+                    // Not fatal, and not silent: the engine keeps working at the
+                    // slower speed and says which artifact opted out.
+                    tracing::debug!(
+                        target: "albedo.sandgate",
+                        specifier = %entry.specifier,
+                        error = %err,
+                        "registration script does not compile to bytecode; replaying as source"
+                    );
+                    store().refused.insert(entry.script_hash);
+                    ctx.eval::<(), _>(entry.script.as_str())?;
+                    return Ok(false);
+                }
             }
         }
-    }
+    };
 
-    // The lock is already released — `cached` owns its bytes. Nothing below
+    // The lock is already released — `bytes` owns its storage. Nothing below
     // may hold it, because everything below runs JS.
-    let bytes = cached.expect("bytecode compiled or found above");
 
     // SAFETY: `bytes` was produced by `Module::write` on this same process's
     // `Runtime` (immediately above, or on an earlier replay of this identical
