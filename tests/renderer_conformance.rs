@@ -103,6 +103,25 @@ const NOT_COMPARABLE: &[(&str, &str, &str)] = &[
 /// fail the gate if they start passing.
 const QUARANTINE: &[(&str, &str, Contract, &str)] = &[];
 
+#[test]
+fn review_form_errors_are_compared_under_both_contracts_without_quarantine() {
+    let corpus = "render_quickjs/form_errors";
+    let entry = "Component.tsx";
+    let project = CompiledProject::load_from_dir(
+        repo_root().join("tests/fixtures/render_quickjs/form_errors"),
+    )
+    .unwrap();
+    assert!(not_comparable_reason(corpus, entry).is_none());
+    for contract in [Contract::Structural, Contract::Reactive] {
+        assert!(quarantine_reason(corpus, entry, contract).is_none());
+        let verdict = compare_entry(&project, entry, &json!({}), contract);
+        assert!(
+            matches!(verdict, Verdict::Identical | Verdict::Equivalent { .. }),
+            "{contract:?}: {verdict:?}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Discovery
 // ---------------------------------------------------------------------------

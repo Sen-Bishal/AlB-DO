@@ -444,3 +444,47 @@ fn a_form_bound_to_another_modules_action_refuses_its_route_and_keeps_the_last_e
         "a refused export must leave the previous one untouched"
     );
 }
+
+#[test]
+fn a_rendered_endpoint_form_is_refused_without_a_manifest_action_and_keeps_the_last_export() {
+    let (home, _work, app) = scaffold();
+    make_static(&app);
+    run_ok(
+        albedo(home.path(), &app).args(["ship", ".", "--target", "static"]),
+        "the first export",
+    );
+    let about = app.join(".albedo/static/about/index.html");
+    let before = fs::read(&about).expect("the first export wrote /about");
+    fs::write(
+        app.join("src/routes/about.tsx"),
+        ABOUT_TSX.replace(
+            "<img src=\"/img/dot.svg\" alt=\"\" />",
+            "<form action=\"/_albedo/action/subscribe?from=export#form\" method=\"POST\">\
+             <input name=\"email\" /><button type=\"submit\">Subscribe</button></form>",
+        ),
+    )
+    .unwrap();
+
+    let out = run(
+        albedo(home.path(), &app).args(["ship", ".", "--target", "static"]),
+        "the second export",
+    );
+    let printed = text(&out);
+    assert!(!out.status.success(), "{printed}");
+    assert!(
+        printed.contains("/about: carries a form bound to an action"),
+        "the rendered form fallback must detect the hidden CSRF input: {printed}"
+    );
+    assert!(
+        printed.contains("points at `/_albedo/action/subscribe`"),
+        "the rendered form fallback must name the endpoint: {printed}"
+    );
+    assert!(!printed.contains("/about: uses action(s)"), "{printed}");
+    assert!(printed.contains("1 part(s)"), "{printed}");
+    assert!(!printed.contains("  - /docs/intro"), "{printed}");
+    assert_eq!(
+        fs::read(&about).expect("the first export remains"),
+        before,
+        "a refusal discovered by rendering must preserve the previous export"
+    );
+}

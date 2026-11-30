@@ -6,6 +6,7 @@ use std::rc::Rc;
 use swc_common::{FileName, SourceMap};
 use swc_ecma_ast::*;
 use swc_ecma_parser::{EsSyntax, Parser, StringInput, Syntax, TsSyntax};
+use swc_ecma_visit::{Visit, VisitWith};
 
 use crate::runtime::eval::component::prop_name_to_string;
 
@@ -66,6 +67,77 @@ pub struct ParsedModule {
     /// aliased prop the classifier accepted is lowered the same way.
     pub shared_slot_keys:
         std::collections::HashMap<u32, crate::transforms::forge_queries::LegacyKey>,
+    /// T-0110 · every name this module binds, whatever the form: namespace
+    /// imports and destructured declarations are here and in no other field.
+    /// A name in this set is never the JavaScript global it spells.
+    pub module_bindings: std::collections::HashSet<String>,
+}
+
+/// Collects the names a module binds outside its function bodies. A name bound
+/// in a nested block is kept too: `var` hoists out of it, and for the rest
+/// claiming one name too many only costs a proof.
+#[derive(Default)]
+struct ModuleBindings(std::collections::HashSet<String>);
+
+impl ModuleBindings {
+    fn bind(&mut self, ident: &Ident) {
+        self.0.insert(ident.sym.to_string());
+    }
+}
+
+impl Visit for ModuleBindings {
+    fn visit_import_decl(&mut self, import: &ImportDecl) {
+        for specifier in &import.specifiers {
+            match specifier {
+                ImportSpecifier::Named(named) => self.bind(&named.local),
+                ImportSpecifier::Default(default) => self.bind(&default.local),
+                ImportSpecifier::Namespace(namespace) => self.bind(&namespace.local),
+            }
+        }
+    }
+
+    fn visit_binding_ident(&mut self, binding: &BindingIdent) {
+        self.bind(&binding.id);
+    }
+
+    // `{ name }` and `{ name = 1 }` bind without a `BindingIdent` of their own
+    // in some AST versions, so the key is taken here.
+    fn visit_assign_pat_prop(&mut self, prop: &AssignPatProp) {
+        self.bind(&prop.key);
+        prop.visit_children_with(self);
+    }
+
+    fn visit_fn_decl(&mut self, decl: &FnDecl) {
+        self.bind(&decl.ident);
+    }
+
+    fn visit_class_decl(&mut self, decl: &ClassDecl) {
+        self.bind(&decl.ident);
+    }
+
+    fn visit_export_default_decl(&mut self, export: &ExportDefaultDecl) {
+        match &export.decl {
+            DefaultDecl::Fn(function) => function.ident.iter().for_each(|id| self.bind(id)),
+            DefaultDecl::Class(class) => class.ident.iter().for_each(|id| self.bind(id)),
+            DefaultDecl::TsInterfaceDecl(_) => {}
+        }
+    }
+
+    fn visit_ts_enum_decl(&mut self, decl: &TsEnumDecl) {
+        self.bind(&decl.id);
+    }
+
+    // What a function or class body binds is not the module's.
+    fn visit_function(&mut self, _: &Function) {}
+    fn visit_arrow_expr(&mut self, _: &ArrowExpr) {}
+    fn visit_class(&mut self, _: &Class) {}
+    fn visit_ts_type(&mut self, _: &TsType) {}
+}
+
+fn module_bindings(module: &Module) -> std::collections::HashSet<String> {
+    let mut bindings = ModuleBindings::default();
+    module.visit_with(&mut bindings);
+    bindings.0
 }
 
 pub fn parse_module(source: &str, file_path: &Path) -> Result<ParsedModule> {
@@ -76,6 +148,7 @@ pub fn parse_module(source: &str, file_path: &Path) -> Result<ParsedModule> {
         sites: shared_slot_sites,
         keys: shared_slot_keys,
     } = crate::transforms::forge_queries::legacy_shared_slot_index_unresolved(&module);
+    let module_bindings = module_bindings(&module);
     let mut parsed = ParsedModule {
         imports: HashMap::new(),
         functions: HashMap::new(),
@@ -85,6 +158,7 @@ pub fn parse_module(source: &str, file_path: &Path) -> Result<ParsedModule> {
         action_declarations: Vec::new(),
         shared_slot_sites,
         shared_slot_keys,
+        module_bindings,
     };
     let mut synthetic_index = 0usize;
 

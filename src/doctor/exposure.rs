@@ -2535,7 +2535,8 @@ impl Scanner<'_> {
             // JavaScript globals such as JSON.
             let declared = at.module.functions.contains_key(root)
                 || module_constant(at.module, root).is_some()
-                || at.module.imports.contains_key(root);
+                || at.module.imports.contains_key(root)
+                || at.module.module_bindings.contains(root);
             if ambient.contains_key(root)
                 || (!declared && (locals.contains(root) || JS_GLOBALS.contains(&root.as_str())))
             {
@@ -3742,6 +3743,181 @@ mod tests {
         );
         let written: Vec<&str> = own.writes.iter().map(|w| w.collection.as_str()).collect();
         assert_eq!(written, vec!["notes"], "{own:#?}");
+    }
+
+    #[test]
+    fn review_document_calls_respect_module_bindings_and_unknown_globals() {
+        let browser = footprint_of(
+            "import { action } from 'albedo';
+export const go = action(() => { document.querySelector('title').textContent = 'Updated'; });
+",
+            "go",
+        );
+        assert!(browser.is_complete(), "{browser:#?}");
+        assert!(browser.writes.is_empty(), "{browser:#?}");
+
+        for binding in [
+            "function document(x) { return append('notes', x); }",
+            "const document = x => append('notes', x);",
+            "import { append as document } from 'albedo/jobs';",
+        ] {
+            let footprint = footprint_of(
+                &format!(
+                    "import {{ action }} from 'albedo'; {binding} export const go = action(({{ form }}) => document('notes', form));"
+                ),
+                "go",
+            );
+            assert_eq!(footprint.writes.len(), 1, "{binding}: {footprint:#?}");
+            assert_eq!(footprint.writes[0].collection, "notes");
+            assert!(footprint.is_complete(), "{binding}: {footprint:#?}");
+        }
+
+        let mut app = App::default();
+        app.module(
+            "routes/page.tsx",
+            "import { action } from 'albedo'; import { save as document } from '../lib/save'; export const go = action(({ form }) => document(form));",
+        )
+        .module("lib/save.ts", "export function save(x) { return append('notes', x); }")
+        .import("routes/page.tsx", "../lib/save", "lib/save.ts");
+        let imported = app.action("go").footprint;
+        assert_eq!(imported.writes.len(), 1, "{imported:#?}");
+        assert_eq!(imported.writes[0].collection, "notes");
+        assert!(imported.is_complete(), "{imported:#?}");
+
+        let package = footprint_of(
+            "import { action } from 'albedo'; import document from 'unread-package'; export const go = action(({ form }) => document.save(form));",
+            "go",
+        );
+        assert!(!package.is_complete(), "{package:#?}");
+        assert_eq!(package.through.len(), 1, "{package:#?}");
+        assert_eq!(package.through[0].call, "document");
+        assert_eq!(
+            package.through[0].package.as_deref(),
+            Some("unread-package")
+        );
+
+        for global in ["window", "self", "globalThis"] {
+            let footprint = footprint_of(
+                &format!(
+                    "import {{ action }} from 'albedo'; export const go = action(({{ form }}) => {global}['append']('notes', form));"
+                ),
+                "go",
+            );
+            assert!(!footprint.is_complete(), "{global}: {footprint:#?}");
+            assert!(
+                footprint.through.iter().any(|gap| gap.call == global),
+                "{global}: {footprint:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_document_object_destructured_module_binding_is_followed_or_unproven() {
+        let footprint = footprint_of(
+            "import { action } from 'albedo'; const { document } = { document: x => append('notes', x) }; export const go = action(() => document({ body: 'changed' }));",
+            "go",
+        );
+        assert!(
+            footprint
+                .writes
+                .iter()
+                .any(|write| write.collection == "notes")
+                || !footprint.is_complete(),
+            "{footprint:#?}"
+        );
+    }
+
+    #[test]
+    fn review_document_array_destructured_module_binding_is_followed_or_unproven() {
+        let footprint = footprint_of(
+            "import { action } from 'albedo'; const [document] = [x => append('notes', x)]; export const go = action(() => document({ body: 'changed' }));",
+            "go",
+        );
+        assert!(
+            footprint
+                .writes
+                .iter()
+                .any(|write| write.collection == "notes")
+                || !footprint.is_complete(),
+            "{footprint:#?}"
+        );
+    }
+
+    #[test]
+    fn review_document_namespace_import_cannot_prove_a_false_write_promise() {
+        let mut app = App::default();
+        app.forge
+            .insert("notes".into(), collection(None, EditRule::Anyone));
+        app.promises.push("anyone writes notes".into());
+        let mut page = route("/");
+        page.action_ids = vec![action_on("go")];
+        app.page("/", page, &["routes/page.tsx"])
+            .module(
+                "routes/page.tsx",
+                "import { action } from 'albedo'; import * as document from '../lib/save'; export const go = action(() => document.save({ body: 'changed' }));",
+            )
+            .module(
+                "lib/save.ts",
+                "export function save(row) { return append('notes', row); }",
+            )
+            .import("routes/page.tsx", "../lib/save", "lib/save.ts");
+        let exposure = app.derive();
+        assert!(
+            !exposure.promises[0].kept(),
+            "the namespace import can write notes: {}",
+            exposure.to_markdown()
+        );
+    }
+
+    /// T-0110 · the hole was never `document`'s alone: a module could bind any
+    /// harmless global's name through a form the parser keeps no binding for.
+    #[test]
+    fn no_harmless_global_can_be_rebound_to_hide_a_write() {
+        for binding in [
+            "import * as JSON from '../lib/save';",
+            "const { JSON } = { JSON: { save: x => append('notes', x) } };",
+            "const { inner: { JSON } } = { inner: { JSON: { save: x => append('notes', x) } } };",
+            "const { a, ...JSON } = { save: x => append('notes', x) };",
+            "const [JSON = { save: x => append('notes', x) }] = [];",
+            "if (true) { var JSON = { save: x => append('notes', x) }; }",
+        ] {
+            let footprint = footprint_of(
+                &format!(
+                    "import {{ action }} from 'albedo'; {binding} export const go = action(() => JSON.save({{ body: 'x' }}));"
+                ),
+                "go",
+            );
+            assert!(
+                !footprint.is_complete() || !footprint.writes.is_empty(),
+                "{binding}: {footprint:#?}"
+            );
+        }
+        let untouched = footprint_of(
+            "import { action } from 'albedo'; const f = (JSON) => JSON; export const go = action(() => JSON.stringify({}));",
+            "go",
+        );
+        assert!(untouched.is_complete(), "{untouched:#?}");
+    }
+
+    #[test]
+    fn review_document_unresolved_import_and_nested_shadow_do_not_hide_writes() {
+        let imported = footprint_of(
+            "import { action } from 'albedo'; import document from '../missing'; export const go = action(() => document.save());",
+            "go",
+        );
+        assert!(!imported.is_complete(), "{imported:#?}");
+        assert!(
+            imported.through.iter().any(|gap| gap.call == "document"),
+            "{imported:#?}"
+        );
+
+        let shadowed = footprint_of(
+            "import { action } from 'albedo'; function document(x) { return append('notes', x); } export const go = action(() => { [1].map(document => document); return document({ body: 'changed' }); });",
+            "go",
+        );
+        assert!(shadowed.is_complete(), "{shadowed:#?}");
+        assert_eq!(shadowed.writes.len(), 1, "{shadowed:#?}");
+        assert_eq!(shadowed.writes[0].collection, "notes");
     }
 
     /// v0 skipped namespace imports and `globalThis` silently — the parser

@@ -904,6 +904,38 @@ mod tests {
     }
 
     #[test]
+    fn action_refusals_name_every_endpoint_once_independent_of_entry_order() {
+        let mut page = route("/forms");
+        page.action_ids = vec![
+            RouteActionEntry {
+                action_id: 9,
+                name: "z_save".to_string(),
+            },
+            RouteActionEntry {
+                action_id: 2,
+                name: "a_delete".to_string(),
+            },
+            RouteActionEntry {
+                action_id: 9,
+                name: "z_save".to_string(),
+            },
+        ];
+        let first = manifest_refusals(&manifest(vec![page.clone(), route("/plain")]));
+        page.action_ids.reverse();
+        let reversed = manifest_refusals(&manifest(vec![route("/plain"), page]));
+        assert_eq!(first, reversed);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].subject, "/forms");
+        assert_eq!(
+            first[0].reasons,
+            [
+                "uses action(s) `a_delete`, `z_save` — a static host has nothing to POST to \
+              `/_albedo/action/a_delete`, `/_albedo/action/z_save`"
+            ]
+        );
+    }
+
+    #[test]
     fn framework_references_are_read_from_attributes_only() {
         let html = concat!(
             r#"<script type="module" src="/_albedo/runtime.js?v=1"></script>"#,

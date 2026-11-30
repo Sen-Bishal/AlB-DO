@@ -529,6 +529,7 @@ mod tests {
             action_declarations: Vec::new(),
             shared_slot_sites: Default::default(),
             shared_slot_keys: Default::default(),
+            module_bindings: Default::default(),
         };
 
         for item in module.body {

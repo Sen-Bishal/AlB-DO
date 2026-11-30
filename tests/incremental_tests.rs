@@ -156,6 +156,194 @@ fn component_links_round_trip_through_the_saved_cache_empty_and_filled() {
 }
 
 #[test]
+fn saved_cache_preserves_each_link_shape_and_values_on_concurrent_restart() {
+    let temp_dir = TempDir::new().unwrap();
+    let file_path = temp_dir.path().join("component links with spaces.tsx");
+    fs::write(
+        &file_path,
+        "export default function T() { return null; }\r\n",
+    )
+    .unwrap();
+    let links = vec![
+        types::ComponentId::new(251),
+        types::ComponentId::new(65_536),
+        types::ComponentId::new(u64::MAX),
+        types::ComponentId::new(251),
+    ];
+    let shapes = [
+        (Vec::new(), Vec::new()),
+        (links.clone(), Vec::new()),
+        (Vec::new(), links.clone()),
+        (links.clone(), links.iter().rev().copied().collect()),
+    ];
+    let cache = incremental::IncrementalCache::new(temp_dir.path());
+    for (index, (children, dependencies)) in shapes.iter().enumerate() {
+        let id = types::ComponentId::new(index as u64);
+        let mut component = types::Component::new(id, format!("Shape{index}"));
+        component.same_file_children = children.clone();
+        component.load_only_dependencies = dependencies.clone();
+        cache
+            .cache_analysis(
+                component,
+                types::ComponentAnalysis::new(id),
+                file_path.clone(),
+            )
+            .unwrap();
+    }
+    cache.save().unwrap();
+    drop(cache);
+
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let cache = incremental::IncrementalCache::new(temp_dir.path());
+                // Exercise the lazy load path, not only explicit load().
+                for (index, (children, dependencies)) in shapes.iter().enumerate() {
+                    let saved = cache
+                        .get_cached_analysis(types::ComponentId::new(index as u64))
+                        .expect("saved component survives restart");
+                    assert_eq!(saved.component.name, format!("Shape{index}"));
+                    assert_eq!(&saved.component.same_file_children, children);
+                    assert_eq!(&saved.component.load_only_dependencies, dependencies);
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn truncated_cache_starts_empty_and_can_be_replaced_after_restart() {
+    let temp_dir = TempDir::new().unwrap();
+    let file_path = temp_dir.path().join("test.tsx");
+    let cache_path = temp_dir.path().join(".dom-compiler-cache.bin");
+    fs::write(&file_path, "export default function T() { return null; }").unwrap();
+    let id = types::ComponentId::new(1);
+    let cache = incremental::IncrementalCache::new(temp_dir.path());
+    let mut component = types::Component::new(id, "Original".to_string());
+    component.same_file_children = vec![types::ComponentId::new(2)];
+    cache
+        .cache_analysis(
+            component,
+            types::ComponentAnalysis::new(id),
+            file_path.clone(),
+        )
+        .unwrap();
+    cache.save().unwrap();
+    drop(cache);
+    let bytes = fs::read(&cache_path).unwrap();
+
+    for length in [0, 1, bytes.len() / 2, bytes.len() - 1] {
+        fs::write(&cache_path, &bytes[..length]).unwrap();
+        let cache = incremental::IncrementalCache::new(temp_dir.path());
+        cache.load().unwrap();
+        assert!(cache.get_cached_analysis(id).is_none(), "prefix {length}");
+        assert_eq!(cache.get_stats().total_cached, 0);
+        cache
+            .cache_analysis(
+                types::Component::new(id, "Recovered".to_string()),
+                types::ComponentAnalysis::new(id),
+                file_path.clone(),
+            )
+            .unwrap();
+        cache.save().unwrap();
+        drop(cache);
+
+        let restarted = incremental::IncrementalCache::new(temp_dir.path());
+        let saved = restarted.get_cached_analysis(id).unwrap();
+        assert_eq!(saved.component.name, "Recovered");
+        assert!(saved.component.same_file_children.is_empty());
+        assert!(saved.component.load_only_dependencies.is_empty());
+    }
+}
+
+#[test]
+fn review_large_component_links_survive_verbatim_path_cache_restart() {
+    let temp_dir = TempDir::new().unwrap();
+    // canonicalize produces a verbatim (\\?\) path on Windows.
+    let directory = temp_dir.path().canonicalize().unwrap();
+    let file_path = directory.join("component links with spaces.tsx");
+    fs::write(
+        &file_path,
+        "export default function T() { return null; }\r\n",
+    )
+    .unwrap();
+    let id = types::ComponentId::new(u64::MAX);
+    let children: Vec<_> = (0..65_536).map(types::ComponentId::new).collect();
+    let dependencies: Vec<_> = children.iter().rev().copied().collect();
+    let mut component = types::Component::new(id, "Large".to_string());
+    component.same_file_children = children.clone();
+    component.load_only_dependencies = dependencies.clone();
+    let cache = incremental::IncrementalCache::new(&directory);
+    cache
+        .cache_analysis(component, types::ComponentAnalysis::new(id), file_path)
+        .unwrap();
+    cache.save().unwrap();
+    drop(cache);
+
+    let restarted = incremental::IncrementalCache::new(&directory);
+    let saved = restarted.get_cached_analysis(id).unwrap();
+    assert_eq!(saved.component.same_file_children, children);
+    assert_eq!(saved.component.load_only_dependencies, dependencies);
+}
+
+#[cfg(windows)]
+#[test]
+fn review_windows_sharing_violation_preserves_saved_links_and_recovers() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let temp_dir = TempDir::new().unwrap();
+    let file_path = temp_dir.path().join("test.tsx");
+    fs::write(&file_path, "export default function T() { return null; }").unwrap();
+    let id = types::ComponentId::new(1);
+    let cache = incremental::IncrementalCache::new(temp_dir.path());
+    let mut original = types::Component::new(id, "Original".to_string());
+    original.same_file_children = vec![types::ComponentId::new(2)];
+    cache
+        .cache_analysis(
+            original,
+            types::ComponentAnalysis::new(id),
+            file_path.clone(),
+        )
+        .unwrap();
+    cache.save().unwrap();
+    let cache_path = temp_dir.path().join(".dom-compiler-cache.bin");
+    let previous_bytes = fs::read(&cache_path).unwrap();
+    // Permit readers, but prevent replacement while the old cache is open.
+    let reader = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&cache_path)
+        .unwrap();
+    let mut replacement = types::Component::new(id, "Replacement".to_string());
+    replacement.load_only_dependencies = vec![types::ComponentId::new(3)];
+    cache
+        .cache_analysis(replacement, types::ComponentAnalysis::new(id), file_path)
+        .unwrap();
+    assert!(cache.save().is_err());
+    assert_eq!(fs::read(&cache_path).unwrap(), previous_bytes);
+    let old = incremental::IncrementalCache::new(temp_dir.path())
+        .get_cached_analysis(id)
+        .unwrap();
+    assert_eq!(old.component.name, "Original");
+    assert_eq!(
+        old.component.same_file_children,
+        vec![types::ComponentId::new(2)]
+    );
+    drop(reader);
+
+    cache.save().unwrap();
+    let recovered = incremental::IncrementalCache::new(temp_dir.path())
+        .get_cached_analysis(id)
+        .unwrap();
+    assert_eq!(recovered.component.name, "Replacement");
+    assert!(recovered.component.same_file_children.is_empty());
+    assert_eq!(
+        recovered.component.load_only_dependencies,
+        vec![types::ComponentId::new(3)]
+    );
+}
+
+#[test]
 fn test_change_detection() {
     use std::fs;
 

@@ -191,11 +191,23 @@ fn a_shadowing_local_does_not_walk_a_private_same_file_component() {
 }
 
 #[test]
-fn crlf_windows_paths_and_directory_index_keep_binding_identity() {
-    let compiler = graph_of(&[
-        (r"C:\app\src\components\Panel\index.tsx", PANEL),
+fn crlf_absolute_paths_and_directory_index_keep_binding_identity() {
+    // A backslash separates path segments on Windows only.
+    let (panel, page) = if cfg!(windows) {
         (
+            r"C:\app\src\components\Panel\index.tsx",
             r"C:\app\src\routes\index.tsx",
+        )
+    } else {
+        (
+            "/app/src/components/Panel/index.tsx",
+            "/app/src/routes/index.tsx",
+        )
+    };
+    let compiler = graph_of(&[
+        (panel, PANEL),
+        (
+            page,
             "import Vote, { format, type Spare } from '../components/Panel';\r\n\
              export default function Page() { return <main>{format(1)}<Vote /></main>; }\r\n",
         ),
