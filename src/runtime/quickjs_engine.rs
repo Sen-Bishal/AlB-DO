@@ -1634,7 +1634,13 @@ fn build_prelude_fragments(bootstrap: &BootstrapPayload) -> Vec<PreludeFragment>
             "built-in runtime helpers",
             format!(
                 "{}
+{}
 {}",
+                // T-0088 · quickjs-ng installs `DOMException` only in a
+                // runtime's first realm, while `atob` / `btoa` throw it in
+                // every one, so in a rebuilt realm their error cannot even be
+                // printed. Every realm gets the same surface: none of the three.
+                "delete globalThis.DOMException; delete globalThis.atob; delete globalThis.btoa;",
                 build_builtin_runtime_helpers_script(),
                 crate::runtime::number_locale::build_number_locale_script()
             ),
@@ -8957,6 +8963,66 @@ return globalThis.__albedo_island_placeholder(\"__c_progress_7\", props); });",
             .eval_middleware("middleware.ts", "{}", "null", "[]")
             .unwrap();
         assert_eq!(title(&mut engine), before, "the realm's fetch was restored");
+    }
+
+    /// T-0088 · the realm an engine starts with and the one it is rebuilt with
+    /// expose the same globals.
+    #[test]
+    fn a_rebuilt_realm_has_the_first_realms_globals() {
+        use crate::runtime::engine::RuntimeEngine;
+
+        let mut engine = super::QuickJsEngine::new();
+        engine
+            .init(&crate::runtime::engine::BootstrapPayload::default())
+            .expect("engine init");
+        let globals = |engine: &super::QuickJsEngine| -> Vec<String> {
+            engine.context.as_ref().unwrap().with(|ctx| {
+                ctx.eval("Object.getOwnPropertyNames(globalThis).sort()")
+                    .expect("globals")
+            })
+        };
+        let first = globals(&engine);
+        engine.confine().expect("realm rebuilds");
+        assert_eq!(first, globals(&engine));
+        for name in ["DOMException", "atob", "btoa"] {
+            assert!(!first.iter().any(|global| global == name), "{name}");
+        }
+    }
+
+    /// T-0088 · the regex matcher polls the deadline too. It did not before
+    /// quickjs-ng 0.10: one backtracking pattern held an engine for minutes, and
+    /// the script then went on as if nothing had happened.
+    #[test]
+    fn a_deadline_stops_a_backtracking_regex_and_the_engine_survives() {
+        use crate::runtime::engine::RuntimeEngine;
+
+        let mut engine = super::QuickJsEngine::new();
+        engine
+            .init(&crate::runtime::engine::BootstrapPayload::default())
+            .expect("engine init");
+        engine.set_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_millis(200),
+        ));
+        let started = std::time::Instant::now();
+        let outcome = engine.context.as_ref().unwrap().with(|ctx| {
+            ctx.eval::<bool, _>("/^(a+)+$/.test('a'.repeat(30) + '!')")
+                .map_err(|err| err.to_string())
+        });
+        let took = started.elapsed();
+        assert!(outcome.is_err(), "the match must not complete: {outcome:?}");
+        assert!(
+            took < std::time::Duration::from_secs(3),
+            "stopped after {took:?}"
+        );
+        assert!(engine.take_interrupted(), "it ended by the deadline");
+
+        engine.set_deadline(None);
+        let alive = engine
+            .context
+            .as_ref()
+            .unwrap()
+            .with(|ctx| ctx.eval::<bool, _>("/^a+$/.test('aaa')").unwrap());
+        assert!(alive, "the engine serves the next call");
     }
 
     /// 🔴 A script that never returns is stopped at the deadline, and the engine

@@ -471,6 +471,14 @@ impl LiveRuntime {
             return false;
         };
 
+        // T-0118 · one turn from the read to the registration. Without it a write
+        // could publish and be evicted in between, and the older read would come
+        // back as the room's value.
+        let _turn = self.broadcast.publish_turn(&partition.topic).await;
+        if self.broadcast.touch(&partition.topic) {
+            return true;
+        }
+        let mark = self.broadcast.mark_fill(&partition.topic);
         let bytes = match dom_render_compiler::forge::skeleton::materialize_slot(
             substrate.as_ref(),
             collection,
@@ -496,7 +504,10 @@ impl LiveRuntime {
             Arc::from(partition.key.as_str()),
             bytes,
         ) {
-            Ok(_) => true,
+            Ok(_) => {
+                self.broadcast.finish_fill(&partition.topic, mark);
+                true
+            }
             Err(err) => {
                 // The § 5.3 guard firing. One room loudly refuses to go live,
                 // which is the trade the guard exists to make — the alternative
@@ -647,6 +658,34 @@ impl ActionHandler for CompiledProjectActionAdapter {
     }
 }
 
+/// Repairs interrupted live views when dropped, unless disarmed.
+struct RepairOnDrop(Option<LiveRuntime>);
+
+impl Drop for RepairOnDrop {
+    fn drop(&mut self) {
+        let (Some(live), Ok(runtime)) = (self.0.take(), tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        runtime.spawn(async move {
+            let Some(db) = live.forge_substrate.get() else {
+                return;
+            };
+            let projector = live.projector();
+            if let Err(err) = dom_render_compiler::forge::write::repair_interrupted(
+                db.as_ref(),
+                live.broadcast.as_ref(),
+                live.forge_schema.as_ref(),
+                projector.as_deref(),
+            )
+            .await
+            {
+                tracing::warn!(error = %err, "interrupted live publication not repaired yet");
+            }
+        });
+    }
+}
+
 impl CompiledProjectActionAdapter {
     async fn complete_action(
         &self,
@@ -713,6 +752,9 @@ impl CompiledProjectActionAdapter {
                 .await
                 .map_err(|e| error(e.to_string()))?;
         }
+        // Declared before `pending`, so it drops after it: the repair must find
+        // the abandoned tickets already marked.
+        let mut repair = RepairOnDrop(None);
         let pending = dom_render_compiler::forge::write::apply_writes_in_transaction(
             tx.as_ref(),
             self.live.broadcast.as_ref(),
@@ -733,6 +775,9 @@ impl CompiledProjectActionAdapter {
                 .await
                 .map_err(|e| error(e.to_string()))?;
         }
+        // T-0118 · from here the rows may be durable. If this request is cancelled
+        // or its publication fails, the live views are repaired without it.
+        repair.0 = Some(self.live.clone());
         tx.commit().await.map_err(|e| error(e.to_string()))?;
         if !queued.is_empty() {
             if let Some(jobs) = self.live.jobs() {
@@ -750,7 +795,10 @@ impl CompiledProjectActionAdapter {
             )
             .await
         {
-            Ok(fan_out) => crate::shutter::note_fan_out(fan_out.subscribers),
+            Ok(fan_out) => {
+                repair.0 = None;
+                crate::shutter::note_fan_out(fan_out.subscribers);
+            }
             Err(err) => tracing::warn!(action_id = self.action_id, error = %err,
                 "action committed but live publication failed"),
         }

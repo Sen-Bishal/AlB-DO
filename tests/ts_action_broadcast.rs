@@ -322,3 +322,82 @@ async fn quickjs_broadcast_updater_reads_current_value() {
         "QuickJS updater n => n + 1 must read seeded current value 41 and write 42"
     );
 }
+
+/// T-0108 · the topic was read before the body ran and written after it, with
+/// nothing held between, so two engines running the same increment both wrote
+/// the same next value and one acknowledged press was lost.
+#[test]
+fn concurrent_updaters_on_separate_engines_lose_no_increment() {
+    use dom_render_compiler::runtime::engine::{BootstrapPayload, RuntimeEngine};
+    use dom_render_compiler::runtime::quickjs_engine::QuickJsEngine;
+
+    const ENGINES: usize = 8;
+    const PRESSES: usize = 50;
+
+    let project = Arc::new(compile());
+    let broadcast = Arc::new(BroadcastRegistry::new());
+    broadcast.topic("counter", serde_json::to_vec(&0).unwrap());
+    let start = Arc::new(std::sync::Barrier::new(ENGINES));
+
+    std::thread::scope(|scope| {
+        for _ in 0..ENGINES {
+            let (project, broadcast, start) = (project.clone(), broadcast.clone(), start.clone());
+            scope.spawn(move || {
+                let mut engine = QuickJsEngine::new();
+                engine.init(&BootstrapPayload::default()).expect("engine");
+                let (slots, _session, _store) = fresh_session();
+                start.wait();
+                for _ in 0..PRESSES {
+                    project
+                        .invoke_action_quickjs_pass(
+                            &mut engine,
+                            &envelope_for("increment_counter"),
+                            &slots,
+                            Some(broadcast.as_ref()),
+                            None,
+                            &Default::default(),
+                        )
+                        .expect("increment dispatches");
+                }
+            });
+        }
+    });
+
+    let value: serde_json::Value =
+        serde_json::from_slice(&broadcast.get("counter").unwrap().current_value()).unwrap();
+    assert_eq!(value, serde_json::json!(ENGINES * PRESSES));
+}
+
+#[test]
+fn concurrent_updaters_in_the_interpreter_lose_no_increment() {
+    const THREADS: usize = 8;
+    const PRESSES: usize = 50;
+
+    let project = Arc::new(compile());
+    let broadcast = Arc::new(BroadcastRegistry::new());
+    broadcast.topic("counter", serde_json::to_vec(&0).unwrap());
+    let start = Arc::new(std::sync::Barrier::new(THREADS));
+
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            let (project, broadcast, start) = (project.clone(), broadcast.clone(), start.clone());
+            scope.spawn(move || {
+                let (slots, _session, _store) = fresh_session();
+                start.wait();
+                for _ in 0..PRESSES {
+                    project
+                        .invoke_action_with_broadcast(
+                            &envelope_for("increment_counter"),
+                            &slots,
+                            broadcast.as_ref(),
+                        )
+                        .expect("increment dispatches");
+                }
+            });
+        }
+    });
+
+    let value: serde_json::Value =
+        serde_json::from_slice(&broadcast.get("counter").unwrap().current_value()).unwrap();
+    assert_eq!(value, serde_json::json!(THREADS * PRESSES));
+}

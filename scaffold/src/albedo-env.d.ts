@@ -229,7 +229,7 @@ declare namespace JSX {
 
   // ── Albedo Link component ───────────────────────────────────────
   // The compiler rewrites `<Link href="...">` to `<a href="..."
-  // data-albedo-link>` so the client runtime intercepts the click.
+  // data-albedo-link>`: a normal link and a normal page load.
 
   interface AlbedoLinkAttributes extends AlbedoBaseAttributes {
     href: string;

@@ -462,7 +462,7 @@ pub(crate) fn eval_prelude_fragment(
         Some(bytes) => bytes,
         None => {
             match rquickjs::Module::declare(ctx.clone(), fragment.name, fragment.source.as_str())
-                .and_then(|module| module.write(false))
+                .and_then(|module| module.write(rquickjs::WriteOptions::default()))
             {
                 Ok(bytes) => store().insert(fragment.source_hash, bytes),
                 Err(err) => {
@@ -531,7 +531,7 @@ pub(crate) fn replay_entry(
                 entry.specifier.as_str(),
                 entry.script.as_str(),
             )
-            .and_then(|module| module.write(false))
+            .and_then(|module| module.write(rquickjs::WriteOptions::default()))
             {
                 Ok(bytes) => store().insert(entry.script_hash, bytes),
                 Err(err) => {

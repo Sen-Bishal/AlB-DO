@@ -73,13 +73,34 @@ fn a_route_of_static_markup_ships_no_script() {
     );
 }
 
+/// T-0111 · a `<Link>` is a real `<a href>` and a normal page load, so a page
+/// with nothing else for the scripts to do ships none.
+#[test]
+fn a_route_with_only_links_ships_no_js() {
+    let manifest = build(&[
+        ("routes/layout.tsx", LAYOUT),
+        (
+            "routes/about.tsx",
+            "export default function About() {\n  return <main><Link href=\"/x\">next</Link></main>;\n}\n",
+        ),
+    ]);
+    let about = route(&manifest, "/about");
+    assert!(
+        !about.shell.shim_script.contains("<script"),
+        "{:?}",
+        about.shell
+    );
+    let html: String = about
+        .tier_a_root
+        .iter()
+        .map(|node| node.html.as_str())
+        .collect();
+    assert!(html.contains("href=\"/x\""), "{html}");
+}
+
 #[test]
 fn a_route_the_scripts_act_on_keeps_them() {
     let cases = [
-        (
-            "a <Link>",
-            "import { Link } from \"albedo\";\nexport default function About() {\n  return <main><Link href=\"/x\">spa</Link></main>;\n}\n",
-        ),
         (
             "a plain POST form",
             "export default function About() {\n  return <form method=\"post\" action=\"/_albedo/auth/password/logout\"><button>out</button></form>;\n}\n",

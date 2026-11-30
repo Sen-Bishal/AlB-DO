@@ -423,7 +423,7 @@ fn same_origin_navigation_still_finishes_the_successful_submit() {
     assert_eq!(after["value"], "");
     assert_eq!(after["resets"], 1);
     assert!(after["busy"].is_null());
-    assert!(after["assigned"].is_null());
+    assert_eq!(after["assigned"], "http://app.test/done");
 }
 
 #[test]
@@ -700,6 +700,27 @@ fn duplicate_sinks_do_not_reset_on_external_navigation() {
     assert_eq!(after["resets"], 0, "{after}");
     assert_eq!(after["value"], "corrected");
     assert_eq!(after["assigned"], "https://checkout.stripe.com/c/pay");
+}
+
+/// T-0111 · link-forms leaves a `<Link>` and Back/Forward to the browser, and a
+/// server-sent `Navigate` is a page load on every origin.
+#[test]
+fn links_and_history_are_the_browsers_and_navigate_loads_a_page() {
+    let after = run_steps(
+        LINK_FORMS,
+        &[
+            "globalThis.__clicks = __docListeners.filter(function (l) { return l.type === 'click'; }).length;
+             handlers.Navigate({ url: '/dashboard?tab=1' });",
+        ],
+        "({ clicks: __clicks, assigned: __assigned })",
+    );
+    assert_eq!(after["clicks"], 0, "{after}");
+    assert_eq!(after["assigned"], "http://app.test/dashboard?tab=1");
+    let minified = dom_render_compiler::bundler::minify::try_minify_script(LINK_FORMS)
+        .expect("link-forms must minify");
+    for source in [LINK_FORMS, minified.as_str()] {
+        assert!(!source.contains("popstate") && !source.contains("pushState"));
+    }
 }
 
 #[test]

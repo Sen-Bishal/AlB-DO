@@ -2,11 +2,10 @@
 //
 // This module extends bakabox with three Phase-L behaviours:
 //
-//   1. `<a data-albedo-link>` clicks are intercepted: the browser
-//      does not perform the default navigation. Instead the runtime
-//      requests the new route's shell + Tier-C patches over the
-//      existing WebTransport patches stream, then calls
-//      `history.pushState(url)` to update the URL bar.
+//   1. `<a data-albedo-link>` is left to the browser: a `<Link>` is a normal
+//      page load (T-0111). Swapping `<body>` in place kept the old page's
+//      title, styles and live subscription and never started the new page's
+//      islands.
 //
 //   2. `<form data-albedo-action>` submits are intercepted: the
 //      FormData is serialized to a flat JSON object, bincode-encoded
@@ -15,9 +14,7 @@
 //      decodes via the existing frame applier.
 //
 //   3. The `Navigate { url }` opcode (variant 14, wire v2) is
-//      dispatched here: `history.pushState(url)` + route refresh.
-//      Server-driven navigation (e.g. a successful login emitting
-//      `Navigate { url: "/dashboard" }`) lands without a full reload.
+//      dispatched here as a page load of `url`.
 //
 // Bakabox stays dumb: this module is "more glue", not "more
 // reconciliation". No diffing, no virtual DOM. Every observable state
@@ -28,7 +25,6 @@
 //
 //   * `applyFrameBytes(uint8)`         — decode + dispatch an OpcodeFrame
 //   * `encodeActionEnvelope(envelope)` — bincode-encode an envelope
-//   * `requestRouteRefresh(path)`      — refetch shell + patches for `path`
 //   * `registerInstructionHandler(name, fn)` — install opcode dispatcher
 //   * `hashActionName(name)`           — optional FNV-1a-32 helper
 //
@@ -49,7 +45,6 @@
   // Match the renderer's stamp attribute names. Kept here as
   // constants so a future renderer rename only needs to update one
   // pair of strings on each side.
-  const LINK_ATTR = 'data-albedo-link';
   const FORM_ATTR = 'data-albedo-action';
   // The authored sentinel, mirrors `transforms::form::FORM_ACTION_PREFIX`. A
   // client-rendered island keeps `action="action:NAME"` verbatim (no SSR
@@ -78,114 +73,6 @@
   const EVENT_KIND_INPUT = 1;
   const EVENT_KIND_SUBMIT = 2;
   // EVENT_KIND_OTHER = 3 (unused on this side; reserved for parity)
-
-  // ── 1. Link click interception ────────────────────────────────
-
-  // The path + query the DOM was last rendered for. A step that only moves
-  // the fragment — an in-page anchor, which Chrome reports as a `popstate`
-  // too, or Back from `#plans` to the top — stays on the same route, and the
-  // browser has already scrolled it. Refreshing the route there re-rendered
-  // the whole body for nothing: a request per anchor click, typed input
-  // wiped, and the element the fragment names replaced, so `:target` never
-  // held.
-  let renderedPath = globalScope.location.pathname + globalScope.location.search;
-
-  function pathOf(href) {
-    const url = new URL(href, globalScope.location.href);
-    return url.pathname + url.search;
-  }
-
-  // Capture-phase listener so an inner element's stopPropagation()
-  // doesn't lose the Link click before we see it. Match on the
-  // closest ancestor carrying `data-albedo-link` so users can wrap
-  // arbitrary content (icon + text, etc.) inside the <a> tag.
-  document.addEventListener(
-    'click',
-    function handleAlbedoLinkClick(event) {
-      // Honour modifier keys (open in new tab / window) so users
-      // never lose normal browser navigation semantics.
-      if (
-        event.defaultPrevented ||
-        event.button !== 0 ||
-        event.metaKey ||
-        event.ctrlKey ||
-        event.shiftKey ||
-        event.altKey
-      ) {
-        return;
-      }
-      const anchor = event.target && event.target.closest && event.target.closest('a[' + LINK_ATTR + ']');
-      if (!anchor) {
-        return;
-      }
-      const href = anchor.getAttribute('href');
-      if (!href) {
-        return;
-      }
-      // Only intercept same-origin URLs; external hrefs fall through
-      // to the browser's default behaviour.
-      let url;
-      try {
-        url = new URL(href, globalScope.location.href);
-      } catch (_err) {
-        return;
-      }
-      if (url.origin !== globalScope.location.origin) {
-        return;
-      }
-      // A fragment on this same page is the browser's to scroll to.
-      if (url.hash && url.pathname + url.search === renderedPath) {
-        return;
-      }
-      event.preventDefault();
-      navigateToRoute(url.pathname + url.search + url.hash);
-    },
-    true,
-  );
-
-  // Drive a route change end-to-end. Asks the runtime to refresh the
-  // current route against the new URL, then updates history. The
-  // refresh call already issues the WT request that streams the
-  // shell and the Tier-C patches.
-  function navigateToRoute(pathWithQuery) {
-    renderedPath = pathOf(pathWithQuery);
-    const refresh = ALBEDO.requestRouteRefresh
-      ? ALBEDO.requestRouteRefresh(pathWithQuery)
-      : Promise.resolve();
-
-    Promise.resolve(refresh)
-      .then(function applyHistoryEntry() {
-        try {
-          globalScope.history.pushState({}, '', pathWithQuery);
-        } catch (err) {
-          // pushState can throw on file:// or about: URLs; the runtime
-          // already drove the visible DOM change, so log and continue.
-          if (globalScope.console && globalScope.console.warn) {
-            globalScope.console.warn('ALBEDO pushState failed', err);
-          }
-        }
-      })
-      .catch(function reportRefreshFailure(err) {
-        if (globalScope.console && globalScope.console.error) {
-          globalScope.console.error('ALBEDO route refresh failed', err);
-        }
-      });
-  }
-
-  // Browser back/forward — translate popstate into a route refresh
-  // against the new URL so the rendered DOM matches the URL bar. Only when
-  // the route changed: a fragment-only step is left to the browser.
-  globalScope.addEventListener('popstate', function onAlbedoPopState() {
-    const loc = globalScope.location;
-    if (loc.pathname + loc.search === renderedPath) {
-      return;
-    }
-    renderedPath = loc.pathname + loc.search;
-    const path = loc.pathname + loc.search + loc.hash;
-    if (ALBEDO.requestRouteRefresh) {
-      ALBEDO.requestRouteRefresh(path);
-    }
-  });
 
   // ── 2. Form submit interception ───────────────────────────────
 
@@ -609,30 +496,23 @@
   // Bakabox's frame applier dispatches each decoded opcode through a
   // registered handler map. Register the Navigate handler here so
   // server-driven navigation (e.g. a successful login emitting
-  // `Navigate { url: "/dashboard" }`) updates history and triggers a
-  // route refresh through the same code path as a Link click.
+  // `Navigate { url: "/dashboard" }`) is a page load, as a `<Link>` is.
   if (typeof ALBEDO.registerInstructionHandler === 'function') {
     ALBEDO.registerInstructionHandler('Navigate', function onNavigateOpcode(instr) {
       const url = instr && instr.url;
       if (typeof url !== 'string' || url.length === 0) {
         return;
       }
-      // Another origin — a checkout page, an identity provider, allowed by the
-      // app's `redirects` (the server refused anything else before this frame
-      // was sent). A route refresh cannot render a page this app does not
-      // serve, so it is a real navigation.
       let target;
       try {
         target = new URL(url, globalScope.location.href);
       } catch (_err) {
         return;
       }
-      if (target.origin !== globalScope.location.origin) {
-        leavingPage = true;
-        globalScope.location.assign(target.href);
-        return;
-      }
-      navigateToRoute(target.pathname + target.search + target.hash);
+      // The server refused any origin the app's `redirects` does not allow
+      // before this frame was sent.
+      leavingPage = target.origin !== globalScope.location.origin;
+      globalScope.location.assign(target.href);
     });
   }
 

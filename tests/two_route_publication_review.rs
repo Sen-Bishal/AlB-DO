@@ -145,7 +145,6 @@ async fn reordered_append_matches_storage(later_write: ForgeWrite) {
 }
 
 #[tokio::test]
-#[ignore = "T-0005: publication order != commit order (splice onto a newer cache); red until the publication gate lands"]
 async fn late_append_after_update_does_not_duplicate_a_key() {
     reordered_append_matches_storage(ForgeWrite::Update {
         collection: "items".to_string(),
@@ -156,7 +155,6 @@ async fn late_append_after_update_does_not_duplicate_a_key() {
 }
 
 #[tokio::test]
-#[ignore = "T-0005: publication order != commit order (splice onto a newer cache); red until the publication gate lands"]
 async fn late_append_after_delete_does_not_resurrect_a_row() {
     reordered_append_matches_storage(ForgeWrite::Delete {
         collection: "items".to_string(),

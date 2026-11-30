@@ -976,7 +976,7 @@ fn tier_c_island_containing_a_link_renders_instead_of_an_empty_placeholder() {
         result.html
     );
 
-    // The marker `albedo-link-forms.js` hooks to intercept the click. Emitted as
+    // The marker that says an anchor is a `<Link>`. Emitted as
     // a BARE attribute, matching `eval::core`, which pushes `Value::Bool(true)`.
     assert!(
         result.html.contains("data-albedo-link"),

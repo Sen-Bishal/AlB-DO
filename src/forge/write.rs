@@ -55,6 +55,7 @@ use crate::forge::skeleton::{materialize_slot, EditRule, ForgeCollection, ForgeS
 use crate::forge::substrate::{DataSubstrate, Transaction};
 use crate::forge::value::{Result, SqlValue, SubstrateError};
 use crate::ir::opcode::{ReconcileRow, RowKey, SlotChange};
+use crate::runtime::broadcast::PublishTicket;
 use crate::runtime::broadcast::{
     BroadcastRegistry, ListUpdate, ListVariant, RowReaders, TopicTransition,
 };
@@ -410,6 +411,9 @@ struct Touched<'a> {
     /// a delete rewrites rows in place, which a tail/head splice cannot express,
     /// so the channel falls back to re-reading its partition.
     mutated: bool,
+    /// T-0118 · this write's place in the channel's commit order, taken inside
+    /// the transaction.
+    ticket: PublishTicket,
 }
 
 /// Splice appended rows onto the previous materialised value, without parsing
@@ -826,6 +830,7 @@ async fn read_partition(
 /// single resolver so the write path cannot invent a name the render and
 /// subscribe paths would not produce.
 fn note_touched<'a>(
+    broadcast: &BroadcastRegistry,
     touched: &mut Vec<Touched<'a>>,
     slot: &'a ForgeCollection,
     partition: Option<String>,
@@ -843,12 +848,14 @@ fn note_touched<'a>(
         _ => slot.topic.clone(),
     };
     if !touched.iter().any(|known| known.channel == channel) {
+        let ticket = broadcast.publish_ticket(&channel);
         touched.push(Touched {
             slot,
             partition,
             channel,
             appended: Vec::new(),
             mutated: false,
+            ticket,
         });
     }
     Ok(())
@@ -947,6 +954,53 @@ pub async fn apply_writes(
     let pending = stage_writes(tx.as_ref(), broadcast, &slots, writes, principal).await?;
     tx.commit().await?;
     pending.publish(substrate, broadcast, projector).await
+}
+
+/// T-0118 · re-read and re-send every live channel whose last publication was
+/// cut off after its commit — a cancelled request, a failed query — and that no
+/// write in flight will make good.
+///
+/// # Errors
+/// Returns a substrate error if a re-read fails; that channel stays marked.
+pub async fn repair_interrupted(
+    substrate: &dyn DataSubstrate,
+    broadcast: &BroadcastRegistry,
+    schema: &ForgeSchema,
+    projector: Option<&dyn RowProjector>,
+) -> Result<()> {
+    let mut touched = Vec::new();
+    for channel in broadcast.interrupted_channels() {
+        // Nobody holds a value for it: the next reader's fill reads the database.
+        if broadcast.get(&channel).is_none() {
+            continue;
+        }
+        let (slot, partition) = match schema.slot_for_topic(&channel) {
+            Some(slot) => (slot, None),
+            None => match crate::runtime::topics::split_partition_topic(&channel) {
+                Some((collection, key)) => match schema.slot_for_topic(collection) {
+                    Some(slot) => (slot, Some(key.to_string())),
+                    None => continue,
+                },
+                None => continue,
+            },
+        };
+        let ticket = broadcast.publish_ticket(&channel);
+        touched.push(Touched {
+            slot,
+            partition,
+            channel,
+            appended: Vec::new(),
+            mutated: true,
+            ticket,
+        });
+    }
+    PendingWrites {
+        touched,
+        fan_out: FanOut::default(),
+    }
+    .publish(substrate, broadcast, projector)
+    .await
+    .map(|_| ())
 }
 
 fn resolve_write_slots<'a>(
@@ -1075,7 +1129,7 @@ async fn stage_writes<'a>(
         };
         let resolved = resolved?;
         for partition in &resolved {
-            note_touched(&mut touched, slot, partition.clone())?;
+            note_touched(broadcast, &mut touched, slot, partition.clone())?;
         }
 
         // The channel(s) this write just resolved onto. An append records the row
@@ -1109,6 +1163,9 @@ async fn stage_writes<'a>(
                 .rows
                 .first()
                 .and_then(|row| returned_record(&columns, row, &slot.fields));
+            // T-0118 · a key the author chose can belong anywhere in the order;
+            // only one the database assigned is known to come last.
+            let persisted = persisted.filter(|_| !record.contains_key(&slot.key_column));
             for channel in &channels {
                 match &persisted {
                     Some(record) => record_outcome(&mut touched, channel, Some(record.clone())),
@@ -1174,6 +1231,7 @@ impl PendingWrites<'_> {
             channel,
             appended,
             mutated,
+            ticket,
         } in touched
         {
             // One publisher at a time on this channel, from the value it
@@ -1206,7 +1264,15 @@ impl PendingWrites<'_> {
             // falls back to the query. The fallback is always correct, so this can
             // only ever cost time, never truth.
             let splice_at_head = insert_at_head(slot);
-            let can_splice = !mutated && !appended.is_empty() && splice_at_head.is_some();
+            // T-0118 · and only onto a value that holds every earlier commit and
+            // no later one. Publications can reach this point in any order.
+            let can_splice = !mutated
+                && !appended.is_empty()
+                && splice_at_head.is_some()
+                && ticket.follows_value();
+            // An earlier publication was cut off: subscribers may hold rows the
+            // resident value no longer explains, so they get the whole view.
+            let repairing = ticket.repairs();
             let spliced = if can_splice {
                 let at_head = splice_at_head.unwrap_or(false);
                 broadcast.get(&channel).and_then(|topic| {
@@ -1219,6 +1285,8 @@ impl PendingWrites<'_> {
             } else {
                 None
             };
+            let mark = ticket.mark();
+            let was_spliced = spliced.is_some();
             let bytes = match spliced {
                 Some(bytes) => bytes,
                 None => materialize_slot(substrate, slot, partition.as_deref()).await?,
@@ -1254,7 +1322,10 @@ impl PendingWrites<'_> {
 
             let (rows, partial) = match projector {
                 _ if !templates.is_empty() => (None, false),
-                Some(p) if p.projection_class(&slot.topic) == RowProjection::PerRecord => {
+                Some(p)
+                    if !repairing
+                        && p.projection_class(&slot.topic) == RowProjection::PerRecord =>
+                {
                     match render_changed_rows(
                         p,
                         slot,
@@ -1320,6 +1391,7 @@ impl PendingWrites<'_> {
             let needs_whole = Cell::new(false);
             let _ = broadcast.write_topic_variants(&channel, |previous| {
                 let update = match rows.as_ref() {
+                    Some(rows) if repairing => ListUpdate::Reconcile(reconcile_rows(rows)),
                     Some(rows) => row_update(slot, previous, &bytes, rows, partial, &needs_whole),
                     None => ListUpdate::None,
                 };
@@ -1330,7 +1402,11 @@ impl PendingWrites<'_> {
                     .iter()
                     .map(|(readers, rows)| ListVariant {
                         readers: readers.clone(),
-                        update: row_update(slot, previous, &bytes, rows, false, &whole),
+                        update: if repairing {
+                            ListUpdate::Reconcile(reconcile_rows(rows))
+                        } else {
+                            row_update(slot, previous, &bytes, rows, false, &whole)
+                        },
                     })
                     .collect();
                 (
@@ -1359,6 +1435,14 @@ impl PendingWrites<'_> {
                             });
                     }
                 }
+            }
+
+            // Only now: a cut anywhere above drops the ticket, and the channel
+            // is re-read and sent whole instead of trusted.
+            if was_spliced {
+                ticket.finish_splice();
+            } else {
+                ticket.finish_read(mark);
             }
         }
 

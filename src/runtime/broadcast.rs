@@ -669,6 +669,146 @@ pub struct BroadcastRegistry {
     /// storing it ([`Self::publish_turn`]). An entry lives only while someone
     /// holds or waits for it, so a thousand rooms cost nothing at rest.
     publish_turns: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// T-0108 · one read-modify-write at a time per broadcast topic
+    /// ([`Self::update_locks`]). Keyed by the literal topics an action names, so
+    /// the app's source bounds it and nothing needs evicting.
+    update_locks: DashMap<String, Arc<std::sync::Mutex<()>>>,
+    /// T-0118 · what each channel's resident value is known to contain.
+    tickets: Arc<ChannelTickets>,
+}
+
+/// T-0118 · the commit order of the writes to each channel, and how much of it
+/// the resident value contains.
+///
+/// A write takes a [`PublishTicket`] while it holds the database's writer lock,
+/// so ticket order **is** commit order. A published append may be spliced onto
+/// the resident value only when that value contains exactly the tickets before
+/// it; in every other case the publisher re-reads, which is always correct.
+///
+/// An absent entry means the resident value is current, so a channel costs an
+/// entry only while a write is in flight or after one was interrupted.
+#[derive(Debug, Default)]
+struct ChannelTickets(DashMap<String, ChannelState>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChannelState {
+    /// The last ticket issued.
+    issued: u64,
+    /// The last ticket the value contains, with nothing missing before it and
+    /// nothing after it. `None` when that is not known.
+    contains: Option<u64>,
+    /// Tickets issued and not yet finished.
+    outstanding: u32,
+    /// Counts abandoned tickets, so a re-read can tell one was dropped under it.
+    abandoned: u64,
+    /// A ticket was abandoned and no publication has finished since: the value,
+    /// or the rows subscribers hold, may be behind the database.
+    interrupted: bool,
+}
+
+impl Default for ChannelState {
+    fn default() -> Self {
+        Self {
+            issued: 0,
+            contains: Some(0),
+            outstanding: 0,
+            abandoned: 0,
+            interrupted: false,
+        }
+    }
+}
+
+impl ChannelTickets {
+    fn state(&self, channel: &str) -> ChannelState {
+        self.0.get(channel).map(|state| *state).unwrap_or_default()
+    }
+
+    /// The entry says nothing an absent one would not.
+    fn forget_if_current(&self, channel: &str) {
+        self.0.remove_if(channel, |_, state| {
+            state.outstanding == 0 && state.contains == Some(state.issued)
+        });
+    }
+}
+
+/// One committed-or-staged write's place in its channel's commit order.
+///
+/// Dropped without [`Self::finish_splice`] or [`Self::finish_read`] — the
+/// transaction rolled back, or the publication was cancelled or failed — it
+/// marks the channel interrupted, and the next publisher re-reads.
+#[derive(Debug)]
+pub struct PublishTicket {
+    tickets: Arc<ChannelTickets>,
+    channel: String,
+    number: u64,
+    finished: bool,
+}
+
+/// What was known about a channel just before its value was read from the
+/// database. See [`BroadcastRegistry::finish_fill`].
+#[derive(Debug, Clone, Copy)]
+pub struct ChannelMark(ChannelState);
+
+impl PublishTicket {
+    /// Does the resident value contain exactly the writes before this one?
+    #[must_use]
+    pub fn follows_value(&self) -> bool {
+        self.tickets.state(&self.channel).contains == self.number.checked_sub(1)
+    }
+
+    /// Was a publication on this channel cut off and not yet made good?
+    #[must_use]
+    pub fn repairs(&self) -> bool {
+        self.tickets.state(&self.channel).interrupted
+    }
+
+    /// Taken before the value is read from the database.
+    #[must_use]
+    pub fn mark(&self) -> ChannelMark {
+        ChannelMark(self.tickets.state(&self.channel))
+    }
+
+    /// The value is now the previous one plus this write.
+    pub fn finish_splice(mut self) {
+        let number = self.number;
+        self.finish(|state| state.contains = Some(number));
+    }
+
+    /// The value is now what the database held after `mark`.
+    pub fn finish_read(mut self, mark: ChannelMark) {
+        self.finish(|state| {
+            // Nothing else was staged, unpublished or dropped from before the
+            // read until now, so the read saw every ticket issued.
+            let alone = mark.0.outstanding == 1 && state.outstanding == 0;
+            state.contains =
+                (alone && state.issued == mark.0.issued && state.abandoned == mark.0.abandoned)
+                    .then_some(state.issued);
+        });
+    }
+
+    fn finish(&mut self, record: impl FnOnce(&mut ChannelState)) {
+        self.finished = true;
+        if let Some(mut state) = self.tickets.0.get_mut(&self.channel) {
+            state.outstanding = state.outstanding.saturating_sub(1);
+            state.interrupted = false;
+            record(&mut state);
+        }
+        self.tickets.forget_if_current(&self.channel);
+    }
+}
+
+impl Drop for PublishTicket {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if let Some(mut state) = self.tickets.0.get_mut(&self.channel) {
+            state.outstanding = state.outstanding.saturating_sub(1);
+            state.abandoned = state.abandoned.wrapping_add(1);
+            state.contains = None;
+            state.interrupted = true;
+        }
+    }
 }
 
 /// A publisher's exclusive turn on one channel, from [`BroadcastRegistry::publish_turn`].
@@ -736,6 +876,80 @@ impl BroadcastRegistry {
         };
         turn.guard = Some(lock.lock_owned().await);
         turn
+    }
+
+    /// Take the next place in `channel`'s commit order.
+    ///
+    /// Call it inside the write's transaction: the database's writer lock is
+    /// what makes ticket order commit order.
+    #[must_use]
+    pub fn publish_ticket(&self, channel: &str) -> PublishTicket {
+        let number = {
+            let mut state = self.tickets.0.entry(channel.to_string()).or_default();
+            state.issued = state.issued.wrapping_add(1);
+            state.outstanding = state.outstanding.saturating_add(1);
+            state.issued
+        };
+        PublishTicket {
+            tickets: Arc::clone(&self.tickets),
+            channel: channel.to_string(),
+            number,
+            finished: false,
+        }
+    }
+
+    /// Taken before a cold channel's value is read, under its publish turn.
+    #[must_use]
+    pub fn mark_fill(&self, channel: &str) -> ChannelMark {
+        ChannelMark(self.tickets.state(channel))
+    }
+
+    /// Record what a cold fill left resident. If a write was staged or dropped
+    /// around the read, the next publisher re-reads rather than trust it.
+    pub fn finish_fill(&self, channel: &str, mark: ChannelMark) {
+        let now = self.tickets.state(channel);
+        let quiet = mark.0.outstanding == 0 && now == mark.0;
+        if let Some(mut state) = self.tickets.0.get_mut(channel) {
+            state.contains = quiet.then_some(state.issued);
+            if quiet {
+                state.interrupted = false;
+            }
+        }
+        self.tickets.forget_if_current(channel);
+    }
+
+    /// Channels whose last publication was cut off, with no write now in flight
+    /// that would make it good.
+    #[must_use]
+    pub fn interrupted_channels(&self) -> Vec<String> {
+        self.tickets
+            .0
+            .iter()
+            .filter(|entry| entry.interrupted && entry.outstanding == 0)
+            .map(|entry| entry.key().clone())
+            .collect()
+    }
+
+    /// The locks an action holds from reading `topics` to writing them back.
+    ///
+    /// `broadcast(topic, n => n + 1)` reads the value before the body runs and
+    /// stores the result after it, and actions run on many engines at once: two
+    /// that read the same value both wrote the same next one, and an
+    /// acknowledged press was lost (T-0108).
+    ///
+    /// Sorted and deduplicated, and the caller locks them in this order, so two
+    /// actions naming the same topics cannot wait for each other. Held across
+    /// one synchronous body, never across an `.await`: a body that suspends
+    /// discards its effects and reads again when it resumes.
+    #[must_use]
+    pub fn update_locks(&self, topics: &[String]) -> Vec<Arc<std::sync::Mutex<()>>> {
+        let mut names: Vec<&String> = topics.iter().collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+            .into_iter()
+            .map(|topic| self.update_locks.entry(topic.clone()).or_default().clone())
+            .collect()
     }
 
     /// Resolve `topic`, creating it on first reference. Returns the

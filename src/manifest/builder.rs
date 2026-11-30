@@ -2471,10 +2471,10 @@ w.__albedo_hydrate=function(){(w.__ALBEDO_HYDRATE_QUEUE=w.__ALBEDO_HYDRATE_QUEUE
 ///
 /// Yes for anything the server drives after the first paint — a Tier-B or
 /// Tier-C node, a live topic, an action, a boundary — and for markup the two
-/// scripts act on: a `<Link>` (`data-albedo-link`), a form (an action form is
-/// intercepted, a plain POST form gets its in-flight marks), a slot anchor, an
-/// inline opcode frame. A route with none of these gets no script at all, and
-/// works the same: its links are real `<a href>`s.
+/// scripts act on: a form (an action form is intercepted, a plain POST form
+/// gets its in-flight marks), a slot anchor, an inline opcode frame. A route
+/// with none of these gets no script at all. A `<Link>` needs none: it is a real
+/// `<a href>` and a normal page load (T-0111).
 ///
 /// 🔑 Errs toward shipping. A false "yes" costs the bytes this used to cost on
 /// every route; a false "no" breaks a page, so every signal here is one the
@@ -2492,8 +2492,7 @@ pub(crate) fn route_needs_client_runtime(route: &RouteManifest) -> bool {
         return true;
     }
     // What `albedo-link-forms.js` and `albedo-runtime.js` query the document for.
-    const CLIENT_MARKERS: [&str; 6] = [
-        "data-albedo-link",
+    const CLIENT_MARKERS: [&str; 5] = [
         "<form",
         "data-albedo-slot",
         "data-albedo-list-slot",

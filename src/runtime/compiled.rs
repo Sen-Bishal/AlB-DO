@@ -541,6 +541,17 @@ pub struct CompiledProject {
 /// handed to the handler body: `(engine key, augmented source, function names)`.
 type ActionScope = (String, String, Vec<String>);
 
+/// The update locks an action's body needs: one per literal broadcast topic.
+fn held_update_locks(
+    broadcast: Option<&crate::runtime::broadcast::BroadcastRegistry>,
+    reads: &BroadcastReads,
+) -> Vec<std::sync::Arc<std::sync::Mutex<()>>> {
+    match (broadcast, reads) {
+        (Some(registry), BroadcastReads::Literal(topics)) => registry.update_locks(topics),
+        _ => Vec::new(),
+    }
+}
+
 impl CompiledProject {
     /// Load a project from a directory, parse every component, and
     /// extract Phase-K metadata.
@@ -2028,6 +2039,21 @@ impl CompiledProject {
         request: &crate::runtime::RequestBindings,
     ) -> Result<Vec<Instruction>> {
         let _broadcast_guard = crate::runtime::eval::core::install_phase_k_broadcast(broadcast);
+        // T-0108 · as on the QuickJS path. A computed topic names no lock here;
+        // QuickJS, which serves every app, refuses one.
+        let update_locks = self
+            .handler(envelope.action_id)
+            .map(|handler| {
+                held_update_locks(Some(broadcast), &broadcast_reads_in_body(&handler.body))
+            })
+            .unwrap_or_default();
+        let _updating: Vec<_> = update_locks
+            .iter()
+            .map(|lock| {
+                lock.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            })
+            .collect();
         self.invoke_action_as(envelope, slots, request)
     }
 
@@ -2393,8 +2419,19 @@ impl CompiledProject {
         // process's data. `Unknown` still seeds everything — a topic missing
         // from the snapshot does not throw, it silently hands the updater `null`,
         // so uncertainty has to cost time rather than correctness.
+        let broadcast_reads = broadcast_reads_in_body(&handler.body);
+        // T-0108 · held until every effect below is applied, so the value the
+        // updater read is still the value it replaces.
+        let update_locks = held_update_locks(broadcast, &broadcast_reads);
+        let _updating: Vec<_> = update_locks
+            .iter()
+            .map(|lock| {
+                lock.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            })
+            .collect();
         let broadcast_current = match broadcast {
-            Some(registry) => match broadcast_reads_in_body(&handler.body) {
+            Some(registry) => match broadcast_reads {
                 BroadcastReads::None => Vec::new(),
                 BroadcastReads::Literal(topics) => registry.values_for(&topics),
                 // AUTH item 5 · **`Unknown` used to seed `snapshot_values()` —

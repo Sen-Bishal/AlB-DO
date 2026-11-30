@@ -132,7 +132,7 @@ fn does_bytecode_collapse_module_reregistration() {
         ctx.with(|ctx| {
             for (key, script) in &scripts {
                 match Module::declare(ctx.clone(), key.as_str(), script.as_str())
-                    .and_then(|m| m.write(false))
+                    .and_then(|m| m.write(rquickjs::WriteOptions::default()))
                 {
                     Ok(bytes) => compiled.push((key.clone(), bytes)),
                     Err(err) => refused.push((key.clone(), err.to_string())),
