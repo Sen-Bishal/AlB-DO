@@ -533,3 +533,269 @@ async fn kill_after_commit_before_publication_restarts_with_one_effect_on_window
         serde_json::from_slice(&registry.get("items").unwrap().current_value()).unwrap();
     assert_eq!(live.as_array().unwrap().len(), 2);
 }
+
+/// Repair reads while a transaction is still staged must not certify that
+/// transaction's ticket as present in the resident value.
+#[tokio::test]
+async fn repair_during_a_staged_write_then_commit_cannot_duplicate_its_row() {
+    repair_while_staged(true).await;
+}
+
+#[tokio::test]
+async fn repair_during_a_staged_write_then_rollback_cannot_invent_its_row() {
+    repair_while_staged(false).await;
+}
+
+async fn repair_while_staged(commit: bool) {
+    use dom_render_compiler::forge::write::repair_channel;
+    let (db, schema, registry) = fixture().await;
+    let tx = db.begin().await.unwrap();
+    let lost = apply_writes_in_transaction(
+        tx.as_ref(),
+        &registry,
+        &schema,
+        &[append("committed before repair")],
+        None,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    drop(lost);
+
+    let tx = db.begin().await.unwrap();
+    let staged = apply_writes_in_transaction(
+        tx.as_ref(),
+        &registry,
+        &schema,
+        &[append("staged during repair")],
+        None,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        repair_channel(&db, &registry, &schema, None, "items"),
+    )
+    .await
+    .expect("repair must not wait for the writer lock")
+    .unwrap();
+    assert_current(&db, &schema, &registry).await;
+    let live: Value =
+        serde_json::from_slice(&registry.get("items").unwrap().current_value()).unwrap();
+    assert_eq!(live, json!([{"id":1,"name":"committed before repair"}]));
+
+    if commit {
+        tx.commit().await.unwrap();
+        staged.publish(&db, &registry, None).await.unwrap();
+    } else {
+        tx.rollback().await.unwrap();
+        drop(staged);
+        repair_interrupted(&db, &registry, &schema, None)
+            .await
+            .unwrap();
+    }
+    apply_writes(&db, &registry, &schema, &[append("tail")], None, None)
+        .await
+        .unwrap();
+    assert_current(&db, &schema, &registry).await;
+    let live: Value =
+        serde_json::from_slice(&registry.get("items").unwrap().current_value()).unwrap();
+    assert_eq!(live.as_array().unwrap().len(), if commit { 3 } else { 2 });
+    assert!(!registry.is_interrupted("items"));
+}
+
+/// At rest the channel entry is removed. Recreate it repeatedly, mixing
+/// reverse publication, abandoned tickets and a clean splice after each repair.
+#[tokio::test]
+async fn ticket_entry_recreation_preserves_rows_across_reversed_and_cut_publications() {
+    let (db, schema, registry) = fixture().await;
+    for cycle in 0..64 {
+        let tx = db.begin().await.unwrap();
+        let first = apply_writes_in_transaction(
+            tx.as_ref(),
+            &registry,
+            &schema,
+            &[append(&format!("first-{cycle}"))],
+            None,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let tx = db.begin().await.unwrap();
+        let second = apply_writes_in_transaction(
+            tx.as_ref(),
+            &registry,
+            &schema,
+            &[append(&format!("second-{cycle}"))],
+            None,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        second.publish(&db, &registry, None).await.unwrap();
+        if cycle % 2 == 0 {
+            drop(first);
+            repair_interrupted(&db, &registry, &schema, None)
+                .await
+                .unwrap();
+        } else {
+            first.publish(&db, &registry, None).await.unwrap();
+        }
+        assert_current(&db, &schema, &registry).await;
+        assert!(!registry.is_interrupted("items"));
+        apply_writes(&db, &registry, &schema, &[append("clean")], None, None)
+            .await
+            .unwrap();
+        assert_current(&db, &schema, &registry).await;
+    }
+    let live: Value =
+        serde_json::from_slice(&registry.get("items").unwrap().current_value()).unwrap();
+    assert_eq!(live.as_array().unwrap().len(), 192);
+}
+
+#[tokio::test]
+async fn generated_key_after_maximum_integer_key_follows_query_order() {
+    let (db, schema, registry) = fixture().await;
+    let maximum = ForgeWrite::Append {
+        collection: "items".into(),
+        record: json!({"id": i64::MAX, "name": "maximum key"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    };
+    apply_writes(&db, &registry, &schema, &[maximum], None, None)
+        .await
+        .unwrap();
+    apply_writes(
+        &db,
+        &registry,
+        &schema,
+        &[append("generated below maximum")],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_current(&db, &schema, &registry).await;
+}
+
+#[tokio::test]
+async fn database_default_text_key_is_not_assumed_to_continue_sort_order() {
+    let db = LibSqlSubstrate::open_ephemeral().await.unwrap();
+    let slot = ForgeCollection::new(
+        "items",
+        "items",
+        "SELECT id, name FROM items ORDER BY id",
+        "id",
+        Box::new([
+            "CREATE TABLE items (id TEXT PRIMARY KEY DEFAULT 'a', name TEXT NOT NULL)".into(),
+        ]),
+        Box::new([]),
+    )
+    .with_edit(EditRule::Anyone);
+    let schema = ForgeSchema::build(vec![slot]).unwrap();
+    bootstrap_schema(&db, &schema).await.unwrap();
+    let registry = BroadcastRegistry::new();
+    hydrate_topics(&db, &registry, &schema).await.unwrap();
+    let seed = ForgeWrite::Append {
+        collection: "items".into(),
+        record: json!({"id":"z", "name":"explicit last key"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    };
+    apply_writes(&db, &registry, &schema, &[seed], None, None)
+        .await
+        .unwrap();
+    apply_writes(
+        &db,
+        &registry,
+        &schema,
+        &[append("default first key")],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_current(&db, &schema, &registry).await;
+}
+
+#[tokio::test]
+async fn descending_batch_appends_follow_query_order() {
+    let db = LibSqlSubstrate::open_ephemeral().await.unwrap();
+    let slot = ForgeCollection::new(
+        "items",
+        "items",
+        "SELECT id, name FROM items ORDER BY id DESC",
+        "id",
+        Box::new(["CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)".into()]),
+        Box::new([]),
+    )
+    .with_edit(EditRule::Anyone);
+    let schema = ForgeSchema::build(vec![slot]).unwrap();
+    bootstrap_schema(&db, &schema).await.unwrap();
+    let registry = BroadcastRegistry::new();
+    hydrate_topics(&db, &registry, &schema).await.unwrap();
+    apply_writes(&db, &registry, &schema, &[append("base")], None, None)
+        .await
+        .unwrap();
+    apply_writes(
+        &db,
+        &registry,
+        &schema,
+        &[append("second"), append("third")],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_current(&db, &schema, &registry).await;
+}
+
+/// The last row is found without parsing the rest, so text that looks like a row
+/// must not be taken for one, and eligible appends must still read nothing.
+#[tokio::test]
+async fn text_that_looks_like_a_row_neither_breaks_nor_slows_an_append() {
+    for text in [
+        r#"},{"id":1,"name":"x"}"#,
+        r#",{"id":99,"name":"fake"}"#,
+        "{",
+        "}]",
+        "\\\",{",
+        "",
+    ] {
+        for order in ["id", "id DESC"] {
+            let db = LibSqlSubstrate::open_ephemeral().await.unwrap();
+            let slot = ForgeCollection::new(
+                "items",
+                "items",
+                format!("SELECT id, name FROM items ORDER BY {order}"),
+                "id",
+                Box::new([
+                    "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)".into(),
+                ]),
+                Box::new([]),
+            )
+            .with_edit(EditRule::Anyone);
+            let schema = ForgeSchema::build(vec![slot]).unwrap();
+            bootstrap_schema(&db, &schema).await.unwrap();
+            let registry = BroadcastRegistry::new();
+            hydrate_topics(&db, &registry, &schema).await.unwrap();
+            let counted = CountReads {
+                db,
+                reads: std::sync::atomic::AtomicUsize::new(0),
+            };
+            for _ in 0..4 {
+                apply_writes(&counted, &registry, &schema, &[append(text)], None, None)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                counted.reads.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{text:?} {order}"
+            );
+            assert_current(&counted.db, &schema, &registry).await;
+        }
+    }
+}

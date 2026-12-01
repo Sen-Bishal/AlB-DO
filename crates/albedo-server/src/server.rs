@@ -459,6 +459,31 @@ impl LiveRuntime {
         }
     }
 
+    async fn repair_partition(&self, partition: &ResolvedPartition) -> bool {
+        let Some(db) = self.forge_substrate.get() else {
+            return false;
+        };
+        let projector = self.projector();
+        let repaired = dom_render_compiler::forge::write::repair_channel(
+            db.as_ref(),
+            self.broadcast.as_ref(),
+            self.forge_schema.as_ref(),
+            projector.as_deref(),
+            &partition.topic,
+        )
+        .await;
+        if let Err(err) = repaired {
+            warn!(target: "albedo.prism", topic = %partition.topic, error = %err,
+                "interrupted partition could not be re-read");
+            // Better no live data on this page than a stale room. Other tabs
+            // may hold the topic open, so it is withheld as well as dropped.
+            self.broadcast.withhold(&partition.topic);
+            self.broadcast.drop_if_idle(&partition.topic);
+            return false;
+        }
+        true
+    }
+
     /// PRISM · materialise one partition into the registry if it is not already
     /// there, and report whether the topic ended up live.
     ///
@@ -480,26 +505,7 @@ impl LiveRuntime {
             if !self.broadcast.is_interrupted(&partition.topic) {
                 return true;
             }
-            let Some(db) = self.forge_substrate.get() else {
-                return false;
-            };
-            let projector = self.projector();
-            let repaired = dom_render_compiler::forge::write::repair_channel(
-                db.as_ref(),
-                self.broadcast.as_ref(),
-                self.forge_schema.as_ref(),
-                projector.as_deref(),
-                &partition.topic,
-            )
-            .await;
-            if let Err(err) = repaired {
-                warn!(target: "albedo.prism", topic = %partition.topic, error = %err,
-                    "interrupted partition could not be re-read");
-                // Better no live data on this page than a stale room.
-                self.broadcast.drop_if_idle(&partition.topic);
-                return false;
-            }
-            return true;
+            return self.repair_partition(partition).await;
         }
 
         let Some(substrate) = self.forge_substrate.get() else {
@@ -525,7 +531,13 @@ impl LiveRuntime {
         // back as the room's value.
         let _turn = self.broadcast.publish_turn(&partition.topic).await;
         if self.broadcast.touch(&partition.topic) {
-            return true;
+            if !self.broadcast.is_interrupted(&partition.topic) {
+                return true;
+            }
+            // A publisher may have registered an interrupted value while this
+            // cold reader waited. Repair takes the same turn, so release ours.
+            drop(_turn);
+            return self.repair_partition(partition).await;
         }
         let mark = self.broadcast.mark_fill(&partition.topic);
         let bytes = match dom_render_compiler::forge::skeleton::materialize_slot(
@@ -9083,6 +9095,103 @@ mod publication_partition_review_tests {
         assert!(
             !warmed,
             "a failed repair must not certify stale cached bytes as a warm hit"
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_waiter_repairs_a_topic_interrupted_before_it_acquires_the_turn() {
+        let (live, db, partition) = fixture().await;
+        let tx = db.begin().await.expect("first transaction");
+        let first = apply_writes_in_transaction(
+            tx.as_ref(),
+            &live.broadcast,
+            &live.forge_schema,
+            &[append("a", "first commit")],
+            None,
+        )
+        .await
+        .expect("first stage");
+        tx.commit().await.expect("first commit");
+        db.pause_next.store(true, Ordering::SeqCst);
+        let publication = first.publish(db.as_ref(), &live.broadcast, None);
+        tokio::pin!(publication);
+        tokio::select! {
+            _ = db.entered.notified() => {},
+            result = &mut publication => panic!("publisher escaped its read barrier: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("publication read not reached"),
+        }
+        assert!(live.broadcast.get(&partition.topic).is_none());
+        let reader = live.warm_partition(&partition);
+        tokio::pin!(reader);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                reader.as_mut().poll(cx).is_pending()
+            ))
+            .await,
+            "cold reader must wait for the publication turn"
+        );
+        let tx = db.begin().await.expect("second transaction");
+        let abandoned = apply_writes_in_transaction(
+            tx.as_ref(),
+            &live.broadcast,
+            &live.forge_schema,
+            &[append("a", "interrupted second commit")],
+            None,
+        )
+        .await
+        .expect("second stage");
+        tx.commit().await.expect("second commit");
+        drop(abandoned);
+        db.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), publication)
+            .await
+            .expect("publication deadline")
+            .expect("publication");
+        assert!(live.broadcast.is_interrupted(&partition.topic));
+        assert!(tokio::time::timeout(Duration::from_secs(5), reader)
+            .await
+            .expect("cold read deadline"));
+        assert_current(&live, db.as_ref(), &partition).await;
+        assert!(!live.broadcast.is_interrupted(&partition.topic));
+    }
+
+    #[tokio::test]
+    async fn failed_repair_does_not_seed_a_subscribed_stale_partition_into_render() {
+        let (live, db, partition) = fixture().await;
+        assert!(live.warm_partition(&partition).await);
+        let (sender, _receiver) = tokio::sync::mpsc::channel(16);
+        live.broadcast
+            .subscribe(
+                dom_render_compiler::runtime::SessionId::random(),
+                &partition.topic,
+                sender,
+            )
+            .expect("subscribe existing page");
+        let tx = db.begin().await.expect("transaction");
+        let abandoned = apply_writes_in_transaction(
+            tx.as_ref(),
+            &live.broadcast,
+            &live.forge_schema,
+            &[append("a", "committed but not published")],
+            None,
+        )
+        .await
+        .expect("stage");
+        tx.commit().await.expect("commit");
+        drop(abandoned);
+        db.execute("DROP TABLE messages", &[])
+            .await
+            .expect("inject read failure");
+        // This is the same warmer-to-host-seed path used by Tier-B rendering.
+        crate::topics::TopicWarmer::warm(live.as_ref(), std::slice::from_ref(&partition)).await;
+        assert!(live.broadcast.is_interrupted(&partition.topic));
+        let seed = dom_render_compiler::runtime::shared_slot_host_seed(
+            [partition.topic.as_str()],
+            &live.broadcast,
+        );
+        assert!(
+            !seed.contains_key(&partition.topic),
+            "a refused repair must not seed known-stale rows into a new render: {seed:?}"
         );
     }
 

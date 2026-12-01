@@ -704,6 +704,9 @@ struct ChannelState {
     /// A ticket was abandoned and no publication has finished since: the value,
     /// or the rows subscribers hold, may be behind the database.
     interrupted: bool,
+    /// A re-read of an interrupted channel failed: the value is known to be
+    /// behind, and no new page or subscriber is given it.
+    withheld: bool,
 }
 
 impl Default for ChannelState {
@@ -714,6 +717,7 @@ impl Default for ChannelState {
             outstanding: 0,
             abandoned: 0,
             interrupted: false,
+            withheld: false,
         }
     }
 }
@@ -784,6 +788,7 @@ impl PublishTicket {
             // Only the interruptions known before this read were repaired.
             if state.abandoned == mark.0.abandoned {
                 state.interrupted = false;
+                state.withheld = false;
             }
             // Nothing else was staged, unpublished or dropped from before the
             // read until now, so the read saw every ticket issued.
@@ -933,6 +938,7 @@ impl BroadcastRegistry {
             state.contains = quiet.then_some(state.issued);
             if quiet {
                 state.interrupted = false;
+                state.withheld = false;
             }
         }
         self.tickets.forget_if_current(channel);
@@ -947,6 +953,19 @@ impl BroadcastRegistry {
                 .0
                 .remove_if(channel, |_, state| state.outstanding == 0);
         }
+    }
+
+    /// Give `channel`'s value to no new page or subscriber until it is re-read.
+    pub fn withhold(&self, channel: &str) {
+        if let Some(mut state) = self.tickets.0.get_mut(channel) {
+            state.withheld = state.interrupted;
+        }
+    }
+
+    /// Is `channel`'s value known to be behind the database?
+    #[must_use]
+    pub fn is_withheld(&self, channel: &str) -> bool {
+        self.tickets.state(channel).withheld
     }
 
     /// Was `channel`'s last publication cut off and not yet made good?
@@ -1898,6 +1917,10 @@ impl BroadcastRegistry {
                 .entry(session)
                 .or_default()
                 .insert(grant.topic.clone());
+            // Subscribed, so the repair reaches it; it just starts with nothing.
+            if self.is_withheld(&grant.topic) {
+                continue;
+            }
             let sent = match &grant.columns {
                 Some(columns) => project_value(&value, columns),
                 None => value.clone(),

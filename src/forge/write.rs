@@ -416,6 +416,79 @@ struct Touched<'a> {
     ticket: PublishTicket,
 }
 
+/// Do `records` belong, in this order, past the end of `previous` they would be
+/// spliced onto?
+///
+/// Integer keys only: the database does not always assign one above the rest
+/// (after the largest integer it picks a free one), and a text key's place
+/// depends on its collation. Reads one row of `previous`, not the collection.
+fn keys_continue(previous: &[u8], records: &[Value], key_column: &str, at_head: bool) -> bool {
+    let key = |row: &Value| row.get(key_column).and_then(Value::as_i64);
+    let mut last = match edge_row(previous, at_head) {
+        Edge::Empty => None,
+        Edge::Unreadable => return false,
+        Edge::Row(row) => match key(&row) {
+            Some(key) => Some(key),
+            None => return false,
+        },
+    };
+    // Rows are inserted in ascending key order either way; a descending view
+    // prepends them.
+    for record in records {
+        let Some(next) = key(record) else {
+            return false;
+        };
+        if last.is_some_and(|last| next <= last) {
+            return false;
+        }
+        last = Some(next);
+    }
+    true
+}
+
+enum Edge {
+    Empty,
+    Row(Value),
+    Unreadable,
+}
+
+/// The first row of a materialised array, or the last, without parsing the rest.
+fn edge_row(array: &[u8], first: bool) -> Edge {
+    let Some(inner) = array
+        .strip_prefix(b"[")
+        .and_then(|rest| rest.strip_suffix(b"]"))
+    else {
+        return Edge::Unreadable;
+    };
+    if inner.is_empty() {
+        return Edge::Empty;
+    }
+    if first {
+        let mut rows = serde_json::Deserializer::from_slice(inner).into_iter::<Value>();
+        return match rows.next() {
+            Some(Ok(row)) => Edge::Row(row),
+            _ => Edge::Unreadable,
+        };
+    }
+    // Rows are flat, so the last one starts at the last `{` that begins an
+    // object running exactly to the end. A `{` inside a string does not parse
+    // as one, and the search moves on.
+    let mut end = inner.len();
+    while let Some(start) = inner
+        .get(..end)
+        .and_then(|head| head.iter().rposition(|byte| *byte == b'{'))
+    {
+        let opens_a_row = start == 0 || inner.get(start.saturating_sub(1)) == Some(&b',');
+        if opens_a_row {
+            if let Some(Ok(row)) = inner.get(start..).map(serde_json::from_slice::<Value>) {
+                return Edge::Row(row);
+            }
+        }
+        end = start;
+    }
+    Edge::Unreadable
+}
+
 /// Splice appended rows onto the previous materialised value, without parsing
 /// either side.
 ///
@@ -440,6 +513,10 @@ fn splice_appended(previous: &[u8], records: &[Value], at_head: bool) -> Option<
     let mut encoded = Vec::with_capacity(records.len());
     for record in records {
         encoded.push(serde_json::to_vec(record).ok()?);
+    }
+    // A descending view prepends the batch in reverse insertion order.
+    if at_head {
+        encoded.reverse();
     }
     let joined = encoded.join(&b',');
 
@@ -1322,7 +1399,11 @@ impl PendingWrites<'_> {
                     // the whole partition just to derive the next version of it —
                     // the splice is exactly the operation that does not need to own
                     // its input.
-                    topic.with_value(|previous| splice_appended(previous, &appended, at_head))
+                    topic.with_value(|previous| {
+                        keys_continue(previous, &appended, &slot.key_column, at_head)
+                            .then(|| splice_appended(previous, &appended, at_head))
+                            .flatten()
+                    })
                 })
             } else {
                 None

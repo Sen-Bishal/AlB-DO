@@ -121,6 +121,7 @@ async fn measure_publication() {
                 // One publication, alone.
                 let w = world(rows, class).await;
                 let mut alone = Vec::new();
+                let mut held = Vec::new();
                 for n in 0..60 {
                     let write = if append_only {
                         append("left")
@@ -128,6 +129,7 @@ async fn measure_publication() {
                         update("left", format!("n{n}"))
                     };
                     let tx = w.db.begin().await.unwrap();
+                    let holding = Instant::now();
                     let pending = apply_writes_in_transaction(
                         tx.as_ref(),
                         &w.broadcast,
@@ -138,6 +140,7 @@ async fn measure_publication() {
                     .await
                     .unwrap();
                     tx.commit().await.unwrap();
+                    held.push(holding.elapsed());
                     let started = Instant::now();
                     pending
                         .publish(&w.db, &w.broadcast, Some(&w.projector))
@@ -146,6 +149,7 @@ async fn measure_publication() {
                     alone.push(started.elapsed());
                 }
                 alone.sort_unstable();
+                held.sort_unstable();
 
                 // Two writers, on one channel and then on two.
                 let mut pair = Vec::new();
@@ -193,11 +197,13 @@ async fn measure_publication() {
                     ));
                 }
                 println!(
-                    "rows {rows:>5} {:<9} {:<6} | publish p50 {:>6} p99 {:>6} us | {} | {}",
+                    "rows {rows:>5} {:<9} {:<6} | publish p50 {:>6} p99 {:>6} us | writer held p50 {:>5} p99 {:>5} us | {} | {}",
                     format!("{class:?}"),
                     if append_only { "append" } else { "update" },
                     at(&alone, 50).as_micros(),
                     at(&alone, 99).as_micros(),
+                    at(&held, 50).as_micros(),
+                    at(&held, 99).as_micros(),
                     pair[0],
                     pair[1]
                 );

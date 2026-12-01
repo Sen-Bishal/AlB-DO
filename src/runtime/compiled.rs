@@ -3362,6 +3362,10 @@ pub fn shared_slot_host_seed<'a>(
         let Some(entry) = broadcast.get(topic) else {
             continue;
         };
+        // T-0118 · known to be behind the database: no data beats wrong data.
+        if broadcast.is_withheld(topic) {
+            continue;
+        }
         let bytes = entry.current_value();
         // An empty topic buffer is "registered but never written", which is
         // JSON `null` — not a decode failure worth surfacing.
