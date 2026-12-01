@@ -243,7 +243,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         //     feeds every command — dev/prod parity by construction.
         //   * `albedo serve <dir>` — back-compat alias for `files <dir>`.
         "files" => run_files_command(&args[2..]),
-        "serve" => run_serve_command(&args[2..]),
+        "serve" => run_serve_command(&args[2..], BuildOutput::Fresh),
         "run" => run_command(&args[2..]),
         "completions" => run_completions_command(&args[2..]),
         // Plain and machine-readable: installers, bug reports and scripts parse
@@ -1352,7 +1352,9 @@ fn measure_client_bytes(
     out_dir: &Path,
     project_root: &Path,
 ) -> printer::MeasuredBytes {
-    use dom_render_compiler::bundler::client_npm::{build_client_npm_graph, ClientIsland};
+    use dom_render_compiler::bundler::client_npm::{
+        build_island_graph, store_island_graph, ClientIsland,
+    };
     use dom_render_compiler::runtime::quickjs_engine::{
         compile_client_island_module_with_npm, ClientNpmBindings,
     };
@@ -1375,7 +1377,24 @@ fn measure_client_bytes(
                 })
         })
         .collect();
-    let npm_graph = build_client_npm_graph(project_root, &islands);
+    let npm_graph = build_island_graph(project_root, &islands, module_sources);
+    // Written even when empty: a stale file from an earlier build must not
+    // answer for this one.
+    if let Err(err) = store_island_graph(
+        out_dir,
+        project_root,
+        manifest
+            .components
+            .iter()
+            .map(|component| component.module_path.as_str()),
+        module_sources,
+        &npm_graph,
+    ) {
+        print_warn(format!(
+            "could not write the islands' bundles ({err}) - the app will still serve, but it will \
+             need node_modules wherever it runs"
+        ));
+    }
     let empty_npm_bindings = ClientNpmBindings::default();
 
     let mut tier_c_island_bytes = 0u64;
@@ -1400,6 +1419,12 @@ fn measure_client_bytes(
             ));
             continue;
         };
+        if let Some(react) = npm_graph.react_island(&component.module_path) {
+            let bytes = react.registration(component.id).len() as u64;
+            tier_c_island_bytes = tier_c_island_bytes.saturating_add(bytes);
+            tier_c_measured += 1;
+            continue;
+        }
         match compile_client_island_module_with_npm(
             &component.module_path,
             source,
@@ -1570,7 +1595,7 @@ fn run_shipped_app(
             .cloned(),
     );
 
-    run_serve_command(&forwarded)
+    run_serve_command(&forwarded, BuildOutput::Shipped)
 }
 
 fn run_ship_command(raw_args: &[String]) -> Result<(), String> {
@@ -2296,7 +2321,7 @@ kill_timeout = "10s"
 /// directory argument, we treat it as the back-compat shape for the old
 /// `albedo serve <dir>` (now spelt `albedo files <dir>`) and skip the
 /// build to preserve the long-standing CLI ergonomic.
-fn run_serve_command(raw_args: &[String]) -> Result<(), String> {
+fn run_serve_command(raw_args: &[String], output: BuildOutput) -> Result<(), String> {
     if raw_args.iter().any(|arg| arg == "--help" || arg == "-h") {
         print_serve_help();
         return Ok(());
@@ -2366,13 +2391,31 @@ fn run_serve_command(raw_args: &[String]) -> Result<(), String> {
     print_kv("project", contract.project_dir.display());
     warn_inert_settings(&contract);
     print_foreign_layout_notice(&contract);
-    print_kv("mode", "production (build + serve)");
+    let shipped = output == BuildOutput::Shipped
+        && contract
+            .project_dir
+            .join(".albedo")
+            .join("dist")
+            .join(albedo_server::renderer_runtime::RENDER_MANIFEST_FILENAME)
+            .is_file();
+    print_kv(
+        "mode",
+        if shipped {
+            "production (shipped build)"
+        } else {
+            "production (build + serve)"
+        },
+    );
     println!();
     // The tier report is the dashboard's "tiers" panel — the same numbers the
     // `dev` lane keeps. Dropping it here is what left `serve` showing
     // "no build report yet" for the whole session: the build produced the
     // classification and the only consumer never received it.
-    let tier_report = run_prod_build(&contract)?;
+    let tier_report = if shipped {
+        None
+    } else {
+        Some(run_prod_build(&contract)?)
+    };
 
     // `resolve_dev_contract` already settled the bind address — `--host` /
     // `--port`, then `ALBEDO_SERVER_HOST` / `ALBEDO_SERVER_PORT`, then the
@@ -2384,7 +2427,18 @@ fn run_serve_command(raw_args: &[String]) -> Result<(), String> {
     // silently replaced by 3000 whenever no flag was typed.
     let serve_options = parse_serve_args(raw_args)?;
 
-    boot_and_run_production_server(&contract, Some(tier_report), serve_options.tls)
+    boot_and_run_production_server(&contract, tier_report, serve_options.tls)
+}
+
+/// Whether `serve` builds the app it is about to run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuildOutput {
+    /// Build it: the source may have changed since.
+    Fresh,
+    /// A shipped app's own build, which is the one to serve. The machine it
+    /// runs on has no `node_modules`, so a build there would leave out every
+    /// package the app's islands import, and could tier the app differently.
+    Shipped,
 }
 
 /// Phase P · Stream A — turn a built `ResolvedDevContract` into a

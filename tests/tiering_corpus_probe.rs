@@ -92,7 +92,7 @@ const TIERS: [Tier; 3] = [Tier::A, Tier::B, Tier::C];
 // invisible until a second reason arrived. Both are here now; a third addition
 // will break this the same way, and `reason_label`'s `match` below is the thing
 // that will make the compiler say so first.
-const REASONS: [TieringReason; 9] = [
+const REASONS: [TieringReason; 10] = [
     TieringReason::PureStaticEligible,
     TieringReason::ServerOwnedState,
     TieringReason::HookDrivenHydration,
@@ -102,6 +102,7 @@ const REASONS: [TieringReason; 9] = [
     TieringReason::WeightBasedPromotion,
     TieringReason::RequestScoped,
     TieringReason::NpmDependency,
+    TieringReason::ReactDependency,
 ];
 
 fn tier_label(tier: Tier) -> &'static str {
@@ -123,6 +124,7 @@ fn reason_label(reason: TieringReason) -> &'static str {
         TieringReason::WeightBasedPromotion => "WeightBasedPromotion",
         TieringReason::RequestScoped => "RequestScoped",
         TieringReason::NpmDependency => "NpmDependency",
+        TieringReason::ReactDependency => "ReactDependency",
     }
 }
 

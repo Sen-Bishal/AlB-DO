@@ -3653,6 +3653,26 @@ fn bundle_project_npm_dependencies(
     project: &ComponentProject,
 ) -> (Vec<NpmDependencyBundle>, Vec<(String, String)>) {
     let specifiers = project_npm_specifiers(project);
+    let sources: HashMap<String, String> = project
+        .modules()
+        .keys()
+        .filter_map(|spec| Some((spec.clone(), project.module_source(spec)?.to_string())))
+        .collect();
+    let react = crate::bundler::react_use::react_modules(project.root(), &sources);
+    let imports: Vec<(&String, crate::bundler::react_use::ModuleImports)> =
+        if react.browser_only.is_empty() {
+            Vec::new()
+        } else {
+            sources
+                .iter()
+                .map(|(module, source)| {
+                    (
+                        module,
+                        crate::bundler::react_use::ModuleImports::read(module, source),
+                    )
+                })
+                .collect()
+        };
 
     // The SERVER option set: the same host modules the browser binds to, and
     // no refusals. See `bundler::client_npm::server_shake_options` for why the
@@ -3661,7 +3681,33 @@ fn bundle_project_npm_dependencies(
     let mut bundles = Vec::new();
     let mut unresolved: Vec<(String, String)> = Vec::new();
     for specifier in specifiers {
-        match bundle_npm_dependency(project.root(), &specifier, &options) {
+        // A package only the browser's modules import has no server half. It is
+        // recorded all the same, so a build's bundles still cover its imports.
+        let mut importers = imports
+            .iter()
+            .filter(|(_, read)| read.npm.contains_key(&specifier))
+            .peekable();
+        if importers.peek().is_some()
+            && importers.all(|(module, _)| react.browser_only.contains(*module))
+        {
+            bundles.push(NpmDependencyBundle::browser_only(&specifier));
+            continue;
+        }
+        let bundled =
+            bundle_npm_dependency(project.root(), &specifier, &options).or_else(|reason| {
+                // Node's own modules are named, not guessed around: an import
+                // that says `node:` means them.
+                if specifier.starts_with("node:") {
+                    return Err(reason);
+                }
+                bundle_npm_dependency(
+                    project.root(),
+                    &specifier,
+                    &crate::bundler::client_npm::server_fallback_shake_options(),
+                )
+                .map_err(|_| reason)
+            });
+        match bundled {
             Ok(bundle) => {
                 tracing::debug!(
                     specifier = %bundle.specifier,

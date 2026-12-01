@@ -102,7 +102,7 @@ const UNSAFE_EXCEPTIONS: &[(&str, &str)] = &[
     ),
     (
         "src/runtime/confinement.rs",
-        "SANDGATE-A replays npm registrations from bytecode at every request boundary, and          Module::load is the only route to JS_ReadObject; every byte it loads was produced          by Module::write on this process's own Runtime, is keyed by the content hash of          the script it came from, and is NEVER persisted to disk — an on-disk cache would          be a new integrity boundary inside the realm confinement exists to protect",
+        "SANDGATE-A replays npm registrations from bytecode at every request boundary, and          Module::load is the only route to JS_ReadObject; every byte it loads was produced          by Module::write on this process's own Runtime, is keyed by the content hash of          the script it came from, and is NEVER persisted to disk — an on-disk cache would          be a new integrity boundary inside the realm confinement exists to protect; and JS_UpdateStackTop, which has no          safe binding and without which a render on its own stack has no recursion limit",
     ),
     (
         "tests/sandgate_gate3_bytecode.rs",

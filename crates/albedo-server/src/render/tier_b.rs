@@ -555,6 +555,29 @@ pub struct TierBEntryPlan {
     /// degradation: no anchors is what shipped before, and a *wrong* anchor would
     /// be worse than none.
     pub stamp_specs: HashMap<String, String>,
+    /// A React island: rendered from its own bundle, and none of the fields
+    /// above apply. The inner `None` is a React with no server build.
+    pub react: Option<Option<dom_render_compiler::runtime::quickjs_engine::ReactIslandSsr>>,
+}
+
+impl TierBEntryPlan {
+    /// The plan for a React island.
+    #[must_use]
+    pub fn for_react(
+        entry: &str,
+        ssr: Option<dom_render_compiler::runtime::quickjs_engine::ReactIslandSsr>,
+    ) -> Self {
+        Self {
+            entry: entry.to_string(),
+            modules: Vec::new(),
+            shared_topics: Vec::new(),
+            shared_partitions: Vec::new(),
+            shared_sources: Vec::new(),
+            shared_topic_classes: HashMap::new(),
+            stamp_specs: HashMap::new(),
+            react: Some(ssr),
+        }
+    }
 }
 
 /// Map from a `TierBNode.render_fn` (e.g. `"render::Stats"`) to its boot-built
@@ -832,6 +855,29 @@ impl TierBRenderRegistry for PooledTierBRenderRegistry {
         let props_json = serde_json::to_string(props).unwrap_or_else(|_| "{}".to_string());
         let render_fn_owned = render_fn.to_string();
 
+        if let Some(react) = plan.react {
+            // No server build of this React: the browser draws it.
+            let Some(ssr) = react else {
+                return Ok(String::new());
+            };
+            return self
+                .pool
+                .with_engine(move |engine| {
+                    engine
+                        .render_react_island(&ssr, &props_json)
+                        .map(|output| output.html)
+                        .map_err(|err| err.to_string())
+                })
+                .await
+                .map_err(|err| err.to_string())
+                .and_then(|rendered| rendered)
+                .map_err(|diagnostic| RenderError::RegistryFailure {
+                    render_fn: render_fn_owned,
+                    thrown_message: diagnostic.clone(),
+                    diagnostic,
+                });
+        }
+
         // PRISM · resolve this request's partitions, then materialise them
         // *before* the seed is read. Order matters: `host_seed_for` reads values
         // out of the registry, so a warm that ran after it would fill the cache
@@ -1075,6 +1121,7 @@ mod tests {
                 shared_sources: Vec::new(),
                 shared_topic_classes: HashMap::new(),
                 stamp_specs: HashMap::new(),
+                react: None,
             }
         }
 
@@ -1202,6 +1249,7 @@ mod tests {
                 }],
                 shared_topic_classes: HashMap::new(),
                 stamp_specs: HashMap::new(),
+                react: None,
             }
         }
 

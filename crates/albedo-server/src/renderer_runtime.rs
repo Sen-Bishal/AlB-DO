@@ -1,12 +1,13 @@
 use crate::config::RendererConfig;
 use crate::error::RuntimeError;
 use dom_render_compiler::bundler::client_npm::{
-    build_client_npm_graph, ClientIsland, ClientNpmGraph, CLIENT_NPM_RUNTIME_URL,
+    build_island_graph, load_island_graph, ClientIsland, ClientNpmGraph, CLIENT_NPM_RUNTIME_URL,
 };
 use dom_render_compiler::bundler::emit::{
     BUNDLE_PRECOMPILED_MODULES_FILENAME, BUNDLE_ROUTE_PREFETCH_MANIFEST_FILENAME,
     BUNDLE_STATIC_SLICES_FILENAME,
 };
+use dom_render_compiler::bundler::react_islands::REACT_RUNTIME_URL;
 use dom_render_compiler::hydration::payload::{
     build_hydration_payload, serialize_hydration_payload,
 };
@@ -22,7 +23,7 @@ use dom_render_compiler::manifest::schema::{
 };
 use dom_render_compiler::runtime::engine::BootstrapPayload;
 use dom_render_compiler::runtime::quickjs_engine::{
-    compile_client_island_module_with_npm, ClientNpmBindings, QuickJsEngine,
+    compile_client_island_module_with_npm, ClientNpmBindings, QuickJsEngine, ReactIslandSsr,
 };
 use dom_render_compiler::runtime::renderer::{
     inject_island_marker, RouteRenderRequest, ServerRenderer,
@@ -46,6 +47,10 @@ pub struct RendererRuntime {
     /// Islands whose SSR render threw, collected during
     /// [`RendererRuntime::build_hydration_blocks`] so the CLI can print them.
     island_ssr_failures: Vec<IslandRenderFailure>,
+    /// Has [`RendererRuntime::prepare_islands`] run?
+    islands_prepared: bool,
+    /// Where the build's output is, for a runtime made from one.
+    artifacts_dir: Option<PathBuf>,
 }
 
 /// One island that will not appear on the page, and why.
@@ -62,6 +67,9 @@ pub struct IslandRenderFailure {
     /// "`DialogTrigger` must be used within Dialog" — which is the most useful
     /// thing anyone can be told, and is lost entirely if this is summarised.
     pub error: String,
+    /// A React island: the browser draws it, so the page has it once its script
+    /// runs. Without this, the component is absent.
+    pub drawn_in_browser: bool,
 }
 
 /// A3 · per-route client-hydration artifacts, precomputed once at boot. The
@@ -137,6 +145,24 @@ pub enum IslandRender {
     /// Hydrated (A3): rendered through the engine pool under `plan_key`, and
     /// hydrated from the props the markup carries.
     Hydrate { plan_key: String, component_id: u64 },
+    /// Runs on React: rendered from its own bundle, inside a wrapper React
+    /// hydrates as a root.
+    React { plan_key: String, component_id: u64 },
+}
+
+/// A React island's markup in the wrapper that is its root. Empty markup is
+/// drawn by the browser.
+#[must_use]
+pub fn react_island_html(
+    html: &str,
+    component_id: u64,
+    request_props: Option<&serde_json::Value>,
+) -> String {
+    mark_island_html(
+        &format!("<div style=\"display:contents\">{html}</div>"),
+        component_id,
+        request_props,
+    )
 }
 
 /// The render-plan key an island is registered under for per-request SSR.
@@ -376,6 +402,8 @@ impl RendererRuntime {
             renderer,
             client_npm: ClientNpmGraph::default(),
             island_ssr_failures: Vec::new(),
+            islands_prepared: false,
+            artifacts_dir: Some(artifacts_dir),
         })
     }
 
@@ -460,6 +488,88 @@ impl RendererRuntime {
     /// project whose islands import no package.
     pub const fn client_npm(&self) -> &ClientNpmGraph {
         &self.client_npm
+    }
+
+    /// Bundle every island's packages and settle which islands run on React.
+    ///
+    /// Called before the render plan and the binding-mode pass, because both
+    /// ask: a React island renders from its own bundle on the request path, and
+    /// is never driven by bindings.
+    pub fn prepare_islands(&mut self, npm_root: Option<&Path>) {
+        self.islands_prepared = true;
+        let Some(root) = npm_root else {
+            self.client_npm = ClientNpmGraph::default();
+            return;
+        };
+        let index = ComponentIndex::new(&self.manifest.components);
+        let module_sources = self.renderer.module_registry().sources();
+        // The build's own bundles, where they are still this app's: the machine
+        // that serves it need not have `node_modules`.
+        if let Some(stored) = self.artifacts_dir.as_deref().and_then(|dir| {
+            load_island_graph(
+                dir,
+                root,
+                self.manifest
+                    .components
+                    .iter()
+                    .map(|component| component.module_path.as_str()),
+                &module_sources,
+            )
+        }) {
+            self.client_npm = stored;
+            return;
+        }
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let islands: Vec<ClientIsland<'_>> = self
+            .manifest
+            .routes
+            .values()
+            .flat_map(|route| &route.tier_c)
+            .filter(|node| node.hydration_mode != HydrationMode::None)
+            .filter_map(|node| index.get(&node.component_id, node.component_key))
+            .filter(|component| seen.insert(component.module_path.as_str()))
+            .filter_map(|component| {
+                module_sources
+                    .get(&component.module_path)
+                    .map(|source| ClientIsland {
+                        module_path: component.module_path.as_str(),
+                        source: source.as_str(),
+                    })
+            })
+            .collect();
+        self.client_npm = build_island_graph(root, &islands, &module_sources);
+    }
+
+    /// Render a React island at boot. A render that throws leaves the island to
+    /// the browser, which draws it from the same bundle.
+    fn render_react_island_html(
+        &mut self,
+        module_path: &str,
+        ssr: Option<&ReactIslandSsr>,
+        props: &serde_json::Value,
+    ) -> String {
+        let props_json = match props {
+            serde_json::Value::Null => "{}".to_string(),
+            other => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
+        };
+        let Some(ssr) = ssr else {
+            return String::new();
+        };
+        match self
+            .renderer
+            .engine_mut()
+            .render_react_island(ssr, &props_json)
+        {
+            Ok(output) => output.html,
+            Err(err) => {
+                self.island_ssr_failures.push(IslandRenderFailure {
+                    module_path: module_path.to_string(),
+                    error: err.to_string(),
+                    drawn_in_browser: true,
+                });
+                String::new()
+            }
+        }
     }
 
     /// A3 · precompute the client-hydration block for every manifest route that
@@ -563,22 +673,9 @@ impl RendererRuntime {
         // for the whole build. Islands are deduplicated by module path: the same
         // component mounted on three routes is one entry in the demand set and
         // one entry in the binding table.
-        self.client_npm = match npm_root {
-            Some(root) => {
-                let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-                let sources: Vec<ClientIsland<'_>> = routes
-                    .iter()
-                    .flat_map(|(_, islands)| islands.iter())
-                    .filter(|island| seen.insert(island.module_path.as_str()))
-                    .map(|island| ClientIsland {
-                        module_path: island.module_path.as_str(),
-                        source: island.source.as_str(),
-                    })
-                    .collect();
-                build_client_npm_graph(root, &sources)
-            }
-            None => ClientNpmGraph::default(),
-        };
+        if !self.islands_prepared {
+            self.prepare_islands(npm_root);
+        }
         for failure in self.client_npm.failures() {
             // Loud, and named. An island whose package does not resolve renders
             // its server HTML and then never hydrates; without this line that is
@@ -607,20 +704,29 @@ impl RendererRuntime {
         let mut blocks = HashMap::new();
         for (path, islands) in routes {
             let mut placeholders = Vec::new();
-            let mut scripts = String::from("<script src=\"/_albedo/client.js\"></script>");
+            let paths = || islands.iter().map(|island| island.module_path.as_str());
+            let mut scripts = String::new();
+            if self.client_npm.needs_small_runtime(paths()) {
+                scripts.push_str("<script src=\"/_albedo/client.js\"></script>");
+            }
             // The linker + host modules, then the package chunks, then the
             // islands. Plain `<script src>` tags execute in document order, and
             // that order is the dependency order: an island calls
             // `__albedo_require_record`, which the runtime defines, against
             // factories the chunks registered.
-            let chunk_urls = self
-                .client_npm
-                .chunk_urls_for(islands.iter().map(|island| island.module_path.as_str()));
-            if !chunk_urls.is_empty() {
+            let chunk_urls = self.client_npm.chunk_urls_for(paths());
+            if self.client_npm.needs_npm_runtime(paths()) {
                 scripts.push_str(&format!(
                     "<script src=\"{CLIENT_NPM_RUNTIME_URL}\"></script>"
                 ));
-                for url in chunk_urls {
+            }
+            if paths().any(|path| self.client_npm.react_island(path).is_some()) {
+                scripts.push_str(&format!("<script src=\"{REACT_RUNTIME_URL}\"></script>"));
+            }
+            for url in chunk_urls {
+                if Path::new(url).extension().is_some_and(|ext| ext == "css") {
+                    scripts.push_str(&format!("<link rel=\"stylesheet\" href=\"{url}\">"));
+                } else {
                     scripts.push_str(&format!("<script src=\"{url}\"></script>"));
                 }
             }
@@ -628,18 +734,57 @@ impl RendererRuntime {
             let mut request_islands = HashMap::new();
 
             for island in &islands {
+                let react = self.client_npm.react_island(&island.module_path).cloned();
                 request_islands.insert(
                     island.placeholder_id.clone(),
                     RequestIsland {
                         boot_props: island.props.clone(),
                         dynamic_prop_keys: island.dynamic_prop_keys.clone(),
-                        render: IslandRender::Hydrate {
-                            plan_key: island_plan_key(&island.component_name),
-                            component_id: island.component_id,
+                        render: if react.is_some() {
+                            IslandRender::React {
+                                plan_key: island_plan_key(&island.component_name),
+                                component_id: island.component_id,
+                            }
+                        } else {
+                            IslandRender::Hydrate {
+                                plan_key: island_plan_key(&island.component_name),
+                                component_id: island.component_id,
+                            }
                         },
                     },
                 );
                 let boot_props = boot_island_props(&island.props, &island.dynamic_prop_keys);
+                if let Some(react) = react {
+                    let html = self.render_react_island_html(
+                        &island.module_path,
+                        self.client_npm
+                            .react_ssr(&island.module_path, island.component_id)
+                            .as_ref(),
+                        &boot_props,
+                    );
+                    placeholders.push((
+                        island.placeholder_id.clone(),
+                        react_island_html(&html, island.component_id, None),
+                    ));
+                    scripts.push_str("<script>");
+                    scripts.push_str(&escape_inline_script(
+                        &react.registration(island.component_id),
+                    ));
+                    scripts.push_str("</script>");
+                    plan_islands.push(HydrationIslandPlan {
+                        component_id: island.component_id,
+                        module_path: island.module_path.clone(),
+                        // React cannot take over mid-event: the click that woke
+                        // it would be gone before its listeners existed.
+                        trigger: match island.trigger {
+                            HydrationTrigger::Interaction => HydrationTrigger::Idle,
+                            other => other,
+                        },
+                        dependencies: Vec::new(),
+                        props: boot_props,
+                    });
+                    continue;
+                }
                 if let Some(html) = self.render_island_html(&island.module_path, &boot_props) {
                     placeholders.push((
                         island.placeholder_id.clone(),
@@ -771,6 +916,16 @@ impl RendererRuntime {
                 // silently drop the effect. Skip it here so it falls through to
                 // full A3 hydration, where `runEffects()` runs on mount.
                 if node.side_effects {
+                    continue;
+                }
+                if index
+                    .get(&node.component_id, node.component_key)
+                    .is_some_and(|component| {
+                        self.client_npm
+                            .react_island(&component.module_path)
+                            .is_some()
+                    })
+                {
                     continue;
                 }
                 // The manifest names the component; resolve it to the render-entry
@@ -935,6 +1090,29 @@ impl RendererRuntime {
             // of a recompile when one engine alternates between them.
             let no_client_references = HashMap::new();
             for node in &route.tier_c {
+                let react =
+                    index
+                        .get(&node.component_id, node.component_key)
+                        .and_then(|component| {
+                            self.client_npm.react_island(&component.module_path)?;
+                            Some(component)
+                        });
+                if let Some(component) = react {
+                    plan.entry(island_plan_key(
+                        &dom_render_compiler::manifest::schema::qualified_component_name(
+                            &node.component_id,
+                            node.component_key,
+                        ),
+                    ))
+                    .or_insert_with(|| {
+                        crate::render::tier_b::TierBEntryPlan::for_react(
+                            &component.module_path,
+                            self.client_npm
+                                .react_ssr(&component.module_path, component.id),
+                        )
+                    });
+                    continue;
+                }
                 self.add_component_to_plan(
                     &mut plan,
                     &index,
@@ -1148,6 +1326,7 @@ impl RendererRuntime {
                 shared_sources,
                 shared_topic_classes,
                 stamp_specs,
+                react: None,
             },
         );
     }
@@ -1211,6 +1390,7 @@ impl RendererRuntime {
                 self.island_ssr_failures.push(IslandRenderFailure {
                     module_path: module_path.to_string(),
                     error: err.to_string(),
+                    drawn_in_browser: false,
                 });
                 None
             }
@@ -1421,6 +1601,8 @@ export default function Page() {
             renderer,
             client_npm: super::ClientNpmGraph::default(),
             island_ssr_failures: Vec::new(),
+            islands_prepared: false,
+            artifacts_dir: None,
         };
         for _ in 0..2 {
             let plans = runtime.build_tier_b_render_plan(Some(&compiled));

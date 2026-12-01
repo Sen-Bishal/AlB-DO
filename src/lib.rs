@@ -106,7 +106,7 @@ use crate::parallel::ParallelAnalyzer;
 use crate::parallel_topo::{find_critical_path_parallel, ParallelTopologicalSorter};
 use crate::types::*;
 use crate::{
-    effects::{decide_tier_and_hydration, TieringInputs, TieringReason},
+    effects::{decide_component_tier, TieringInputs, TieringReason},
     manifest::schema::Tier,
 };
 use std::collections::HashMap;
@@ -620,17 +620,7 @@ impl RenderCompiler {
 
         for component in components {
             let weight_bytes = component.weight.max(0.0).round() as u64;
-            let decision = decide_tier_and_hydration(
-                component.effect_profile,
-                component.is_interactive,
-                component.is_client_interactive,
-                component.state_escapes,
-                component.render_needs_request(),
-                component.imports_npm,
-                component.is_above_fold,
-                weight_bytes,
-                tiering_inputs,
-            );
+            let decision = decide_component_tier(&component, tiering_inputs);
 
             // The one reason whose wording depends on which fact fired.
             let reason = match decision.reason {
@@ -740,6 +730,10 @@ fn tier_reason_to_message(reason: TieringReason, tier: Tier) -> String {
         // Always Tier B, and for a reason worth naming in the dashboard: the
         // author sees a component they wrote as pure static markup appear one
         // tier down, and the import is why.
+        TieringReason::ReactDependency => {
+            "imports React packages or hooks - runs on React in the browser, server-rendered first"
+                .to_string()
+        }
         TieringReason::NpmDependency => {
             "imports npm - server-rendered through QuickJS, no component JS".to_string()
         }

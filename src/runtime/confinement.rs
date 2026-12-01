@@ -72,6 +72,9 @@
 // Nothing is read from disk, from the network, or from any input a request can
 // influence. See the module docs for why an on-disk cache is deliberately not
 // built.
+//
+// `stack_starts_here` is the other: `JS_UpdateStackTop` has no safe binding, and
+// a render on its own stack has no limit without it.
 #![allow(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
@@ -574,6 +577,19 @@ pub(crate) fn replay_entry(
     let (_evaluated, promise) = module.eval()?;
     promise.finish::<()>()?;
     Ok(true)
+}
+
+/// Measure this runtime's stack limit from here.
+///
+/// `QuickJS` compares the stack pointer against a limit it derived where the
+/// runtime was made. On another stack that comparison means nothing: recursion
+/// is refused at once, or never, and then it ends the process.
+pub(crate) fn stack_starts_here(ctx: &rquickjs::Ctx<'_>) {
+    // SAFETY: `ctx` is a live context on this thread; the call reads the stack
+    // pointer and writes two integers of its runtime.
+    unsafe {
+        rquickjs::qjs::JS_UpdateStackTop(rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()));
+    }
 }
 
 #[cfg(test)]

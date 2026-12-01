@@ -453,7 +453,13 @@
       return props ? props.children : null;
     }
     Provider.__albedoContextId = id;
-    return { __albedoContext: true, _id: id, _defaultValue: defaultValue, Provider: Provider };
+    var context = { __albedoContext: true, _id: id, _defaultValue: defaultValue, Provider: Provider };
+    context.Consumer = function Consumer(props) {
+      var render = props ? props.children : null;
+      if (Array.isArray(render)) { render = render[0]; }
+      return typeof render === 'function' ? render(useContext(context)) : null;
+    };
+    return context;
   }
 
   // useContext does NOT consume a positional hook slot — it reads the provider

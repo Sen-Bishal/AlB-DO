@@ -45,6 +45,7 @@ use crate::runtime::quickjs_engine::{compile_npm_module_script, NpmModuleFormat}
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use swc_common::{sync::Lrc, FileName, SourceMap};
 use swc_ecma_ast::{
     CallExpr, Callee, Decl, ExportSpecifier, Expr, ImportSpecifier, Lit, Module, ModuleDecl,
@@ -60,6 +61,69 @@ const MAX_GRAPH_FILES: usize = 4096;
 
 /// Conditions checked against `exports` condition objects, in priority order.
 const EXPORT_CONDITIONS: [&str; 4] = ["import", "module", "default", "require"];
+
+/// The same for a bundle a browser runs: a package's browser build first, then
+/// its production build. Without `browser`, `nanoid` and `uuid` resolve to the
+/// builds that call Node's `crypto` and `Buffer`.
+///
+/// `module` before `import`: it names the build meant for bundlers, and it is
+/// the same file for a `require`, so a package is never in a bundle twice.
+const BROWSER_EXPORT_CONDITIONS: [&str; 8] = [
+    "browser",
+    "module",
+    "import",
+    "production",
+    "default",
+    "require",
+    "development",
+    "style",
+];
+
+/// The same again for the server half of a React island: a package's own
+/// server build, where it has one.
+const REACT_SERVER_EXPORT_CONDITIONS: [&str; 7] = [
+    "module",
+    "import",
+    "production",
+    "default",
+    "require",
+    "development",
+    "style",
+];
+
+/// The record a browser bundle binds a module to when the package says the
+/// browser has none (`"browser": { "fs": false }`), and when a package reaches
+/// for a Node built-in no browser provides.
+pub const EMPTY_RECORD_KEY: &str = "albedo:host/empty";
+
+/// Where a bundle runs, which decides the build of a package it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Platform {
+    /// `QuickJS`, for server code.
+    #[default]
+    Server,
+    /// A browser.
+    Browser,
+    /// `QuickJS`, server-rendering an island that runs on React in a browser.
+    /// Not [`Self::Server`]: the packages are bound to the real React, and
+    /// whatever a browser bundle may leave out, this may too.
+    ReactServer,
+}
+
+impl Platform {
+    const fn conditions(self) -> &'static [&'static str] {
+        match self {
+            Self::Server => &EXPORT_CONDITIONS,
+            Self::Browser => &BROWSER_EXPORT_CONDITIONS,
+            Self::ReactServer => &REACT_SERVER_EXPORT_CONDITIONS,
+        }
+    }
+
+    /// Is this an island's bundle, on either side?
+    const fn is_island(self) -> bool {
+        matches!(self, Self::Browser | Self::ReactServer)
+    }
+}
 
 /// A bundling failure. Every variant carries enough context to point at the
 /// exact file/specifier that broke, because these surface as build/dev errors.
@@ -203,6 +267,25 @@ pub struct NpmDependencyBundle {
     /// Per-file factory artifacts followed by the alias artifact. Load order
     /// is irrelevant (factories are lazy); the vector is deterministic anyway.
     pub artifacts: Vec<NpmArtifact>,
+    /// Stylesheets the bundled files import. Not part of a prebuilt bundle:
+    /// only a browser bundle has any, and it is never prebuilt.
+    #[serde(skip)]
+    pub styles: Vec<PathBuf>,
+}
+
+impl NpmDependencyBundle {
+    /// A package only browser code imports: nothing for the server to load.
+    #[must_use]
+    pub fn browser_only(specifier: &str) -> Self {
+        Self {
+            specifier: specifier.to_string(),
+            package_name: specifier.to_string(),
+            package_version: String::new(),
+            entry_key: EMPTY_RECORD_KEY.to_string(),
+            artifacts: Vec::new(),
+            styles: Vec::new(),
+        }
+    }
 }
 
 /// `true` when `specifier` is a bare npm specifier — not relative, not
@@ -270,9 +353,21 @@ struct PackageManifest {
     version: Option<String>,
     #[serde(rename = "type")]
     module_type: Option<String>,
+    #[serde(default, deserialize_with = "path_or_none")]
     main: Option<String>,
+    #[serde(default, deserialize_with = "path_or_none")]
     module: Option<String>,
     exports: Option<serde_json::Value>,
+    /// A path (the browser entry) or a map of replacements, `false` for none.
+    browser: Option<serde_json::Value>,
+    /// The package's private specifiers (`#name`).
+    imports: Option<serde_json::Value>,
+}
+
+/// A string, or nothing: packages also write `"main": false`.
+fn path_or_none<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    let value: serde_json::Value = serde::Deserialize::deserialize(from)?;
+    Ok(value.as_str().map(str::to_string))
 }
 
 fn read_manifest(package: &str, path: &Path) -> Result<PackageManifest, NpmBundleError> {
@@ -304,7 +399,11 @@ fn find_package_dir(start_dir: &Path, package: &str) -> Option<PathBuf> {
 /// Resolve a conditional `exports` target value to a relative path string.
 /// Handles string targets, condition objects (fixed priority), and arrays
 /// (first resolvable wins). `wildcard` replaces `*` in string targets.
-fn resolve_export_target(target: &serde_json::Value, wildcard: Option<&str>) -> Option<String> {
+fn resolve_export_target(
+    target: &serde_json::Value,
+    wildcard: Option<&str>,
+    wanted: &[&str],
+) -> Option<String> {
     match target {
         serde_json::Value::String(s) => {
             let resolved = match wildcard {
@@ -314,9 +413,9 @@ fn resolve_export_target(target: &serde_json::Value, wildcard: Option<&str>) -> 
             Some(resolved)
         }
         serde_json::Value::Object(conditions) => {
-            for condition in EXPORT_CONDITIONS {
-                if let Some(next) = conditions.get(condition) {
-                    if let Some(resolved) = resolve_export_target(next, wildcard) {
+            for condition in wanted {
+                if let Some(next) = conditions.get(*condition) {
+                    if let Some(resolved) = resolve_export_target(next, wildcard, wanted) {
                         return Some(resolved);
                     }
                 }
@@ -325,13 +424,17 @@ fn resolve_export_target(target: &serde_json::Value, wildcard: Option<&str>) -> 
         }
         serde_json::Value::Array(targets) => targets
             .iter()
-            .find_map(|candidate| resolve_export_target(candidate, wildcard)),
+            .find_map(|candidate| resolve_export_target(candidate, wildcard, wanted)),
         _ => None,
     }
 }
 
 /// Resolve `subpath` (`.` or `./x`) through a package's `exports` field.
-fn resolve_exports_subpath(exports: &serde_json::Value, subpath: &str) -> Option<String> {
+fn resolve_exports_subpath(
+    exports: &serde_json::Value,
+    subpath: &str,
+    wanted: &[&str],
+) -> Option<String> {
     // A bare string / condition object / array exports value applies to the
     // root subpath only.
     let is_subpath_map = exports
@@ -340,7 +443,7 @@ fn resolve_exports_subpath(exports: &serde_json::Value, subpath: &str) -> Option
 
     if !is_subpath_map {
         if subpath == "." {
-            return resolve_export_target(exports, None);
+            return resolve_export_target(exports, None, wanted);
         }
         return None;
     }
@@ -349,7 +452,7 @@ fn resolve_exports_subpath(exports: &serde_json::Value, subpath: &str) -> Option
 
     // Exact match first.
     if let Some(target) = map.get(subpath) {
-        return resolve_export_target(target, None);
+        return resolve_export_target(target, None, wanted);
     }
 
     // Wildcard patterns: pick the match with the longest static prefix, like
@@ -374,7 +477,7 @@ fn resolve_exports_subpath(exports: &serde_json::Value, subpath: &str) -> Option
         }
     }
     let (_, capture, target) = best?;
-    resolve_export_target(target, Some(capture))
+    resolve_export_target(target, Some(capture), wanted)
 }
 
 /// Fold `.` and `..` components out of a path without touching the
@@ -635,6 +738,34 @@ struct ResolvedPackage {
     name: String,
     version: String,
     dir: PathBuf,
+    /// The bundle this package is being resolved for.
+    target: BundleTarget,
+    /// The manifest's `browser` map, when this bundle is for a browser.
+    browser: Option<std::sync::Arc<serde_json::Map<String, serde_json::Value>>>,
+}
+
+/// What a bundle is for: the platform it runs on, and the prefix its record
+/// keys carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BundleTarget {
+    pub platform: Platform,
+    /// `npm:`, or [`REACT_KEY_PREFIX`] for a bundle bound to the real React.
+    pub key_prefix: &'static str,
+}
+
+/// The record-key prefix of packages bound to the real React.
+///
+/// One engine holds both kinds — a Tier-B component's `lucide-react` binds to
+/// ALBEDO's host, an island's to React — so the two must not share keys.
+pub const REACT_KEY_PREFIX: &str = "react-npm:";
+
+impl Default for BundleTarget {
+    fn default() -> Self {
+        Self {
+            platform: Platform::Server,
+            key_prefix: "npm:",
+        }
+    }
 }
 
 /// Resolve a bare specifier to its entry file, starting the `node_modules`
@@ -642,6 +773,7 @@ struct ResolvedPackage {
 fn resolve_bare_entry(
     search_dir: &Path,
     specifier: &str,
+    target: BundleTarget,
 ) -> Result<(ResolvedPackage, PathBuf), NpmBundleError> {
     // A `node:` specifier cannot be a package — npm names have no colon — so it
     // is refused on sight, without a `node_modules` probe.
@@ -673,25 +805,139 @@ fn resolve_bare_entry(
         }
     })?;
     let manifest = read_manifest(&package_name, &package_dir.join("package.json"))?;
+    if target.platform == Platform::ReactServer {
+        let as_server = entry_for(
+            &package_name,
+            &package_dir,
+            &subpath,
+            specifier,
+            &manifest,
+            target,
+            Platform::ReactServer,
+        );
+        if let Ok((package, entry)) = as_server {
+            if !reaches_node(&package, &entry) {
+                return Ok((package, entry));
+            }
+        }
+        return entry_for(
+            &package_name,
+            &package_dir,
+            &subpath,
+            specifier,
+            &manifest,
+            target,
+            Platform::Browser,
+        );
+    }
+    entry_for(
+        &package_name,
+        &package_dir,
+        &subpath,
+        specifier,
+        &manifest,
+        target,
+        target.platform,
+    )
+}
+
+/// Does a package's own code, from `entry`, import a Node built-in? Its server
+/// build is then Node's, and `QuickJS` is not Node.
+fn reaches_node(package: &ResolvedPackage, entry: &Path) -> bool {
+    static KNOWN: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    let known = KNOWN.get_or_init(Mutex::default);
+    if let Some(answer) = known
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(entry)
+    {
+        return *answer;
+    }
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut queue = vec![entry.to_path_buf()];
+    let mut answer = false;
+    'walk: while let Some(path) = queue.pop() {
+        if !seen.insert(path.clone()) || seen.len() > MAX_GRAPH_FILES {
+            continue;
+        }
+        let Ok(source) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(imports) = collect_imports(&path, &source, classify_format(&path, &source)) else {
+            continue;
+        };
+        for import in imports.entries {
+            if import.specifier.starts_with('.') {
+                if let Ok((_, next)) = resolve_from_file(package, &path, &import.specifier) {
+                    queue.push(next);
+                }
+            } else if node_builtins::refusal(&import.specifier).is_some()
+                && find_package_dir(&package.dir, &split_bare_specifier(&import.specifier).0)
+                    .is_none()
+            {
+                answer = true;
+                break 'walk;
+            }
+        }
+    }
+    known
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(entry.to_path_buf(), answer);
+    answer
+}
+
+/// A package's entry, read as `platform` reads it. The package keeps `target`,
+/// so what it imports is resolved for the bundle and not for this one answer.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "private; one resolution's inputs, all already in hand"
+)]
+fn entry_for(
+    package_name: &str,
+    package_dir: &Path,
+    subpath: &str,
+    specifier: &str,
+    manifest: &PackageManifest,
+    target: BundleTarget,
+    platform: Platform,
+) -> Result<(ResolvedPackage, PathBuf), NpmBundleError> {
     let package = ResolvedPackage {
-        name: manifest.name.unwrap_or_else(|| package_name.clone()),
-        version: manifest.version.unwrap_or_else(|| "0.0.0".to_string()),
-        dir: package_dir.clone(),
+        name: manifest
+            .name
+            .clone()
+            .unwrap_or_else(|| package_name.to_string()),
+        version: manifest
+            .version
+            .clone()
+            .unwrap_or_else(|| "0.0.0".to_string()),
+        dir: package_dir.to_path_buf(),
+        target,
+        browser: match (&manifest.browser, platform) {
+            (Some(serde_json::Value::Object(map)), Platform::Browser) => {
+                Some(std::sync::Arc::new(map.clone()))
+            }
+            _ => None,
+        },
+    };
+    let browser_entry = match (&manifest.browser, platform) {
+        (Some(serde_json::Value::String(entry)), Platform::Browser) => Some(entry.clone()),
+        _ => None,
     };
 
     let relative_target = if let Some(exports) = manifest.exports.as_ref() {
-        resolve_exports_subpath(exports, &subpath).ok_or_else(|| {
+        resolve_exports_subpath(exports, subpath, platform.conditions()).ok_or_else(|| {
             NpmBundleError::SubpathNotExported {
-                package: package_name.clone(),
-                subpath: subpath.clone(),
+                package: package_name.to_string(),
+                subpath: subpath.to_string(),
             }
         })?
     } else if subpath != "." {
-        subpath
+        subpath.to_string()
     } else {
-        manifest
-            .module
-            .or(manifest.main)
+        browser_entry
+            .or_else(|| manifest.module.clone())
+            .or_else(|| manifest.main.clone())
             .unwrap_or_else(|| "./index.js".to_string())
     };
 
@@ -701,7 +947,105 @@ fn resolve_bare_entry(
         importer: format!("<entry of '{specifier}'>"),
         tried: base,
     })?;
+    let entry = match browser_replacement(&package, &entry) {
+        Some(Replacement::File(file)) => file,
+        _ => entry,
+    };
     Ok((package, entry))
+}
+
+/// What a package's `browser` map says about one of its own files.
+enum Replacement {
+    File(PathBuf),
+    Nothing,
+}
+
+fn browser_replacement(package: &ResolvedPackage, file: &Path) -> Option<Replacement> {
+    let map = package.browser.as_ref()?;
+    let relative = file.strip_prefix(&package.dir).ok()?;
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    let bare = relative
+        .strip_suffix(".js")
+        .unwrap_or(&relative)
+        .to_string();
+    let found = [
+        format!("./{relative}"),
+        relative.clone(),
+        format!("./{bare}"),
+    ]
+    .iter()
+    .find_map(|key| map.get(key))?;
+    match found {
+        serde_json::Value::Bool(false) => Some(Replacement::Nothing),
+        serde_json::Value::String(to) => {
+            probe_file(&package.dir.join(to.trim_start_matches("./"))).map(Replacement::File)
+        }
+        _ => None,
+    }
+}
+
+/// Where one specifier written inside a package lands.
+enum FileEdge {
+    File(ResolvedPackage, PathBuf),
+    /// A stylesheet a package imports. It has no module value; the page links
+    /// the file.
+    Style(PathBuf),
+    /// The browser has no such module; see [`EMPTY_RECORD_KEY`].
+    Empty,
+}
+
+fn is_stylesheet(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("css"))
+}
+
+/// [`resolve_from_file`], with a browser bundle's answers for modules a browser
+/// does not have.
+fn resolve_edge(
+    importer_package: &ResolvedPackage,
+    importer_path: &Path,
+    raw: &str,
+) -> Result<FileEdge, NpmBundleError> {
+    if importer_package.target.platform == Platform::Server {
+        let (package, path) = resolve_from_file(importer_package, importer_path, raw)?;
+        return Ok(FileEdge::File(package, path));
+    }
+    if !raw.starts_with('.') {
+        match importer_package
+            .browser
+            .as_ref()
+            .and_then(|map| map.get(raw))
+        {
+            Some(serde_json::Value::Bool(false)) => return Ok(FileEdge::Empty),
+            Some(serde_json::Value::String(to)) => {
+                let (package, path) = if to.starts_with('.') {
+                    let base = importer_package.dir.join(to.trim_start_matches("./"));
+                    let path = probe_file(&base).ok_or_else(|| NpmBundleError::FileNotFound {
+                        specifier: to.clone(),
+                        importer: importer_path.display().to_string(),
+                        tried: base,
+                    })?;
+                    (importer_package.clone(), path)
+                } else {
+                    resolve_from_file(importer_package, importer_path, to)?
+                };
+                return Ok(FileEdge::File(package, path));
+            }
+            _ => {}
+        }
+    }
+    match resolve_from_file(importer_package, importer_path, raw) {
+        Ok((package, path)) => Ok(match browser_replacement(&package, &path) {
+            Some(Replacement::File(file)) => FileEdge::File(package, file),
+            Some(Replacement::Nothing) => FileEdge::Empty,
+            None if is_stylesheet(&path) => FileEdge::Style(path),
+            None => FileEdge::File(package, path),
+        }),
+        // A package that also runs on Node names its built-ins; its browser
+        // path does not reach them.
+        Err(NpmBundleError::NodeBuiltin { .. }) => Ok(FileEdge::Empty),
+        Err(err) => Err(err),
+    }
 }
 
 /// Resolve one raw specifier as written inside `importer_path` (a file that
@@ -723,10 +1067,62 @@ fn resolve_from_file(
         })?;
         return Ok((importer_package.clone(), resolved));
     }
+    if raw.starts_with('#') {
+        return resolve_private(importer_package, importer_path, raw);
+    }
     // Bare specifier inside a package: another package (or a self-reference),
     // resolved by walking node_modules upward from the importing file.
     let search_dir = importer_path.parent().unwrap_or(importer_path);
-    resolve_bare_entry(search_dir, raw)
+    resolve_bare_entry(search_dir, raw, importer_package.target)
+}
+
+/// Resolve a `#name`, which a package's own `imports` map defines.
+fn resolve_private(
+    package: &ResolvedPackage,
+    importer: &Path,
+    raw: &str,
+) -> Result<(ResolvedPackage, PathBuf), NpmBundleError> {
+    let missing = || NpmBundleError::FileNotFound {
+        specifier: raw.to_string(),
+        importer: importer.display().to_string(),
+        tried: package.dir.join("package.json"),
+    };
+    let manifest = read_manifest(&package.name, &package.dir.join("package.json"))?;
+    let imports = manifest.imports.ok_or_else(missing)?;
+    // `imports` has the shape of a subpath map, with `#` where that has `.`.
+    let by_subpath: serde_json::Map<String, serde_json::Value> = imports
+        .as_object()
+        .ok_or_else(missing)?
+        .iter()
+        .filter_map(|(key, target)| Some((format!("./{}", key.strip_prefix('#')?), target.clone())))
+        .collect();
+    let wanted = match package.target.platform {
+        // What a package asks its host for by a private name has a Node answer
+        // and one for everywhere else; `QuickJS` is everywhere else.
+        Platform::ReactServer => Platform::Browser.conditions(),
+        platform => platform.conditions(),
+    };
+    let target = resolve_exports_subpath(
+        &serde_json::Value::Object(by_subpath),
+        &format!("./{}", raw.trim_start_matches('#')),
+        wanted,
+    )
+    .ok_or_else(missing)?;
+    if target.starts_with('.') {
+        let file =
+            probe_file(&package.dir.join(target.trim_start_matches("./"))).ok_or_else(missing)?;
+        return Ok((package.clone(), file));
+    }
+    resolve_bare_entry(&package.dir, &target, package.target)
+}
+
+/// Is the package a bare specifier names installed where `importer` can see it?
+#[must_use]
+pub fn package_is_installed(importer: &Path, specifier: &str) -> bool {
+    is_bare_npm_specifier(specifier)
+        && importer
+            .parent()
+            .is_some_and(|dir| find_package_dir(dir, &split_bare_specifier(specifier).0).is_some())
 }
 
 /// Canonical record key for a file inside a package.
@@ -735,7 +1131,10 @@ fn record_key(package: &ResolvedPackage, file: &Path) -> String {
         |_| file.to_string_lossy().replace('\\', "/"),
         |rel| rel.to_string_lossy().replace('\\', "/"),
     );
-    format!("npm:{}@{}/{}", package.name, package.version, relative)
+    format!(
+        "{}{}@{}/{}",
+        package.target.key_prefix, package.name, package.version, relative
+    )
 }
 
 /// One import edge out of a file: the specifier as written, plus the names the
@@ -750,6 +1149,9 @@ struct FileImport {
     /// Imported names; `default` for a default import, [`STAR_DEMAND`] for a
     /// namespace import, empty for a side-effect-only import or any `require`.
     names: Vec<String>,
+    /// A dynamic `import("…")`: it may never run, so a target that does not
+    /// resolve is left out rather than failing the bundle.
+    optional: bool,
 }
 
 /// Every import edge out of one file, in source order.
@@ -796,7 +1198,9 @@ fn collect_imports(
                     .map(|specifier| FileImport {
                         specifier,
                         names: Vec::new(),
+                        optional: false,
                     })
+                    .chain(dynamic_imports(&program))
                     .collect(),
             })
         }
@@ -804,6 +1208,7 @@ fn collect_imports(
 }
 
 /// Raw import/require specifiers found in one parsed file.
+#[cfg(test)]
 fn collect_specifiers(
     path: &Path,
     source: &str,
@@ -812,8 +1217,45 @@ fn collect_specifiers(
     Ok(collect_imports(path, source, format)?
         .entries
         .into_iter()
+        .filter(|entry| !entry.optional)
         .map(|entry| entry.specifier)
         .collect())
+}
+
+/// Every `import("literal")` in a file.
+fn dynamic_imports<N: VisitWith<DeferredLoadCollector>>(node: &N) -> Vec<FileImport> {
+    let mut collector = DeferredLoadCollector::default();
+    node.visit_with(&mut collector);
+    collector
+        .loads
+        .into_iter()
+        .filter(|load| load.form == LoadForm::DynamicImport)
+        .map(|load| FileImport {
+            specifier: load.specifier,
+            names: Vec::new(),
+            optional: true,
+        })
+        .collect()
+}
+
+/// Does this platform follow dynamic imports? The server never has.
+const fn follows(entry: &FileImport, options: &ShakeOptions) -> bool {
+    !entry.optional || options.target.platform.is_island()
+}
+
+/// May this edge be left out of an island's bundle? A `require` of a package
+/// that is not installed is how an optional dependency is written, and it throws
+/// if it is reached; a dynamic import may never run at all.
+fn may_be_missing(
+    entry: &FileImport,
+    format: NpmModuleFormat,
+    options: &ShakeOptions,
+    err: &NpmBundleError,
+) -> bool {
+    options.target.platform.is_island()
+        && (entry.optional
+            || (format == NpmModuleFormat::Cjs
+                && matches!(err, NpmBundleError::PackageNotFound { .. })))
 }
 
 /// Parse an npm ESM file (plain JS — no JSX/TS) into an swc module.
@@ -879,6 +1321,7 @@ fn esm_imports(module: &Module) -> FileImports {
                 entries.push(FileImport {
                     specifier: import.src.value.to_string(),
                     names,
+                    optional: false,
                 });
             }
             ModuleDecl::ExportNamed(named) => {
@@ -886,16 +1329,19 @@ fn esm_imports(module: &Module) -> FileImports {
                     entries.push(FileImport {
                         specifier: src.value.to_string(),
                         names: Vec::new(),
+                        optional: false,
                     });
                 }
             }
             ModuleDecl::ExportAll(all) => entries.push(FileImport {
                 specifier: all.src.value.to_string(),
                 names: Vec::new(),
+                optional: false,
             }),
             _ => {}
         }
     }
+    entries.extend(dynamic_imports(module));
     FileImports { entries }
 }
 
@@ -1134,6 +1580,8 @@ pub struct ShakenNpmBundle {
     pub artifacts: Vec<NpmArtifact>,
     /// True when the package could not be shaken and was taken whole.
     pub taken_whole: bool,
+    /// Stylesheets the bundled files import.
+    pub styles: Vec<PathBuf>,
 }
 
 /// What a bare specifier means to a **client** bundle when the host already
@@ -1175,13 +1623,34 @@ pub enum ExternalTarget {
 pub struct ShakeOptions {
     externals: BTreeMap<String, ExternalTarget>,
     defines: Defines,
+    target: BundleTarget,
 }
 
 impl ShakeOptions {
     /// Build an option set from an externals table and a define set.
     #[must_use]
     pub const fn new(externals: BTreeMap<String, ExternalTarget>, defines: Defines) -> Self {
-        Self { externals, defines }
+        Self {
+            externals,
+            defines,
+            target: BundleTarget {
+                platform: Platform::Server,
+                key_prefix: "npm:",
+            },
+        }
+    }
+
+    /// What these options bundle for.
+    #[must_use]
+    pub const fn target(&self) -> BundleTarget {
+        self.target
+    }
+
+    /// The same options for another target.
+    #[must_use]
+    pub const fn for_target(mut self, target: BundleTarget) -> Self {
+        self.target = target;
+        self
     }
 
     /// The externals table, for callers that need to emit matching host records.
@@ -1270,7 +1739,29 @@ pub fn bundle_npm_dependency_for_demand(
     options: &ShakeOptions,
 ) -> Result<ShakenNpmBundle, NpmBundleError> {
     check_entry_external(specifier, options)?;
-    let (entry_package, entry_path) = resolve_bare_entry(search_dir, specifier)?;
+    let (entry_package, entry_path) = resolve_bare_entry(search_dir, specifier, options.target)?;
+    if options.target.platform.is_island() && is_stylesheet(&entry_path) {
+        return Ok(ShakenNpmBundle {
+            specifier: specifier.to_string(),
+            package_name: entry_package.name,
+            package_version: entry_package.version,
+            bindings: demand
+                .iter()
+                .map(|name| {
+                    (
+                        name.clone(),
+                        ResolvedExport {
+                            record_key: EMPTY_RECORD_KEY.to_string(),
+                            export_name: name.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            artifacts: Vec::new(),
+            taken_whole: true,
+            styles: vec![entry_path],
+        });
+    }
 
     // A star demand cannot be narrowed, and an unshakeable package must not be.
     let shakeable = package_declares_no_side_effects(&entry_package)
@@ -1300,6 +1791,7 @@ pub fn bundle_npm_dependency_for_demand(
             bindings,
             artifacts: whole.artifacts,
             taken_whole: true,
+            styles: whole.styles,
         });
     }
 
@@ -1313,6 +1805,7 @@ pub fn bundle_npm_dependency_for_demand(
     // imports whole, because without intra-file DCE we cannot tell which import
     // the used export depends on.
     walk.close_over_imports()?;
+    let styles = std::mem::take(&mut walk.styles);
 
     Ok(ShakenNpmBundle {
         specifier: specifier.to_string(),
@@ -1321,6 +1814,7 @@ pub fn bundle_npm_dependency_for_demand(
         bindings,
         artifacts: walk.into_artifacts()?,
         taken_whole: false,
+        styles,
     })
 }
 
@@ -1347,6 +1841,8 @@ enum Edge {
     Host(String),
     /// A real file inside some package.
     File(ResolvedPackage, PathBuf),
+    /// A stylesheet; see [`FileEdge::Style`].
+    Style(PathBuf),
 }
 
 /// One file, read, classified and define-folded exactly once.
@@ -1377,6 +1873,68 @@ struct DemandWalk<'a> {
     prepared: HashMap<PathBuf, PreparedFile>,
     /// Export surfaces, cached for the same reason and on the same key.
     export_maps: HashMap<PathBuf, std::sync::Arc<ExportMap>>,
+    /// Stylesheets the live files import, in first-seen order.
+    styles: Vec<PathBuf>,
+    /// `Some` collects what is imported from a host module instead of checking
+    /// it; see [`host_uses`].
+    host_uses: Option<Vec<HostUse>>,
+}
+
+/// One import of a host module, from inside a package.
+#[derive(Debug, Clone)]
+pub struct HostUse {
+    pub specifier: String,
+    /// As [`FileImport::names`]: empty when the form names nothing.
+    pub names: Vec<String>,
+    /// The importing file, for the forms that name nothing.
+    pub source: std::sync::Arc<str>,
+}
+
+/// What the files behind `specifier` import from `hosts`, following a package
+/// the way its browser bundle would.
+///
+/// # Errors
+/// The resolution errors of [`bundle_npm_dependency_for_demand`].
+pub fn host_uses(
+    search_dir: &Path,
+    specifier: &str,
+    demand: &BTreeSet<String>,
+    hosts: &[&str],
+) -> Result<Vec<HostUse>, NpmBundleError> {
+    let externals = hosts
+        .iter()
+        .map(|host| {
+            (
+                (*host).to_string(),
+                ExternalTarget::Host {
+                    record_key: (*host).to_string(),
+                    provides: BTreeSet::new(),
+                },
+            )
+        })
+        .collect();
+    let options = ShakeOptions::new(externals, Defines::browser()).for_target(BundleTarget {
+        platform: Platform::Browser,
+        key_prefix: "npm:",
+    });
+    let (package, path) = resolve_bare_entry(search_dir, specifier, options.target)?;
+    if is_stylesheet(&path) {
+        return Ok(Vec::new());
+    }
+    let mut walk = DemandWalk::new(specifier, &options);
+    walk.host_uses = Some(Vec::new());
+    if package_declares_no_side_effects(&package) && !demand.contains(STAR_DEMAND) {
+        for name in demand {
+            // A name nothing exports is the bundler's error to report.
+            if walk.resolve(&package, &path, name, 0).is_err() {
+                walk.mark_live(&package, &path);
+            }
+        }
+    } else {
+        walk.mark_live(&package, &path);
+    }
+    walk.close_over_imports()?;
+    Ok(walk.host_uses.unwrap_or_default())
 }
 
 impl<'a> DemandWalk<'a> {
@@ -1389,6 +1947,8 @@ impl<'a> DemandWalk<'a> {
             resolving: BTreeSet::new(),
             prepared: HashMap::new(),
             export_maps: HashMap::new(),
+            styles: Vec::new(),
+            host_uses: None,
         }
     }
 
@@ -1463,10 +2023,11 @@ impl<'a> DemandWalk<'a> {
                 importer: path.to_path_buf(),
                 reason: reason.clone(),
             }),
-            None => {
-                let (dep_package, dep_path) = resolve_from_file(package, path, raw)?;
-                Ok(Edge::File(dep_package, dep_path))
-            }
+            None => Ok(match resolve_edge(package, path, raw)? {
+                FileEdge::File(dep_package, dep_path) => Edge::File(dep_package, dep_path),
+                FileEdge::Style(path) => Edge::Style(path),
+                FileEdge::Empty => Edge::Host(EMPTY_RECORD_KEY.to_string()),
+            }),
         }
     }
 
@@ -1536,6 +2097,10 @@ impl<'a> DemandWalk<'a> {
                         record_key: host_key,
                         export_name: imported,
                     }),
+                    Edge::Style(_) => Ok(ResolvedExport {
+                        record_key: EMPTY_RECORD_KEY.to_string(),
+                        export_name: imported,
+                    }),
                     Edge::File(next_package, next_path) => {
                         if imported == STAR_DEMAND {
                             // A namespace re-export needs the target whole.
@@ -1589,9 +2154,31 @@ impl<'a> DemandWalk<'a> {
 
             let prepared = self.prepare(&path)?;
             for entry in &prepared.imports.entries {
-                match self.edge(&package, &path, &entry.specifier)? {
-                    Edge::Host(_) => self.check_host_import(&path, entry)?,
+                if !follows(entry, self.options) {
+                    continue;
+                }
+                let edge = match self.edge(&package, &path, &entry.specifier) {
+                    Ok(edge) => edge,
+                    Err(err) if may_be_missing(entry, prepared.format, self.options, &err) => {
+                        continue
+                    }
+                    Err(err) => return Err(err),
+                };
+                match edge {
+                    Edge::Host(_) => match self.host_uses.as_mut() {
+                        Some(uses) => uses.push(HostUse {
+                            specifier: entry.specifier.clone(),
+                            names: entry.names.clone(),
+                            source: prepared.source.clone(),
+                        }),
+                        None => self.check_host_import(&path, entry)?,
+                    },
                     Edge::File(dep_package, dep_path) => self.mark_live(&dep_package, &dep_path),
+                    Edge::Style(style) => {
+                        if !self.styles.contains(&style) {
+                            self.styles.push(style);
+                        }
+                    }
                 }
             }
         }
@@ -1641,12 +2228,20 @@ impl<'a> DemandWalk<'a> {
 
             let mut resolve_map: BTreeMap<String, String> = BTreeMap::new();
             for entry in &prepared.imports.entries {
-                if resolve_map.contains_key(&entry.specifier) {
+                if resolve_map.contains_key(&entry.specifier) || !follows(entry, self.options) {
                     continue;
                 }
-                let resolved = match self.edge(package, path, &entry.specifier)? {
+                let edge = match self.edge(package, path, &entry.specifier) {
+                    Ok(edge) => edge,
+                    Err(err) if may_be_missing(entry, prepared.format, self.options, &err) => {
+                        continue
+                    }
+                    Err(err) => return Err(err),
+                };
+                let resolved = match edge {
                     Edge::Host(host_key) => host_key,
                     Edge::File(dep_package, dep_path) => record_key(&dep_package, &dep_path),
+                    Edge::Style(_) => EMPTY_RECORD_KEY.to_string(),
                 };
                 resolve_map.insert(entry.specifier.clone(), resolved);
             }
@@ -1905,10 +2500,45 @@ pub fn bundle_npm_dependency(
     options: &ShakeOptions,
 ) -> Result<NpmDependencyBundle, NpmBundleError> {
     check_entry_external(specifier, options)?;
-    let (entry_package, entry_path) = resolve_bare_entry(search_dir, specifier)?;
+    let (entry_package, entry_path) = resolve_bare_entry(search_dir, specifier, options.target)?;
+    bundle_from(specifier, entry_package, entry_path, options)
+}
+
+/// [`bundle_npm_dependency`] from a file named by its path inside `package`,
+/// whatever the package's `exports` map publishes. The first of `candidates`
+/// that exists is the entry.
+///
+/// # Errors
+/// As [`bundle_npm_dependency`].
+pub fn bundle_npm_file(
+    search_dir: &Path,
+    package: &str,
+    candidates: &[&str],
+    options: &ShakeOptions,
+) -> Result<NpmDependencyBundle, NpmBundleError> {
+    let (entry_package, _) = resolve_bare_entry(search_dir, package, options.target)?;
+    let entry = candidates
+        .iter()
+        .map(|file| entry_package.dir.join(file))
+        .find(|path| path.is_file())
+        .ok_or_else(|| NpmBundleError::FileNotFound {
+            specifier: package.to_string(),
+            importer: format!("<entry of '{package}'>"),
+            tried: entry_package.dir.join(candidates.first().unwrap_or(&"")),
+        })?;
+    bundle_from(package, entry_package, entry, options)
+}
+
+fn bundle_from(
+    specifier: &str,
+    entry_package: ResolvedPackage,
+    entry_path: PathBuf,
+    options: &ShakeOptions,
+) -> Result<NpmDependencyBundle, NpmBundleError> {
     let entry_key = record_key(&entry_package, &entry_path);
 
     let mut artifacts = Vec::new();
+    let mut styles: Vec<PathBuf> = Vec::new();
     let mut visited: HashSet<PathBuf> = HashSet::new();
     let mut queue: Vec<(ResolvedPackage, PathBuf)> = vec![(entry_package.clone(), entry_path)];
 
@@ -1945,10 +2575,11 @@ pub fn bundle_npm_dependency(
         // package's `import 'react'` from pulling a second React into a runtime
         // that cannot execute one.
         let mut resolve_map: BTreeMap<String, String> = BTreeMap::new();
-        for raw in collect_specifiers(&path, &source, format)? {
-            if resolve_map.contains_key(&raw) {
+        for entry in collect_imports(&path, &source, format)?.entries {
+            if resolve_map.contains_key(&entry.specifier) || !follows(&entry, options) {
                 continue;
             }
+            let raw = entry.specifier.clone();
             match options.externals.get(&raw) {
                 Some(ExternalTarget::Host { record_key, .. }) => {
                     resolve_map.insert(raw.clone(), record_key.clone());
@@ -1963,9 +2594,23 @@ pub fn bundle_npm_dependency(
                 }
                 None => {}
             }
-            let (dep_package, dep_path) = resolve_from_file(&package, &path, &raw)?;
-            resolve_map.insert(raw, record_key(&dep_package, &dep_path));
-            queue.push((dep_package, dep_path));
+            match resolve_edge(&package, &path, &raw) {
+                Ok(FileEdge::File(dep_package, dep_path)) => {
+                    resolve_map.insert(raw, record_key(&dep_package, &dep_path));
+                    queue.push((dep_package, dep_path));
+                }
+                Ok(FileEdge::Style(style)) => {
+                    resolve_map.insert(raw, EMPTY_RECORD_KEY.to_string());
+                    if !styles.contains(&style) {
+                        styles.push(style);
+                    }
+                }
+                Ok(FileEdge::Empty) => {
+                    resolve_map.insert(raw, EMPTY_RECORD_KEY.to_string());
+                }
+                Err(err) if may_be_missing(&entry, format, options, &err) => {}
+                Err(err) => return Err(err),
+            }
         }
 
         let resolve_map: HashMap<String, String> = resolve_map.into_iter().collect();
@@ -2008,6 +2653,7 @@ pub fn bundle_npm_dependency(
         package_version: entry_package.version,
         entry_key,
         artifacts,
+        styles,
     })
 }
 
@@ -2266,14 +2912,17 @@ mod tests {
             "./sub": { "default": "./sub.js" }
         });
         assert_eq!(
-            resolve_exports_subpath(&exports, ".").as_deref(),
+            resolve_exports_subpath(&exports, ".", &EXPORT_CONDITIONS).as_deref(),
             Some("./index.mjs")
         );
         assert_eq!(
-            resolve_exports_subpath(&exports, "./sub").as_deref(),
+            resolve_exports_subpath(&exports, "./sub", &EXPORT_CONDITIONS).as_deref(),
             Some("./sub.js")
         );
-        assert_eq!(resolve_exports_subpath(&exports, "./missing"), None);
+        assert_eq!(
+            resolve_exports_subpath(&exports, "./missing", &EXPORT_CONDITIONS),
+            None
+        );
     }
 
     #[test]
@@ -2283,16 +2932,19 @@ mod tests {
             ".": { "require": { "default": "./index.cjs" }, "import": { "types": "./index.d.ts", "default": "./index.js" } }
         });
         assert_eq!(
-            resolve_exports_subpath(&nested, ".").as_deref(),
+            resolve_exports_subpath(&nested, ".", &EXPORT_CONDITIONS).as_deref(),
             Some("./index.js")
         );
 
         let string_form = serde_json::json!("./only.js");
         assert_eq!(
-            resolve_exports_subpath(&string_form, ".").as_deref(),
+            resolve_exports_subpath(&string_form, ".", &EXPORT_CONDITIONS).as_deref(),
             Some("./only.js")
         );
-        assert_eq!(resolve_exports_subpath(&string_form, "./sub"), None);
+        assert_eq!(
+            resolve_exports_subpath(&string_form, "./sub", &EXPORT_CONDITIONS),
+            None
+        );
     }
 
     #[test]
@@ -2302,12 +2954,12 @@ mod tests {
             "./*": "./lib/*.js"
         });
         assert_eq!(
-            resolve_exports_subpath(&exports, "./feature/x").as_deref(),
+            resolve_exports_subpath(&exports, "./feature/x", &EXPORT_CONDITIONS).as_deref(),
             Some("./lib/feature/x.js"),
             "longest static prefix wins"
         );
         assert_eq!(
-            resolve_exports_subpath(&exports, "./other").as_deref(),
+            resolve_exports_subpath(&exports, "./other", &EXPORT_CONDITIONS).as_deref(),
             Some("./lib/other.js")
         );
     }

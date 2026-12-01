@@ -6,7 +6,7 @@ pub mod schema;
 mod route_auth;
 pub use route_auth::validate_route_auth;
 
-use crate::effects::{decide_tier_and_hydration, TieringInputs};
+use crate::effects::{decide_component_tier, TieringInputs};
 use crate::graph::ComponentGraph;
 use crate::types::{Component, ComponentId, OptimizationResult};
 use builder::{ComponentTierMetadata, ManifestBuilder};
@@ -61,17 +61,7 @@ pub fn build_render_manifest_v2(
         .iter()
         .map(|component| {
             let weight_bytes = component.weight.max(0.0).round() as u64;
-            let decision = decide_tier_and_hydration(
-                component.effect_profile,
-                component.is_interactive,
-                component.is_client_interactive,
-                component.state_escapes,
-                component.render_needs_request(),
-                component.imports_npm,
-                component.is_above_fold,
-                weight_bytes,
-                tiering_inputs_from_options(options),
-            );
+            let decision = decide_component_tier(component, tiering_inputs_from_options(options));
             tier_metadata.insert(
                 component.id,
                 ComponentTierMetadata {

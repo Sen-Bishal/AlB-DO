@@ -43,18 +43,22 @@
 
 use crate::bundler::defines::Defines;
 use crate::bundler::npm::{
-    bundle_npm_dependency_for_demand, is_bare_npm_specifier, ExternalTarget, NpmArtifact,
-    ShakeOptions, STAR_DEMAND,
+    bundle_npm_dependency_for_demand, is_bare_npm_specifier, BundleTarget, ExternalTarget,
+    NpmArtifact, Platform, ShakeOptions, REACT_KEY_PREFIX, STAR_DEMAND,
 };
+use crate::bundler::react_islands::{build_react_islands, ReactIsland};
+use crate::bundler::react_use::{is_react_specifier, react_modules, ModuleImports};
 use crate::runtime::engine::stable_source_hash;
 use crate::runtime::quickjs_engine::{
-    npm_record_linker_script, ClientNpmBinding, ClientNpmBindings,
+    npm_record_linker_script, ClientNpmBinding, ClientNpmBindings, ReactIslandSsr, ReactRecord,
 };
 use crate::runtime::react_host::{
     build_host_module_records_script, host_provides, HOST_MODULES, REFUSED_MODULES,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::OnceLock;
 use swc_common::{sync::Lrc, FileName, SourceMap};
 use swc_ecma_ast::{ImportSpecifier, Module, ModuleDecl, ModuleExportName, ModuleItem};
 use swc_ecma_parser::{Parser, StringInput, Syntax, TsSyntax};
@@ -99,7 +103,10 @@ pub fn client_shake_options() -> ShakeOptions {
             );
         }
     }
-    ShakeOptions::new(externals, Defines::browser())
+    ShakeOptions::new(externals, Defines::browser()).for_target(BundleTarget {
+        platform: Platform::Browser,
+        key_prefix: "npm:",
+    })
 }
 
 /// The option set every **server** bundle is built with.
@@ -123,6 +130,18 @@ pub fn client_shake_options() -> ShakeOptions {
 #[must_use]
 pub fn server_shake_options() -> ShakeOptions {
     ShakeOptions::new(host_externals(), Defines::browser())
+}
+
+/// [`server_shake_options`], taking each package's browser build.
+///
+/// For a package whose server build is Node's: `QuickJS` is not Node, and has no
+/// `util` or `http` to give it. Its browser build asks for nothing but the web.
+#[must_use]
+pub fn server_fallback_shake_options() -> ShakeOptions {
+    server_shake_options().for_target(BundleTarget {
+        platform: Platform::Browser,
+        key_prefix: "npm:",
+    })
 }
 
 /// The browser-side npm runtime: the shared record linker, the host modules, and
@@ -173,7 +192,7 @@ pub struct ClientIsland<'a> {
 }
 
 /// One emitted chunk: every artifact belonging to a single npm package.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientNpmChunk {
     /// The npm package the chunk carries.
     pub package: String,
@@ -192,7 +211,7 @@ impl ClientNpmChunk {
 }
 
 /// Why one island's npm import could not be resolved.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientNpmFailure {
     /// The island that asked.
     pub module_path: String,
@@ -203,13 +222,103 @@ pub struct ClientNpmFailure {
 }
 
 /// The whole build's client npm graph.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClientNpmGraph {
     chunks: Vec<ClientNpmChunk>,
     bindings: BTreeMap<String, ClientNpmBindings>,
     /// module path → the packages its bundles touched, in chunk order.
     packages: BTreeMap<String, BTreeSet<String>>,
     failures: Vec<ClientNpmFailure>,
+    /// Islands that run on the real React, by module path.
+    react: BTreeMap<String, ReactIsland>,
+    /// The records their server renders register, by key.
+    server_files: BTreeMap<String, String>,
+    #[serde(skip)]
+    server_records: OnceLock<BTreeMap<String, ReactRecord>>,
+}
+
+/// Filename of a stored [`ClientNpmGraph`] inside the build output.
+pub const ISLAND_GRAPH_FILENAME: &str = "client-islands.json";
+
+/// A build's island bundles, so a machine that serves the app needs no
+/// `node_modules`.
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredIslandGraph {
+    /// The ALBEDO that lowered it: the linker and the records are one contract.
+    version: String,
+    /// Of the sources it was built from.
+    fingerprint: u64,
+    /// Of the lockfile it was built against, when there was one.
+    lockfile: Option<u64>,
+    graph: ClientNpmGraph,
+}
+
+/// What decides whether a stored graph still describes an app: the source of
+/// every module the manifest names.
+fn island_fingerprint<'a>(
+    module_paths: impl Iterator<Item = &'a str>,
+    modules: &HashMap<String, String>,
+) -> u64 {
+    let paths: BTreeSet<&str> = module_paths.collect();
+    let mut text = String::new();
+    for path in paths {
+        text.push_str(path);
+        text.push('\u{0}');
+        text.push_str(modules.get(path).map(String::as_str).unwrap_or_default());
+        text.push('\u{0}');
+    }
+    stable_source_hash(&text)
+}
+
+fn lockfile_hash(project_root: &Path) -> Option<u64> {
+    [
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lock",
+    ]
+    .iter()
+    .find_map(|name| std::fs::read_to_string(project_root.join(name)).ok())
+    .map(|text| stable_source_hash(&text))
+}
+
+/// Write a build's island bundles beside the rest of its output.
+///
+/// # Errors
+/// If the file cannot be encoded or written.
+pub fn store_island_graph<'a>(
+    out_dir: &Path,
+    project_root: &Path,
+    module_paths: impl Iterator<Item = &'a str>,
+    modules: &HashMap<String, String>,
+    graph: &ClientNpmGraph,
+) -> std::io::Result<()> {
+    let stored = StoredIslandGraph {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        fingerprint: island_fingerprint(module_paths, modules),
+        lockfile: lockfile_hash(project_root),
+        graph: graph.clone(),
+    };
+    let json = serde_json::to_string(&stored).map_err(std::io::Error::other)?;
+    std::fs::write(out_dir.join(ISLAND_GRAPH_FILENAME), json)
+}
+
+/// The island bundles a build stored, if they are this app's: the same ALBEDO,
+/// the same sources and, where the lockfile is present, the same packages.
+#[must_use]
+pub fn load_island_graph<'a>(
+    out_dir: &Path,
+    project_root: &Path,
+    module_paths: impl Iterator<Item = &'a str>,
+    modules: &HashMap<String, String>,
+) -> Option<ClientNpmGraph> {
+    let raw = std::fs::read_to_string(out_dir.join(ISLAND_GRAPH_FILENAME)).ok()?;
+    let stored: StoredIslandGraph = serde_json::from_str(&raw).ok()?;
+    let same_packages = lockfile_hash(project_root).is_none_or(|now| stored.lockfile == Some(now));
+    (stored.version == env!("CARGO_PKG_VERSION")
+        && same_packages
+        && stored.fingerprint == island_fingerprint(module_paths, modules))
+    .then_some(stored.graph)
 }
 
 impl ClientNpmGraph {
@@ -257,6 +366,36 @@ impl ClientNpmGraph {
         &self.failures
     }
 
+    /// The island's React build, when it runs on React.
+    #[must_use]
+    pub fn react_island(&self, module_path: &str) -> Option<&ReactIsland> {
+        self.react.get(module_path)
+    }
+
+    /// What an engine needs to server-render a React island.
+    #[must_use]
+    pub fn react_ssr(&self, module_path: &str, component_id: u64) -> Option<ReactIslandSsr> {
+        let records = self.server_records.get_or_init(|| {
+            self.server_files
+                .iter()
+                .map(|(key, script)| (key.clone(), ReactRecord::new(key, script)))
+                .collect()
+        });
+        self.react.get(module_path)?.ssr(component_id, records)
+    }
+
+    /// Does any of these islands run on the small runtime?
+    #[must_use]
+    pub fn needs_small_runtime<'a>(&self, mut module_paths: impl Iterator<Item = &'a str>) -> bool {
+        module_paths.any(|path| !self.react.contains_key(path))
+    }
+
+    /// Did any of these islands' packages land in a small-runtime chunk?
+    #[must_use]
+    pub fn needs_npm_runtime<'a>(&self, mut module_paths: impl Iterator<Item = &'a str>) -> bool {
+        module_paths.any(|path| !self.react.contains_key(path) && self.packages.contains_key(path))
+    }
+
     /// `true` when no island imports npm at all — the common case today, and the
     /// signal to emit no runtime or chunk tags.
     #[must_use]
@@ -275,23 +414,118 @@ impl ClientNpmGraph {
 /// that error and already names the island.
 #[must_use]
 pub fn build_client_npm_graph(project_root: &Path, islands: &[ClientIsland<'_>]) -> ClientNpmGraph {
+    let per_island = islands
+        .iter()
+        .map(|island| {
+            (
+                island.module_path.to_string(),
+                scan_client_npm_demand(island.source),
+            )
+        })
+        .collect();
+    build_small_runtime_graph(project_root, per_island)
+}
+
+/// Build a whole app's islands: the ones that need React on React, the rest on
+/// the small runtime. `modules` is every module of the app, keyed the way its
+/// import specifiers resolve.
+///
+/// Nothing fails here either; see [`build_client_npm_graph`].
+#[must_use]
+pub fn build_island_graph(
+    project_root: &Path,
+    islands: &[ClientIsland<'_>],
+    modules: &HashMap<String, String>,
+) -> ClientNpmGraph {
+    let needs_react = react_modules(project_root, modules).needs_react;
+
+    let mut on_react: BTreeSet<String> = BTreeSet::new();
+    let mut per_island: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
+    for island in islands {
+        // What the island's bundle carries, not only what its own file imports:
+        // relative modules are inlined into it.
+        let reach = reach_of(island, modules);
+        if reach
+            .modules
+            .iter()
+            .any(|module| needs_react.contains(module))
+        {
+            on_react.insert(island.module_path.to_string());
+        } else {
+            per_island.insert(island.module_path.to_string(), reach.npm);
+        }
+    }
+
+    let mut graph = build_small_runtime_graph(project_root, per_island);
+    let built = build_react_islands(project_root, &on_react, modules);
+    graph.chunks.extend(built.chunks);
+    graph.failures.extend(built.failures);
+    graph.server_files = built.server_files;
+    for (module_path, island) in built.islands {
+        graph
+            .packages
+            .insert(module_path.clone(), island.chunks().clone());
+        graph.react.insert(module_path, island);
+    }
+    graph
+}
+
+struct IslandReach {
+    modules: BTreeSet<String>,
+    npm: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn reach_of(island: &ClientIsland<'_>, modules: &HashMap<String, String>) -> IslandReach {
+    let mut reach = IslandReach {
+        modules: BTreeSet::new(),
+        npm: BTreeMap::new(),
+    };
+    let mut queue = vec![island.module_path.to_string()];
+    while let Some(key) = queue.pop() {
+        if !reach.modules.insert(key.clone()) {
+            continue;
+        }
+        let source = if key == island.module_path {
+            island.source
+        } else {
+            modules.get(&key).map(String::as_str).unwrap_or_default()
+        };
+        let imports = ModuleImports::read(&key, source);
+        for specifier in &imports.relative {
+            if let Some(target) =
+                crate::runtime::quickjs_engine::resolve_relative_module(&key, specifier, modules)
+            {
+                queue.push(target);
+            }
+        }
+        for (specifier, names) in imports.npm {
+            if !is_react_specifier(&specifier) {
+                reach.npm.entry(specifier).or_default().extend(names);
+            }
+        }
+    }
+    reach
+}
+
+fn build_small_runtime_graph(
+    project_root: &Path,
+    per_island: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+) -> ClientNpmGraph {
     let options = client_shake_options();
 
     // Pass 1 — the union demand per specifier, across every island.
+    let per_island: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = per_island
+        .into_iter()
+        .filter(|(_, scanned)| !scanned.is_empty())
+        .collect();
     let mut demand: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut per_island: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
-    for island in islands {
-        let scanned = scan_client_npm_demand(island.source);
-        if scanned.is_empty() {
-            continue;
-        }
-        for (specifier, names) in &scanned {
+    for scanned in per_island.values() {
+        for (specifier, names) in scanned {
             demand
                 .entry(specifier.clone())
                 .or_default()
                 .extend(names.iter().cloned());
         }
-        per_island.insert(island.module_path.to_string(), scanned);
     }
 
     // Pass 2 — shake each specifier once, against the unioned demand.
@@ -299,6 +533,7 @@ pub fn build_client_npm_graph(project_root: &Path, islands: &[ClientIsland<'_>])
     let mut resolved: BTreeMap<String, BundledSpecifier> = BTreeMap::new();
     let mut artifacts_by_package: BTreeMap<String, Vec<NpmArtifact>> = BTreeMap::new();
     let mut emitted_keys: BTreeSet<String> = BTreeSet::new();
+    let mut styles_by_package: BTreeMap<String, Vec<std::path::PathBuf>> = BTreeMap::new();
 
     for (specifier, names) in &demand {
         match bundle_npm_dependency_for_demand(project_root, specifier, names, &options) {
@@ -314,6 +549,17 @@ pub fn build_client_npm_graph(project_root: &Path, islands: &[ClientIsland<'_>])
                             .entry(package)
                             .or_default()
                             .push(artifact.clone());
+                    }
+                }
+                if !bundle.styles.is_empty() {
+                    packages.insert(bundle.package_name.clone());
+                    let sheet = styles_by_package
+                        .entry(bundle.package_name.clone())
+                        .or_default();
+                    for style in bundle.styles {
+                        if !sheet.contains(&style) {
+                            sheet.push(style);
+                        }
                     }
                 }
                 resolved.insert(
@@ -349,6 +595,24 @@ pub fn build_client_npm_graph(project_root: &Path, islands: &[ClientIsland<'_>])
         }
         let url = format!(
             "{CLIENT_NPM_CHUNK_PREFIX}{slug}.{hash:016x}.js",
+            slug = slugify_package(&package),
+            hash = stable_source_hash(&script)
+        );
+        graph.chunks.push(ClientNpmChunk {
+            package,
+            url,
+            script,
+        });
+    }
+
+    for (package, styles) in styles_by_package {
+        let script: String = styles
+            .iter()
+            .filter_map(|path| std::fs::read_to_string(path).ok())
+            .map(|css| css + "\n")
+            .collect();
+        let url = format!(
+            "{CLIENT_NPM_CHUNK_PREFIX}{slug}.{hash:016x}.css",
             slug = slugify_package(&package),
             hash = stable_source_hash(&script)
         );
@@ -401,8 +665,11 @@ struct BundledSpecifier {
 /// This, not the demanding specifier, is what decides a chunk: an artifact
 /// belongs to whoever published it, so a shared dependency is emitted once for
 /// the whole build.
-fn owning_package(record_key: &str, fallback: &str) -> String {
-    let Some(rest) = record_key.strip_prefix("npm:") else {
+pub(crate) fn owning_package(record_key: &str, fallback: &str) -> String {
+    let Some(rest) = record_key
+        .strip_prefix(REACT_KEY_PREFIX)
+        .or_else(|| record_key.strip_prefix("npm:"))
+    else {
         // An alias artifact is keyed by the bare specifier, not a record key.
         return fallback.to_string();
     };
@@ -420,7 +687,7 @@ fn owning_package(record_key: &str, fallback: &str) -> String {
 }
 
 /// A package name as a filesystem/URL-safe slug: `@scope/pkg` → `scope__pkg`.
-fn slugify_package(package: &str) -> String {
+pub(crate) fn slugify_package(package: &str) -> String {
     package
         .chars()
         .map(|c| {

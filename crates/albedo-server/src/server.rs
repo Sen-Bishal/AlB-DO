@@ -2073,6 +2073,15 @@ impl AlbedoServerBuilder {
             }
         }
 
+        // Which islands run on React decides how the plan below renders them.
+        let npm_root = self
+            .reactive_project
+            .as_deref()
+            .map(|project| project.project().root().to_path_buf());
+        if let Some(runtime) = renderer.as_mut() {
+            runtime.prepare_islands(npm_root.as_deref());
+        }
+
         // RSC · Tier-B server rendering. The default `registry` is a stub that
         // returns empty markup, so async server components (and every legit
         // Tier-B island) render nothing on `albedo serve`. When both a renderer
@@ -2137,6 +2146,7 @@ impl AlbedoServerBuilder {
             // crash, not a slow path.
             let warmup: Vec<crate::engine_pool::WarmupComponent> = plan
                 .values()
+                .filter(|entry_plan| entry_plan.react.is_none())
                 .map(|entry_plan| crate::engine_pool::WarmupComponent {
                     modules: entry_plan.modules.clone(),
                     entry: entry_plan.entry.clone(),
@@ -2284,10 +2294,6 @@ impl AlbedoServerBuilder {
             // directory whose `node_modules` the build resolved against; a
             // project with no compiled source has no npm to bundle and passes
             // `None`, which is the pre-Phase-2 refusal.
-            let npm_root = self
-                .reactive_project
-                .as_deref()
-                .map(|project| project.project().root().to_path_buf());
             let hydration_blocks = renderer
                 .as_mut()
                 .map(|runtime| runtime.build_hydration_blocks(&claimed, npm_root.as_deref()))
@@ -2823,6 +2829,12 @@ impl BootReport {
         // Phrased as absence, because that is what happened. "failed to render"
         // reads like a degraded page; the component is simply not on it.
         out.extend(self.island_ssr_failures.iter().map(|failure| {
+            if failure.drawn_in_browser {
+                return format!(
+                    "ISLAND · {} did not server-render, so it appears once its script runs. {}",
+                    failure.module_path, failure.error
+                );
+            }
             format!(
                 "ISLAND · {} is MISSING from every page that renders it. {}",
                 failure.module_path, failure.error
@@ -8299,6 +8311,7 @@ mod tests {
             island_ssr_failures: vec![crate::renderer_runtime::IslandRenderFailure {
                 module_path: "src/components/DialogDemo.tsx".to_string(),
                 error: "`DialogTrigger` must be used within `Dialog`".to_string(),
+                drawn_in_browser: false,
             }],
             ..BootReport::default()
         };

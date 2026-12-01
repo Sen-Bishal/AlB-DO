@@ -57,6 +57,9 @@ pub enum TieringReason {
     /// component correctly, so the component is served from a tier that reaches
     /// `QuickJS`. It ships no client JS for this reason alone.
     NpmDependency,
+    /// The component's module needs the real React
+    /// ([`crate::bundler::react_use`]), which runs in a browser.
+    ReactDependency,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -317,6 +320,38 @@ pub const fn decide_tier_and_hydration(
         hydration_mode: inputs.tier_b_mode,
         reason: TieringReason::WeightBasedPromotion,
     }
+}
+
+/// [`decide_tier_and_hydration`], for a component that may need the real React.
+///
+/// React decides first. It holds the component's state and runs its effects, so
+/// no other rule's answer keeps it alive; and it is the browser's, so it wakes
+/// when the page is idle rather than on a first click React could not handle.
+/// An async component is the exception: it awaits on the server, and a browser
+/// cannot run it at all.
+#[must_use]
+pub fn decide_component_tier(
+    component: &crate::types::Component,
+    inputs: TieringInputs,
+) -> TieringDecision {
+    if component.needs_react && !component.effect_profile.asynchronous {
+        return TieringDecision {
+            tier: Tier::C,
+            hydration_mode: HydrationMode::OnIdle,
+            reason: TieringReason::ReactDependency,
+        };
+    }
+    decide_tier_and_hydration(
+        component.effect_profile,
+        component.is_interactive,
+        component.is_client_interactive,
+        component.state_escapes,
+        component.render_needs_request(),
+        component.imports_npm,
+        component.is_above_fold,
+        component.weight.max(0.0).round() as u64,
+        inputs,
+    )
 }
 
 #[cfg(test)]

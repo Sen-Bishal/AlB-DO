@@ -81,6 +81,10 @@ swc_ecma_ast                   = { version = "0.118" }
 swc_ecma_codegen               = { version = "0.155" }
 swc_ecma_parser                = { version = "0.149" }
 swc_ecma_transforms_base       = { version = "0.145" }
+swc_ecma_transforms_module     = { version = "=0.190.0" }
+# Deep recursion on a thread that may have a small stack. Already in the tree
+# (swc's parser uses it).
+stacker = "0.1.22"
 swc_ecma_transforms_react      = { version = "0.191" }
 swc_ecma_transforms_typescript = { version = "0.198" }
 swc_ecma_visit                 = { version = "0.104" }
@@ -334,6 +338,8 @@ swc_ecma_ast.workspace                   = true
 swc_ecma_codegen.workspace               = true
 swc_ecma_parser.workspace                = true
 swc_ecma_transforms_base.workspace       = true
+swc_ecma_transforms_module.workspace     = true
+stacker = { workspace = true }
 swc_ecma_transforms_react.workspace      = true
 swc_ecma_transforms_typescript.workspace = true
 swc_ecma_visit.workspace                 = true

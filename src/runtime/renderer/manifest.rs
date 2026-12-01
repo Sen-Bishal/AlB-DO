@@ -222,6 +222,11 @@ impl<E: RuntimeEngine> ServerRenderer<E> {
             .load_precompiled_module(key, script, source_hash)
     }
 
+    /// The engine this renderer renders on.
+    pub const fn engine_mut(&mut self) -> &mut E {
+        &mut self.engine
+    }
+
     pub const fn module_registry(&self) -> &ModuleRegistry {
         &self.module_registry
     }

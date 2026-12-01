@@ -7,6 +7,8 @@ pub mod npm;
 pub mod npm_prebuilt;
 pub mod plan;
 pub mod precompiled;
+pub mod react_islands;
+pub mod react_use;
 pub mod rewrite;
 pub mod static_slice;
 pub mod vendor;

@@ -143,6 +143,7 @@ mod tests {
                 script: "globalThis.__albedo_define_record('x', function(){});".to_string(),
                 source_hash: 42,
             }],
+            styles: Vec::new(),
         }
     }
 

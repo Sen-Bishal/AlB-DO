@@ -108,6 +108,10 @@ pub struct Component {
     /// handlers and be granted `Card`'s reads.
     #[serde(default)]
     pub load_only_dependencies: Vec<ComponentId>,
+    /// The component's module needs the real React
+    /// ([`crate::bundler::react_use`]), so its code runs in a browser.
+    #[serde(default)]
+    pub needs_react: bool,
 }
 
 impl Component {
@@ -133,6 +137,7 @@ impl Component {
             is_module_only: false,
             same_file_children: Vec::new(),
             load_only_dependencies: Vec::new(),
+            needs_react: false,
         }
     }
 

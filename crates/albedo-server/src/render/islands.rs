@@ -39,8 +39,8 @@
 
 use crate::render::tier_b::{RequestContext, TierBRenderRegistry};
 use crate::renderer_runtime::{
-    is_serve_wireable, mark_island_html, reactive_install_script, IslandRender, RequestIsland,
-    RouteHydration,
+    is_serve_wireable, mark_island_html, react_island_html, reactive_install_script, IslandRender,
+    RequestIsland, RouteHydration,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::Value;
@@ -218,6 +218,26 @@ async fn render_island(
                 .await
                 .map_err(|err| err.to_string())?;
             Ok((mark_island_html(&html, *component_id, Some(&props)), None))
+        }
+        IslandRender::React {
+            plan_key,
+            component_id,
+        } => {
+            // A render that throws is left to the browser, which has these
+            // props; the boot render would show another request's.
+            let html = match registry.call(plan_key, &props, &HashMap::new()).await {
+                Ok(html) => html,
+                Err(reason) => {
+                    error!(
+                        target: "albedo.render",
+                        island = %plan_key,
+                        error = %reason,
+                        "React island failed to server-render; the browser draws it"
+                    );
+                    String::new()
+                }
+            };
+            Ok((react_island_html(&html, *component_id, Some(&props)), None))
         }
     }
 }

@@ -139,6 +139,7 @@ impl ProjectScanner {
         let mut ids: Vec<ComponentId> = Vec::with_capacity(components.len());
         let mut name_count: HashMap<String, usize> = HashMap::new();
 
+        let needs_react = modules_needing_react(&components);
         for parsed in &components {
             let mut component = Component::new(ComponentId::new(0), parsed.name.clone());
 
@@ -160,6 +161,8 @@ impl ProjectScanner {
             component.effect_profile = parsed.effect_profile;
             component.source_hash = parsed.source_hash;
             component.is_module_only = parsed.is_module_only;
+            component.needs_react =
+                !parsed.is_module_only && needs_react.contains(&parsed.file_path);
 
             let id = compiler.add_component(component);
             component_map.insert(parsed.name.clone(), id);
@@ -232,6 +235,14 @@ impl ProjectScanner {
                     continue;
                 }
                 if name_count.get(&binding.local).copied() != Some(1) {
+                    continue;
+                }
+                // `import * as Page from "some-package"` in a project that has a
+                // `Page` of its own names the package.
+                if crate::bundler::npm::package_is_installed(
+                    Path::new(&parsed.file_path),
+                    &binding.source,
+                ) {
                     continue;
                 }
                 if let Some(&to_id) = component_map.get(&binding.local) {
@@ -609,6 +620,31 @@ fn resolve_import_to_file<V>(
     import_candidates(&normalize_specifier(importer_dir.join(source)))
         .into_iter()
         .find(|candidate| files.contains_key(candidate))
+}
+
+/// The files whose components run on the real React.
+///
+/// Reads the sources again, which is cheap beside parsing them; a component
+/// that came from no file (tests, in-memory callers) is simply not among them.
+fn modules_needing_react(components: &[ParsedComponent]) -> std::collections::BTreeSet<String> {
+    let mut sources: HashMap<String, String> = HashMap::new();
+    for parsed in components {
+        if sources.contains_key(&parsed.file_path) {
+            continue;
+        }
+        if let Ok(source) = crate::markdown::read_module_source(Path::new(&parsed.file_path)) {
+            sources.insert(parsed.file_path.clone(), source);
+        }
+    }
+    // Packages resolve upward from here, which reaches the app's node_modules.
+    let Some(root) = sources
+        .keys()
+        .min()
+        .and_then(|file| Path::new(file).parent().map(Path::to_path_buf))
+    else {
+        return std::collections::BTreeSet::new();
+    };
+    crate::bundler::react_use::react_modules(&root, &sources).needs_react
 }
 
 #[cfg(test)]

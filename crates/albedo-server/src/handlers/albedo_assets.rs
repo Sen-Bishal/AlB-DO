@@ -73,6 +73,7 @@ pub const EMBEDDED_ASSET_PATHS: &[&str] = &[
     "/_albedo/wt-bootstrap.js",
     "/_albedo/phosphor.js",
     dom_render_compiler::bundler::client_npm::CLIENT_NPM_RUNTIME_URL,
+    dom_render_compiler::bundler::react_islands::REACT_RUNTIME_URL,
 ];
 
 /// Resolve `path` to one of the in-binary bakabox client assets.
@@ -88,6 +89,7 @@ fn resolve_albedo_asset(path: &str) -> Option<&'static str> {
     static WT_BOOTSTRAP: OnceLock<String> = OnceLock::new();
     static PHOSPHOR: OnceLock<String> = OnceLock::new();
     static NPM_RUNTIME: OnceLock<String> = OnceLock::new();
+    static REACT_RUNTIME: OnceLock<String> = OnceLock::new();
     match path {
         "/_albedo/runtime.js" => Some(minified(&RUNTIME, RUNTIME_JS)),
         "/_albedo/bincode.js" => Some(minified(&BINCODE, BINCODE_JS)),
@@ -99,6 +101,15 @@ fn resolve_albedo_asset(path: &str) -> Option<&'static str> {
         dom_render_compiler::bundler::client_npm::CLIENT_NPM_RUNTIME_URL => {
             Some(minified(&NPM_RUNTIME, npm_runtime_js()))
         }
+        dom_render_compiler::bundler::react_islands::REACT_RUNTIME_URL => Some(
+            REACT_RUNTIME
+                .get_or_init(|| {
+                    dom_render_compiler::bundler::minify::minify_script(
+                        &dom_render_compiler::bundler::react_islands::build_react_runtime_script(),
+                    )
+                })
+                .as_str(),
+        ),
         _ => None,
     }
 }
@@ -138,12 +149,17 @@ pub fn dispatch_client_npm_chunk(
     path: &str,
 ) -> Option<Response<Body>> {
     let chunk = graph.chunk_by_url(path)?;
+    let content_type = if std::path::Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext == "css")
+    {
+        "text/css; charset=utf-8"
+    } else {
+        "text/javascript; charset=utf-8"
+    };
     let response = Response::builder()
         .status(StatusCode::OK)
-        .header(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/javascript; charset=utf-8"),
-        )
+        .header(header::CONTENT_TYPE, HeaderValue::from_static(content_type))
         .header(
             header::CACHE_CONTROL,
             HeaderValue::from_static("public, max-age=31536000, immutable"),
