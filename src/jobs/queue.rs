@@ -442,6 +442,35 @@ pub async fn complete(db: &dyn DataSubstrate, id: &str, now_ms: i64) -> Result<(
     .map_err(|err| QueueError::Substrate(err.to_string()))
 }
 
+/// [`complete`] inside the transaction that carries the run's effects, so the
+/// work and the record of it cannot come apart.
+///
+/// `false` when this run no longer owns the row — its lease lapsed and another
+/// run took it or finished it. The caller must roll back.
+///
+/// # Errors
+/// [`QueueError::Substrate`] if the write is refused.
+pub async fn complete_in_transaction(
+    tx: &dyn Transaction,
+    job: &ClaimedJob,
+    now_ms: i64,
+) -> Result<bool> {
+    tx.execute(
+        &format!(
+            "UPDATE {JOBS} SET state = 'done', lease_until = NULL, last_error = NULL, \
+             updated_at = ? WHERE id = ? AND state = 'claimed' AND attempts = ?"
+        ),
+        &[
+            SqlValue::Integer(now_ms),
+            SqlValue::Text(job.id.clone()),
+            SqlValue::Integer(i64::from(job.attempts)),
+        ],
+    )
+    .await
+    .map(|affected| affected > 0)
+    .map_err(|err| QueueError::Substrate(err.to_string()))
+}
+
 /// Replace a row's `args` with `{}`.
 ///
 /// For a row whose argument should not outlive its purpose: a sent email's

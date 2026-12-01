@@ -726,7 +726,7 @@ impl ChannelTickets {
     /// The entry says nothing an absent one would not.
     fn forget_if_current(&self, channel: &str) {
         self.0.remove_if(channel, |_, state| {
-            state.outstanding == 0 && state.contains == Some(state.issued)
+            !state.interrupted && state.outstanding == 0 && state.contains == Some(state.issued)
         });
     }
 }
@@ -771,12 +771,20 @@ impl PublishTicket {
     /// The value is now the previous one plus this write.
     pub fn finish_splice(mut self) {
         let number = self.number;
-        self.finish(|state| state.contains = Some(number));
+        self.finish(|state| {
+            // A later ticket can be abandoned while this splice is rendered.
+            // Its commit is absent from our bytes, so retain its repair marker.
+            state.contains = (!state.interrupted).then_some(number);
+        });
     }
 
     /// The value is now what the database held after `mark`.
     pub fn finish_read(mut self, mark: ChannelMark) {
         self.finish(|state| {
+            // Only the interruptions known before this read were repaired.
+            if state.abandoned == mark.0.abandoned {
+                state.interrupted = false;
+            }
             // Nothing else was staged, unpublished or dropped from before the
             // read until now, so the read saw every ticket issued.
             let alone = mark.0.outstanding == 1 && state.outstanding == 0;
@@ -786,11 +794,24 @@ impl PublishTicket {
         });
     }
 
+    /// The write was refused while its transaction still held the writer lock:
+    /// nothing committed, so nothing needs repairing.
+    pub fn refuse(mut self) {
+        self.finished = true;
+        if let Some(mut state) = self.tickets.0.get_mut(&self.channel) {
+            state.outstanding = state.outstanding.saturating_sub(1);
+            // The writer lock kept anyone from taking a later ticket.
+            if state.issued == self.number {
+                state.issued = state.issued.wrapping_sub(1);
+            }
+        }
+        self.tickets.forget_if_current(&self.channel);
+    }
+
     fn finish(&mut self, record: impl FnOnce(&mut ChannelState)) {
         self.finished = true;
         if let Some(mut state) = self.tickets.0.get_mut(&self.channel) {
             state.outstanding = state.outstanding.saturating_sub(1);
-            state.interrupted = false;
             record(&mut state);
         }
         self.tickets.forget_if_current(&self.channel);
@@ -907,15 +928,31 @@ impl BroadcastRegistry {
     /// Record what a cold fill left resident. If a write was staged or dropped
     /// around the read, the next publisher re-reads rather than trust it.
     pub fn finish_fill(&self, channel: &str, mark: ChannelMark) {
-        let now = self.tickets.state(channel);
-        let quiet = mark.0.outstanding == 0 && now == mark.0;
         if let Some(mut state) = self.tickets.0.get_mut(channel) {
+            let quiet = mark.0.outstanding == 0 && *state == mark.0;
             state.contains = quiet.then_some(state.issued);
             if quiet {
                 state.interrupted = false;
             }
         }
         self.tickets.forget_if_current(channel);
+    }
+
+    /// Forget an interruption on a channel nobody holds a value for: the next
+    /// reader's fill reads the database. Call it holding the channel's turn, so
+    /// no fill is part way through.
+    pub fn forget_interruption(&self, channel: &str) {
+        if self.topics.get(channel).is_none() {
+            self.tickets
+                .0
+                .remove_if(channel, |_, state| state.outstanding == 0);
+        }
+    }
+
+    /// Was `channel`'s last publication cut off and not yet made good?
+    #[must_use]
+    pub fn is_interrupted(&self, channel: &str) -> bool {
+        self.tickets.state(channel).interrupted
     }
 
     /// Channels whose last publication was cut off, with no write now in flight

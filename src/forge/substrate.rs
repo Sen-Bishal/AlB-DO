@@ -49,6 +49,17 @@ pub trait DataSubstrate: Send + Sync {
     /// serve path makes to pre-resolve a component's `data_deps`.
     async fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Rows>;
 
+    /// [`query`](DataSubstrate::query), seeing every transaction committed
+    /// before the call.
+    ///
+    /// A shared connection with another statement still open answers from that
+    /// statement's snapshot, which may be older. A value that will be published
+    /// as current must not come from one (T-0118). A backend whose `query` can
+    /// do that overrides this.
+    async fn query_fresh(&self, sql: &str, params: &[SqlValue]) -> Result<Rows> {
+        self.query(sql, params).await
+    }
+
     /// Run a single-statement write (`INSERT`/`UPDATE`/`DELETE`), returning
     /// rows affected. For a write that must be atomic with a preceding read
     /// or another write, use [`begin`](DataSubstrate::begin) instead.

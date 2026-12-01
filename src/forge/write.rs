@@ -953,7 +953,16 @@ pub async fn apply_writes(
     let tx = substrate.begin().await?;
     let pending = stage_writes(tx.as_ref(), broadcast, &slots, writes, principal).await?;
     tx.commit().await?;
-    pending.publish(substrate, broadcast, projector).await
+    // The rows are durable. A caller told "failed" here would run them again,
+    // and a retried job would append its row twice (T-0118).
+    let fan_out = pending.fan_out;
+    if let Err(error) = pending.publish(substrate, broadcast, projector).await {
+        tracing::warn!(%error, "FORGE write committed but live publication failed");
+        if let Err(error) = repair_interrupted(substrate, broadcast, schema, projector).await {
+            tracing::warn!(%error, "interrupted live publication not repaired yet");
+        }
+    }
+    Ok(fan_out)
 }
 
 /// T-0118 · re-read and re-send every live channel whose last publication was
@@ -968,34 +977,49 @@ pub async fn repair_interrupted(
     schema: &ForgeSchema,
     projector: Option<&dyn RowProjector>,
 ) -> Result<()> {
-    let mut touched = Vec::new();
     for channel in broadcast.interrupted_channels() {
-        // Nobody holds a value for it: the next reader's fill reads the database.
-        if broadcast.get(&channel).is_none() {
-            continue;
+        repair_channel(substrate, broadcast, schema, projector, &channel).await?;
+    }
+    Ok(())
+}
+
+/// [`repair_interrupted`] for one channel, whether or not a write is in flight.
+///
+/// # Errors
+/// Returns a substrate error if the re-read fails; the channel stays marked.
+pub async fn repair_channel(
+    substrate: &dyn DataSubstrate,
+    broadcast: &BroadcastRegistry,
+    schema: &ForgeSchema,
+    projector: Option<&dyn RowProjector>,
+    channel: &str,
+) -> Result<()> {
+    if broadcast.get(channel).is_none() {
+        let _turn = broadcast.publish_turn(channel).await;
+        broadcast.forget_interruption(channel);
+        return Ok(());
+    }
+    let (slot, partition) = match schema.slot_for_topic(channel) {
+        Some(slot) => (slot, None),
+        None => {
+            let Some((slot, key)) = crate::runtime::topics::split_partition_topic(channel)
+                .and_then(|(collection, key)| Some((schema.slot_for_topic(collection)?, key)))
+            else {
+                return Ok(());
+            };
+            (slot, Some(key.to_string()))
         }
-        let (slot, partition) = match schema.slot_for_topic(&channel) {
-            Some(slot) => (slot, None),
-            None => match crate::runtime::topics::split_partition_topic(&channel) {
-                Some((collection, key)) => match schema.slot_for_topic(collection) {
-                    Some(slot) => (slot, Some(key.to_string())),
-                    None => continue,
-                },
-                None => continue,
-            },
-        };
-        let ticket = broadcast.publish_ticket(&channel);
-        touched.push(Touched {
+    };
+    let ticket = broadcast.publish_ticket(channel);
+    PendingWrites {
+        touched: vec![Touched {
             slot,
             partition,
-            channel,
+            channel: channel.to_string(),
             appended: Vec::new(),
             mutated: true,
             ticket,
-        });
-    }
-    PendingWrites {
-        touched,
+        }],
         fan_out: FanOut::default(),
     }
     .publish(substrate, broadcast, projector)
@@ -1062,8 +1086,26 @@ async fn stage_writes<'a>(
     // An `Append` knows its partition from its own record; `Update`/`Delete`
     // have to read it out of the row before they change it, so this cannot be
     // fully resolved before the transaction opens.
-    let mut touched: Vec<Touched<'_>> = Vec::new();
+    let mut touched: Vec<Touched<'a>> = Vec::new();
+    match stage_into(tx, broadcast, slots, writes, principal, &mut touched).await {
+        Ok(fan_out) => Ok(PendingWrites { touched, fan_out }),
+        Err(error) => {
+            for refused in touched {
+                refused.ticket.refuse();
+            }
+            Err(error)
+        }
+    }
+}
 
+async fn stage_into<'a>(
+    tx: &dyn Transaction,
+    broadcast: &BroadcastRegistry,
+    slots: &[&'a ForgeCollection],
+    writes: &[ForgeWrite],
+    principal: Option<&PrincipalId>,
+    touched: &mut Vec<Touched<'a>>,
+) -> Result<FanOut> {
     for write in writes {
         // The slot is borrowed from the schema, resolved in `touched` above —
         // the collection name and key column reach SQL from here, never from the
@@ -1129,7 +1171,7 @@ async fn stage_writes<'a>(
         };
         let resolved = resolved?;
         for partition in &resolved {
-            note_touched(broadcast, &mut touched, slot, partition.clone())?;
+            note_touched(broadcast, touched, slot, partition.clone())?;
         }
 
         // The channel(s) this write just resolved onto. An append records the row
@@ -1168,8 +1210,8 @@ async fn stage_writes<'a>(
             let persisted = persisted.filter(|_| !record.contains_key(&slot.key_column));
             for channel in &channels {
                 match &persisted {
-                    Some(record) => record_outcome(&mut touched, channel, Some(record.clone())),
-                    None => record_outcome(&mut touched, channel, None),
+                    Some(record) => record_outcome(touched, channel, Some(record.clone())),
+                    None => record_outcome(touched, channel, None),
                 }
             }
         } else {
@@ -1190,7 +1232,7 @@ async fn stage_writes<'a>(
                 forgotten?;
             }
             for channel in &channels {
-                record_outcome(&mut touched, channel, None);
+                record_outcome(touched, channel, None);
             }
         }
     }
@@ -1207,7 +1249,7 @@ async fn stage_writes<'a>(
         }),
     };
 
-    Ok(PendingWrites { touched, fan_out })
+    Ok(fan_out)
 }
 
 impl PendingWrites<'_> {

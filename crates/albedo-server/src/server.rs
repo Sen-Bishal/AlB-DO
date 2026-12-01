@@ -242,6 +242,13 @@ pub struct UploadRuntime {
 }
 
 impl LiveRuntime {
+    #[cfg(test)]
+    pub(crate) fn for_publication_review(schema: dom_render_compiler::forge::ForgeSchema) -> Self {
+        let mut live = Self::new();
+        live.forge_schema = Arc::new(schema);
+        live
+    }
+
     /// Fresh, empty singletons for a first boot. `run()` fills the substrate;
     /// `build()` installs the projector. The schema is app-static, so it is
     /// resolved here, once, and never swapped by a reload.
@@ -434,6 +441,24 @@ impl LiveRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(projector);
     }
 
+    /// T-0118 · re-read every live channel whose publication was cut off.
+    async fn repair_interrupted(&self) {
+        let Some(db) = self.forge_substrate.get() else {
+            return;
+        };
+        let projector = self.projector();
+        if let Err(err) = dom_render_compiler::forge::write::repair_interrupted(
+            db.as_ref(),
+            self.broadcast.as_ref(),
+            self.forge_schema.as_ref(),
+            projector.as_deref(),
+        )
+        .await
+        {
+            warn!(error = %err, "interrupted live publication not repaired yet");
+        }
+    }
+
     /// PRISM · materialise one partition into the registry if it is not already
     /// there, and report whether the topic ended up live.
     ///
@@ -449,7 +474,31 @@ impl LiveRuntime {
     ///   Logged with the topic named; the topic stays unregistered and the route degrades to no
     ///   live data.
     async fn warm_partition(&self, partition: &ResolvedPartition) -> bool {
+        // T-0118 · a channel whose publication was cut off is not a warm hit: its
+        // value may be missing a committed row.
         if self.broadcast.touch(&partition.topic) {
+            if !self.broadcast.is_interrupted(&partition.topic) {
+                return true;
+            }
+            let Some(db) = self.forge_substrate.get() else {
+                return false;
+            };
+            let projector = self.projector();
+            let repaired = dom_render_compiler::forge::write::repair_channel(
+                db.as_ref(),
+                self.broadcast.as_ref(),
+                self.forge_schema.as_ref(),
+                projector.as_deref(),
+                &partition.topic,
+            )
+            .await;
+            if let Err(err) = repaired {
+                warn!(target: "albedo.prism", topic = %partition.topic, error = %err,
+                    "interrupted partition could not be re-read");
+                // Better no live data on this page than a stale room.
+                self.broadcast.drop_if_idle(&partition.topic);
+                return false;
+            }
             return true;
         }
 
@@ -659,7 +708,7 @@ impl ActionHandler for CompiledProjectActionAdapter {
 }
 
 /// Repairs interrupted live views when dropped, unless disarmed.
-struct RepairOnDrop(Option<LiveRuntime>);
+pub(crate) struct RepairOnDrop(pub(crate) Option<LiveRuntime>);
 
 impl Drop for RepairOnDrop {
     fn drop(&mut self) {
@@ -667,22 +716,7 @@ impl Drop for RepairOnDrop {
         else {
             return;
         };
-        runtime.spawn(async move {
-            let Some(db) = live.forge_substrate.get() else {
-                return;
-            };
-            let projector = live.projector();
-            if let Err(err) = dom_render_compiler::forge::write::repair_interrupted(
-                db.as_ref(),
-                live.broadcast.as_ref(),
-                live.forge_schema.as_ref(),
-                projector.as_deref(),
-            )
-            .await
-            {
-                tracing::warn!(error = %err, "interrupted live publication not repaired yet");
-            }
-        });
+        runtime.spawn(async move { live.repair_interrupted().await });
     }
 }
 
@@ -752,9 +786,11 @@ impl CompiledProjectActionAdapter {
                 .await
                 .map_err(|e| error(e.to_string()))?;
         }
-        // Declared before `pending`, so it drops after it: the repair must find
-        // the abandoned tickets already marked.
-        let mut repair = RepairOnDrop(None);
+        // T-0118 · if this request is cancelled or its publication fails once the
+        // rows may be durable, the live views are repaired without it. Declared
+        // before `pending`, so it drops after it: the repair must find the
+        // abandoned tickets already marked.
+        let mut repair = RepairOnDrop(Some(self.live.clone()));
         let pending = dom_render_compiler::forge::write::apply_writes_in_transaction(
             tx.as_ref(),
             self.live.broadcast.as_ref(),
@@ -763,7 +799,11 @@ impl CompiledProjectActionAdapter {
             ctx.principal.as_ref(),
         )
         .await
-        .map_err(|e| error(e.to_string()))?;
+        .map_err(|e| {
+            // Refused before anything committed.
+            repair.0 = None;
+            error(e.to_string())
+        })?;
         for job in &jobs_to_write {
             dom_render_compiler::jobs::queue::enqueue_in_transaction(tx.as_ref(), job)
                 .await
@@ -775,9 +815,6 @@ impl CompiledProjectActionAdapter {
                 .await
                 .map_err(|e| error(e.to_string()))?;
         }
-        // T-0118 · from here the rows may be durable. If this request is cancelled
-        // or its publication fails, the live views are repaired without it.
-        repair.0 = Some(self.live.clone());
         tx.commit().await.map_err(|e| error(e.to_string()))?;
         if !queued.is_empty() {
             if let Some(jobs) = self.live.jobs() {
@@ -8845,5 +8882,272 @@ mod workflow_identity_tests {
             payload: Vec::new(),
         };
         assert!(!workflow_identity(7, None, &click).resumable);
+    }
+}
+
+#[cfg(all(test, feature = "forge"))]
+mod publication_partition_review_tests {
+    use super::LiveRuntime;
+    use dom_render_compiler::forge::skeleton::{bootstrap_schema, materialize_slot, EditRule};
+    use dom_render_compiler::forge::write::apply_writes_in_transaction;
+    use dom_render_compiler::forge::{
+        apply_writes, DataSubstrate, ForgeCollection, ForgeSchema, ForgeWrite, LibSqlSubstrate,
+        Result, Rows, SqlValue, Transaction,
+    };
+    use dom_render_compiler::runtime::ResolvedPartition;
+    use serde_json::{json, Value};
+    use std::future::Future;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    struct PausedRead {
+        db: LibSqlSubstrate,
+        pause_next: AtomicBool,
+        entered: Notify,
+        release: Notify,
+    }
+    #[async_trait::async_trait]
+    impl DataSubstrate for PausedRead {
+        async fn migrate(&self, ddl: &str) -> Result<()> {
+            self.db.migrate(ddl).await
+        }
+        async fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Rows> {
+            let result = self.db.query(sql, params).await?;
+            if self.pause_next.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(result)
+        }
+        async fn execute(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
+            self.db.execute(sql, params).await
+        }
+        async fn begin(&self) -> Result<Box<dyn Transaction>> {
+            self.db.begin().await
+        }
+    }
+    async fn fixture() -> (Arc<LiveRuntime>, Arc<PausedRead>, ResolvedPartition) {
+        let db = LibSqlSubstrate::open_ephemeral().await.expect("database");
+        let collection = ForgeCollection::new("messages", "messages",
+            "SELECT id, room, body FROM messages WHERE room = ?1 ORDER BY id", "id",
+            vec!["CREATE TABLE messages (id INTEGER PRIMARY KEY, room TEXT NOT NULL, body TEXT NOT NULL)".into()].into_boxed_slice(), Vec::new().into_boxed_slice())
+            .with_partition_by(Some("room".into())).with_edit(EditRule::Anyone);
+        let schema = ForgeSchema::build(vec![collection]).expect("schema");
+        bootstrap_schema(&db, &schema).await.expect("bootstrap");
+        let db = Arc::new(PausedRead {
+            db,
+            pause_next: AtomicBool::new(false),
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        let live = LiveRuntime::for_publication_review(schema);
+        let substrate: Arc<dyn DataSubstrate> = db.clone();
+        assert!(live.forge_substrate.set(substrate).is_ok());
+        let partition = ResolvedPartition {
+            binding: "messages".into(),
+            topic: "messages:a".into(),
+            collection: "messages".into(),
+            key: "a".into(),
+        };
+        (Arc::new(live), db, partition)
+    }
+    fn append(room: &str, body: &str) -> ForgeWrite {
+        ForgeWrite::Append {
+            collection: "messages".into(),
+            record: json!({"room": room, "body": body})
+                .as_object()
+                .expect("object")
+                .clone(),
+        }
+    }
+    async fn assert_current(
+        live: &LiveRuntime,
+        db: &dyn DataSubstrate,
+        partition: &ResolvedPartition,
+    ) {
+        let fresh = materialize_slot(
+            db,
+            live.forge_schema
+                .slot_for_topic("messages")
+                .expect("collection"),
+            Some(&partition.key),
+        )
+        .await
+        .expect("fresh read");
+        let live = live
+            .broadcast
+            .get(&partition.topic)
+            .expect("warm topic")
+            .current_value();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&live).expect("live JSON"),
+            serde_json::from_slice::<Value>(&fresh).expect("fresh JSON"),
+            "a warmed partition must equal a fresh query"
+        );
+    }
+    #[tokio::test]
+    async fn interrupted_warm_partition_reads_through_its_stale_cache() {
+        let (live, db, partition) = fixture().await;
+        assert!(live.warm_partition(&partition).await);
+        let tx = db.begin().await.expect("transaction");
+        let pending = apply_writes_in_transaction(
+            tx.as_ref(),
+            &live.broadcast,
+            &live.forge_schema,
+            &[append("a", "committed without publication")],
+            None,
+        )
+        .await
+        .expect("stage");
+        tx.commit().await.expect("commit");
+        drop(pending);
+        assert_eq!(
+            live.broadcast.interrupted_channels(),
+            vec![partition.topic.clone()]
+        );
+        assert!(live.warm_partition(&partition).await);
+        assert_current(&live, db.as_ref(), &partition).await;
+    }
+    #[tokio::test]
+    async fn interrupted_warm_read_with_an_outstanding_writer_includes_prior_commit() {
+        let (live, db, partition) = fixture().await;
+        assert!(live.warm_partition(&partition).await);
+        let tx = db.begin().await.expect("first transaction");
+        let abandoned = apply_writes_in_transaction(
+            tx.as_ref(),
+            &live.broadcast,
+            &live.forge_schema,
+            &[append("a", "already committed")],
+            None,
+        )
+        .await
+        .expect("first stage");
+        tx.commit().await.expect("first commit");
+        drop(abandoned);
+        let tx = db.begin().await.expect("second transaction");
+        let staged = apply_writes_in_transaction(
+            tx.as_ref(),
+            &live.broadcast,
+            &live.forge_schema,
+            &[append("a", "not committed")],
+            None,
+        )
+        .await
+        .expect("second stage");
+        assert!(live.broadcast.is_interrupted(&partition.topic));
+        assert!(live.broadcast.interrupted_channels().is_empty());
+        let warmed = tokio::time::timeout(Duration::from_secs(5), live.warm_partition(&partition))
+            .await
+            .expect("warm read must not wait on an uncommitted writer");
+        let observed = live
+            .broadcast
+            .get(&partition.topic)
+            .expect("topic")
+            .current_value();
+        tx.rollback().await.expect("rollback second writer");
+        drop(staged);
+        assert!(
+            warmed,
+            "the committed view is readable while a writer is staged"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&observed).expect("observed JSON"),
+            json!([{"id":1,"room":"a","body":"already committed"}]),
+            "an outstanding writer must not turn an interrupted cache into a warm hit"
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_warm_read_does_not_report_success_when_repair_query_fails() {
+        let (live, db, partition) = fixture().await;
+        assert!(live.warm_partition(&partition).await);
+        let tx = db.begin().await.expect("transaction");
+        let abandoned = apply_writes_in_transaction(
+            tx.as_ref(),
+            &live.broadcast,
+            &live.forge_schema,
+            &[append("a", "already committed")],
+            None,
+        )
+        .await
+        .expect("stage");
+        tx.commit().await.expect("commit");
+        drop(abandoned);
+        db.execute("DROP TABLE messages", &[])
+            .await
+            .expect("inject read failure");
+        let warmed = live.warm_partition(&partition).await;
+        assert!(live.broadcast.is_interrupted(&partition.topic));
+        assert!(
+            !warmed,
+            "a failed repair must not certify stale cached bytes as a warm hit"
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_fill_serializes_registration_with_publication_and_survives_eviction() {
+        let (live, db, partition) = fixture().await;
+        db.pause_next.store(true, Ordering::SeqCst);
+        let reader = {
+            let live = live.clone();
+            let partition = partition.clone();
+            tokio::spawn(async move { live.warm_partition(&partition).await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), db.entered.notified())
+            .await
+            .expect("cold fill captured its old snapshot");
+        let tx = db.begin().await.expect("transaction");
+        let pending = apply_writes_in_transaction(
+            tx.as_ref(),
+            &live.broadcast,
+            &live.forge_schema,
+            &[append("a", "committed during cold fill")],
+            None,
+        )
+        .await
+        .expect("stage");
+        tx.commit().await.expect("commit");
+        let publication = pending.publish(db.as_ref(), &live.broadcast, None);
+        tokio::pin!(publication);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                publication.as_mut().poll(cx).is_pending()
+            ))
+            .await,
+            "the cold reader must retain the channel turn until registration"
+        );
+        assert_eq!(live.broadcast.enforce_byte_budget(0), 0);
+        assert!(live.broadcast.get(&partition.topic).is_none());
+        // A held room-a turn must not stall publication in another room.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            apply_writes(
+                db.as_ref(),
+                &live.broadcast,
+                &live.forge_schema,
+                &[append("b", "independent room")],
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("independent channel deadline")
+        .expect("independent publication");
+        db.release.notify_one();
+        assert!(tokio::time::timeout(Duration::from_secs(5), reader)
+            .await
+            .expect("fill deadline")
+            .expect("fill task"));
+        tokio::time::timeout(Duration::from_secs(5), publication)
+            .await
+            .expect("queued publication deadline")
+            .expect("publication");
+        assert_current(&live, db.as_ref(), &partition).await;
+        assert!(live.broadcast.enforce_byte_budget(0) >= 1);
+        assert!(live.broadcast.get(&partition.topic).is_none());
+        assert!(live.warm_partition(&partition).await);
+        assert_current(&live, db.as_ref(), &partition).await;
     }
 }

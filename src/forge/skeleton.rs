@@ -696,7 +696,9 @@ pub async fn materialize_slot(
             )))
         }
     };
-    let rows = substrate.query(collection.query.as_str(), &params).await?;
+    let rows = substrate
+        .query_fresh(collection.query.as_str(), &params)
+        .await?;
     Ok(serde_json::to_vec(&rows_to_json(&rows, &collection.fields))
         .unwrap_or_else(|_| b"[]".to_vec()))
 }

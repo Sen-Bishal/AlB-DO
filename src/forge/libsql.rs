@@ -69,6 +69,9 @@ struct Connections {
     /// Reads only. WAL readers never block the writer, never block each other,
     /// and never take the write lock.
     reader: Option<Connection>,
+    /// Reads that must see the latest commit, one at a time: no other statement
+    /// is ever open on this connection, so each read starts a new snapshot.
+    fresh: Option<Mutex<Connection>>,
     /// The one writer. Every write and transaction holds this mutex for its
     /// duration, which is what makes "one writer at a time" true *before*
     /// SQLite has to enforce it.
@@ -94,6 +97,7 @@ impl Connections {
         // Writer first: it is the one a transaction may still hold a clone of.
         drop(self.writer.take());
         drop(self.reader.take());
+        drop(self.fresh.take());
         // The database outlives its connections, so it goes after them.
         drop(self.db.take());
 
@@ -175,10 +179,12 @@ impl LibSqlSubstrate {
             .map_err(|e| SubstrateError::Backend(e.to_string()))?;
 
         let reader = connect(&db).await?;
+        let fresh = connect(&db).await?;
 
         Ok(Self {
             conns: Connections {
                 reader: Some(reader),
+                fresh: Some(Mutex::new(fresh)),
                 writer: Some(Arc::new(Mutex::new(writer))),
                 db: Some(db),
             },
@@ -539,6 +545,16 @@ impl DataSubstrate for LibSqlSubstrate {
         run_query(self.reader(), sql, params).await
     }
 
+    async fn query_fresh(&self, sql: &str, params: &[SqlValue]) -> Result<Rows> {
+        let fresh = self.conns.fresh.as_ref().ok_or_else(|| {
+            SubstrateError::Backend("fresh reader is unavailable after teardown".to_string())
+        })?;
+        // Declared before the statement, so a cancelled read closes its
+        // statement before the next one can start.
+        let conn = fresh.lock().await;
+        run_query(&conn, sql, params).await
+    }
+
     /// Writes queue on the in-process mutex rather than on SQLite's busy
     /// handler — microseconds and fair, instead of milliseconds of backoff.
     async fn execute(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
@@ -695,6 +711,77 @@ mod tests {
         assert_eq!(
             after.rows[0].get(0),
             Some(&SqlValue::Text("kept".to_owned()))
+        );
+    }
+    #[tokio::test]
+    async fn publication_reread_while_an_older_reader_statement_is_open_stays_current() {
+        use crate::forge::skeleton::{
+            bootstrap_schema, hydrate_topics, materialize_slot, EditRule,
+        };
+        use crate::forge::{apply_writes, ForgeCollection, ForgeSchema, ForgeWrite};
+        use crate::runtime::BroadcastRegistry;
+        use serde_json::json;
+
+        let db = LibSqlSubstrate::open_ephemeral().await.unwrap();
+        let collection = ForgeCollection::new(
+            "items",
+            "items",
+            "SELECT id, name FROM items ORDER BY id",
+            "id",
+            Box::new(["CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)".into()]),
+            Box::new([]),
+        )
+        .with_edit(EditRule::Anyone);
+        let schema = ForgeSchema::build(vec![collection]).unwrap();
+        bootstrap_schema(&db, &schema).await.unwrap();
+        let registry = BroadcastRegistry::new();
+        hydrate_topics(&db, &registry, &schema).await.unwrap();
+        let append = |name: &str| ForgeWrite::Append {
+            collection: "items".into(),
+            record: json!({"name": name}).as_object().unwrap().clone(),
+        };
+        apply_writes(
+            &db,
+            &registry,
+            &schema,
+            &[append("one"), append("two")],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Leave a SELECT active on the shared reader while the writer commits.
+        // Another statement on that connection must not certify this old snapshot
+        // as containing the new commit.
+        let mut older = db
+            .reader()
+            .query("SELECT id, name FROM items ORDER BY id", ())
+            .await
+            .unwrap();
+        assert!(older.next().await.unwrap().is_some());
+        let update = ForgeWrite::Update {
+            collection: "items".into(),
+            key: json!(1),
+            fields: json!({"name": "updated"}).as_object().unwrap().clone(),
+        };
+        apply_writes(&db, &registry, &schema, &[update], None, None)
+            .await
+            .unwrap();
+        drop(older);
+
+        // A later clean append must not perpetuate an old value that the earlier
+        // publisher incorrectly marked current.
+        apply_writes(&db, &registry, &schema, &[append("tail")], None, None)
+            .await
+            .unwrap();
+        let expected = materialize_slot(&db, schema.slot_for_topic("items").unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            registry.get("items").unwrap().current_value(),
+            expected,
+            "an overlapping SELECT must not make publication reuse a stale snapshot"
         );
     }
 }

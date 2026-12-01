@@ -736,31 +736,18 @@ impl JobRunner {
             }
         };
 
-        // 🔑 Applied BEFORE the row is marked done, and a failure here fails the
-        // job. The alternative — complete first, then write — would record a run
-        // as successful whose whole purpose was a write that did not land, and
-        // the retry that should have happened never would.
+        // 🔑 The effects and the row's completion are one commit. Apart, a run cut
+        // off between them was retried and wrote its rows again (T-0118).
         if let Err(message) = self.apply_effects(row, effects, now_ms).await {
             self.record_failure(row, now_ms, &message).await;
-            return;
-        }
-
-        if let Err(err) = queue::complete(self.db.as_ref(), &row.id, now_ms).await {
-            // The body ran and its writes landed. Failing to record that is bad
-            // — the lease expires and it runs again — so it is loud.
-            tracing::error!(
-                job = %row.name, id = %row.id, error = %err,
-                "a job ran but its completion could not be recorded; it will run again when \
-                 its lease expires"
-            );
         }
     }
 
     /// Apply what a body recorded: durable writes, then new queue rows.
     ///
-    /// Writes first, and in one `apply_writes` call: a body that appends a row
-    /// and enqueues a job to process it must not have the job queued before the
-    /// row exists, or the job runs against data that is not there yet.
+    /// All of it, with the row's completion, in one transaction: either the run
+    /// happened and is recorded, or it did not and will be tried again. A job
+    /// queued here cannot run before the rows it was queued for exist.
     async fn apply_effects(
         &self,
         row: &ClaimedJob,
@@ -769,10 +756,6 @@ impl JobRunner {
     ) -> Result<(), String> {
         use dom_render_compiler::forge::ForgeWrite;
         use dom_render_compiler::runtime::bridge::HandlerEffect;
-
-        if effects.is_empty() {
-            return Ok(());
-        }
 
         let mut writes: Vec<ForgeWrite> = Vec::new();
         let mut enqueues: Vec<dom_render_compiler::jobs::EnqueueIntent> = Vec::new();
@@ -818,43 +801,85 @@ impl JobRunner {
             }
         }
 
-        if !writes.is_empty() {
-            // AUTH · the principal this run is FOR. An identity-partitioned
-            // collection derives the row's owner from exactly this, so an
-            // anonymous scheduled run is refused the write the same way an
-            // anonymous request is. There is no system identity to fall back to.
-            let principal = match row.principal.as_deref() {
-                None => None,
-                Some(raw) => Some(
-                    dom_render_compiler::auth::PrincipalId::parse(raw)
-                        .map_err(|err| format!("the row's principal is unusable: {err}"))?,
-                ),
-            };
-            let projector = self.live.projector();
-            dom_render_compiler::forge::apply_writes(
-                self.db.as_ref(),
-                self.live.broadcast.as_ref(),
-                self.live.forge_schema.as_ref(),
-                &writes,
-                projector.as_deref(),
-                principal.as_ref(),
-            )
-            .await
-            .map_err(|err| format!("FORGE write failed: {err}"))?;
-        }
-
+        // AUTH · the principal this run is FOR. An identity-partitioned collection
+        // derives the row's owner from exactly this, so an anonymous scheduled run
+        // is refused the write the same way an anonymous request is. There is no
+        // system identity to fall back to.
+        let principal = match row.principal.as_deref() {
+            Some(raw) if !writes.is_empty() => Some(
+                dom_render_compiler::auth::PrincipalId::parse(raw)
+                    .map_err(|err| format!("the row's principal is unusable: {err}"))?,
+            ),
+            _ => None,
+        };
+        let mut queued = Vec::with_capacity(enqueues.len());
         for intent in enqueues {
             // 🔑 The identity rule, in one line: work enqueued by a run inherits
             // that run's principal. A job enqueued by alice's fan-out run stays
             // alice's; an anonymous run's work stays anonymous. Nothing widens.
-            write_enqueue(
+            queued.push(
+                prepare_enqueue(
+                    self.db.as_ref(),
+                    &self.handle,
+                    &intent,
+                    row.principal.clone(),
+                    now_ms,
+                )
+                .await?,
+            );
+        }
+
+        // Declared first, so it drops last — see `complete_action`.
+        let mut repair = crate::server::RepairOnDrop(Some(self.live.clone()));
+        let tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|err| format!("FORGE write failed: {err}"))?;
+        let pending = dom_render_compiler::forge::write::apply_writes_in_transaction(
+            tx.as_ref(),
+            self.live.broadcast.as_ref(),
+            self.live.forge_schema.as_ref(),
+            &writes,
+            principal.as_ref(),
+        )
+        .await
+        .map_err(|err| {
+            repair.0 = None;
+            format!("FORGE write failed: {err}")
+        })?;
+        for request in &queued {
+            queue::enqueue_in_transaction(tx.as_ref(), request)
+                .await
+                .map_err(|err| format!("enqueue('{}') failed: {err}", request.name))?;
+        }
+        let owned = queue::complete_in_transaction(tx.as_ref(), row, now_ms)
+            .await
+            .map_err(|err| format!("the run could not be recorded: {err}"))?;
+        if !owned {
+            // Not a failure to record: the row belongs to another run now.
+            let _ = tx.rollback().await;
+            tracing::warn!(job = %row.name, id = %row.id,
+                "a job outlived its lease and another run took it; this run's effects were dropped");
+            return Ok(());
+        }
+        tx.commit()
+            .await
+            .map_err(|err| format!("FORGE write failed: {err}"))?;
+
+        // Durable. Nothing below may fail the run.
+        let projector = self.live.projector();
+        match pending
+            .publish(
                 self.db.as_ref(),
-                &self.handle,
-                &intent,
-                row.principal.clone(),
-                now_ms,
+                self.live.broadcast.as_ref(),
+                projector.as_deref(),
             )
-            .await?;
+            .await
+        {
+            Ok(_) => repair.0 = None,
+            Err(err) => tracing::warn!(job = %row.name, id = %row.id, error = %err,
+                "job committed but live publication failed"),
         }
         Ok(())
     }
@@ -1036,5 +1061,259 @@ impl JobRunner {
                 Duration::from_millis(u64::try_from(delta).unwrap_or(0)).min(MAX_SLEEP)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod publication_review {
+    use super::*;
+    use dom_render_compiler::forge::{
+        ForgeCollection, ForgeSchema, LibSqlSubstrate, Rows, SqlValue, SubstrateError, Transaction,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FailFirstPublicationRead {
+        inner: LibSqlSubstrate,
+        fail: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl DataSubstrate for FailFirstPublicationRead {
+        async fn migrate(&self, ddl: &str) -> dom_render_compiler::forge::Result<()> {
+            self.inner.migrate(ddl).await
+        }
+
+        async fn query(
+            &self,
+            sql: &str,
+            params: &[SqlValue],
+        ) -> dom_render_compiler::forge::Result<Rows> {
+            if sql.contains("ORDER BY name") && self.fail.swap(false, Ordering::SeqCst) {
+                return Err(SubstrateError::Backend("publication read failed".into()));
+            }
+            self.inner.query(sql, params).await
+        }
+
+        async fn execute(
+            &self,
+            sql: &str,
+            params: &[SqlValue],
+        ) -> dom_render_compiler::forge::Result<u64> {
+            self.inner.execute(sql, params).await
+        }
+
+        async fn begin(&self) -> dom_render_compiler::forge::Result<Box<dyn Transaction>> {
+            self.inner.begin().await
+        }
+    }
+
+    /// A post-commit query failure must not make the queue replay a durable append.
+    #[tokio::test]
+    async fn a_job_publication_failure_does_not_repeat_its_committed_append() {
+        use dom_render_compiler::forge::skeleton::{bootstrap_schema, EditRule};
+        use dom_render_compiler::jobs::declare::JobDecl;
+
+        let db = Arc::new(FailFirstPublicationRead {
+            inner: LibSqlSubstrate::open_ephemeral().await.unwrap(),
+            fail: AtomicBool::new(false),
+        });
+        let schema = ForgeSchema::build(vec![ForgeCollection::new(
+            "publication_items",
+            "publication_items",
+            "SELECT id, name FROM publication_items ORDER BY name",
+            "id",
+            Box::new([
+                "CREATE TABLE publication_items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"
+                    .to_string(),
+            ]),
+            Box::new([]),
+        )
+        .with_edit(EditRule::Anyone)])
+        .unwrap();
+        bootstrap_schema(db.as_ref(), &schema).await.unwrap();
+        for ddl in queue::ddl() {
+            db.migrate(&ddl).await.unwrap();
+        }
+        let live = crate::server::LiveRuntime::for_publication_review(schema);
+        let entry = "jobs.ts".to_string();
+        let plan = JobsPlan::new(
+            entry.clone(),
+            JobsDecl {
+                entry: entry.clone(),
+                jobs: vec![JobDecl {
+                    name: "writer".into(),
+                    schedule: None,
+                    schedule_source: None,
+                    fan_out: None,
+                    max_attempts: 2,
+                    timeout: Duration::from_secs(5),
+                }],
+            },
+            vec![(
+                entry,
+                r#"import { job, append } from "albedo/jobs";
+                   export const writer = job({ retries: 1 }, () => {
+                     append("publication_items", { name: "once" });
+                   });"#
+                    .into(),
+            )],
+            Arc::new(QuickJsEnginePool::with_size(1)),
+            Arc::new(std::sync::OnceLock::new()),
+        );
+        let (mut runner, _) = JobRunner::new(Some(plan), db.clone(), live, 0);
+        queue::enqueue(
+            db.as_ref(),
+            &Enqueue {
+                id: "one-job".into(),
+                name: "writer".into(),
+                args: "{}".into(),
+                principal: None,
+                run_at_ms: 0,
+                max_attempts: 2,
+                fanout: false,
+            },
+        )
+        .await
+        .unwrap();
+        let first = queue::claim_due(db.as_ref(), 0, DEFAULT_LEASE_MS)
+            .await
+            .unwrap()
+            .unwrap();
+        db.fail.store(true, Ordering::SeqCst);
+        runner.execute(&first, 0).await;
+        assert!(
+            !db.fail.load(Ordering::SeqCst),
+            "the post-commit read was faulted"
+        );
+        let persisted = db
+            .query("SELECT id FROM publication_items", &[])
+            .await
+            .unwrap();
+        assert_eq!(persisted.rows.len(), 1, "the first append committed");
+
+        // Advance beyond both retry backoff and the claim lease, without sleeping.
+        if let Some(retry) = queue::claim_due(db.as_ref(), 1_000_000, DEFAULT_LEASE_MS)
+            .await
+            .unwrap()
+        {
+            runner.execute(&retry, 1_000_000).await;
+        }
+        let persisted = db
+            .query("SELECT id FROM publication_items", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            persisted.rows.len(),
+            1,
+            "a publication failure must not replay the committed job append"
+        );
+    }
+    #[tokio::test]
+    async fn cancelling_job_publication_does_not_repeat_its_committed_append() {
+        use dom_render_compiler::forge::skeleton::{bootstrap_schema, EditRule};
+        use dom_render_compiler::jobs::declare::JobDecl;
+
+        let db = Arc::new(FailFirstPublicationRead {
+            inner: LibSqlSubstrate::open_ephemeral().await.unwrap(),
+            fail: AtomicBool::new(false),
+        });
+        let schema = ForgeSchema::build(vec![ForgeCollection::new(
+            "publication_items",
+            "publication_items",
+            "SELECT id, name FROM publication_items ORDER BY name",
+            "id",
+            Box::new([
+                "CREATE TABLE publication_items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"
+                    .to_string(),
+            ]),
+            Box::new([]),
+        )
+        .with_edit(EditRule::Anyone)])
+        .unwrap();
+        bootstrap_schema(db.as_ref(), &schema).await.unwrap();
+        for ddl in queue::ddl() {
+            db.migrate(&ddl).await.unwrap();
+        }
+        let live = crate::server::LiveRuntime::for_publication_review(schema);
+        let entry = "jobs.ts".to_string();
+        let plan = JobsPlan::new(
+            entry.clone(),
+            JobsDecl {
+                entry: entry.clone(),
+                jobs: vec![JobDecl {
+                    name: "writer".into(),
+                    schedule: None,
+                    schedule_source: None,
+                    fan_out: None,
+                    max_attempts: 2,
+                    timeout: Duration::from_secs(5),
+                }],
+            },
+            vec![(
+                entry,
+                r#"import { job, append } from "albedo/jobs";
+                   export const writer = job({ retries: 1 }, () => {
+                     append("publication_items", { name: "once" });
+                   });"#
+                    .into(),
+            )],
+            Arc::new(QuickJsEnginePool::with_size(1)),
+            Arc::new(std::sync::OnceLock::new()),
+        );
+        let broadcast = live.broadcast.clone();
+        let (mut runner, _) = JobRunner::new(Some(plan), db.clone(), live, 0);
+        queue::enqueue(
+            db.as_ref(),
+            &Enqueue {
+                id: "one-job".into(),
+                name: "writer".into(),
+                args: "{}".into(),
+                principal: None,
+                run_at_ms: 0,
+                max_attempts: 2,
+                fanout: false,
+            },
+        )
+        .await
+        .unwrap();
+        let first = queue::claim_due(db.as_ref(), 0, DEFAULT_LEASE_MS)
+            .await
+            .unwrap()
+            .unwrap();
+        let turn = broadcast.publish_turn("publication_items").await;
+        {
+            let attempt = runner.execute(&first, 0);
+            tokio::pin!(attempt);
+            tokio::select! {
+                _ = async {
+                    loop {
+                        let rows = db.query("SELECT id FROM publication_items", &[]).await.unwrap();
+                        if rows.rows.len() == 1 { break; }
+                        tokio::task::yield_now().await;
+                    }
+                } => {},
+                _ = &mut attempt => panic!("job escaped its blocked publication"),
+                _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("job did not commit"),
+            }
+            // Dropping this future cancels publication after its durable append.
+        }
+        drop(turn);
+        // The append and the completion committed together, so there is nothing
+        // left to reclaim; if there were, running it must still add no row.
+        if let Some(retry) = queue::claim_due(db.as_ref(), 1_000_000, DEFAULT_LEASE_MS)
+            .await
+            .unwrap()
+        {
+            runner.execute(&retry, 1_000_000).await;
+        }
+        let persisted = db
+            .query("SELECT id FROM publication_items", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            persisted.rows.len(),
+            1,
+            "publication cancellation must not replay a committed job append"
+        );
     }
 }
