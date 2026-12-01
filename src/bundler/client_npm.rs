@@ -42,15 +42,16 @@
 //! `NODE_ENV` fork so only one arm of each is reachable.
 
 use crate::bundler::defines::Defines;
+use crate::bundler::island_link::{joined, link_packages, Output, Record};
 use crate::bundler::npm::{
-    bundle_npm_dependency_for_demand, is_bare_npm_specifier, BundleTarget, ExternalTarget,
-    NpmArtifact, Platform, ShakeOptions, REACT_KEY_PREFIX, STAR_DEMAND,
+    is_bare_npm_specifier, BundleTarget, ExternalTarget, Platform, ShakeOptions, STAR_DEMAND,
 };
 use crate::bundler::react_islands::{build_react_islands, ReactIsland};
 use crate::bundler::react_use::{is_react_specifier, react_modules, ModuleImports};
 use crate::runtime::engine::stable_source_hash;
 use crate::runtime::quickjs_engine::{
-    npm_record_linker_script, ClientNpmBinding, ClientNpmBindings, ReactIslandSsr, ReactRecord,
+    island_record_helpers, npm_record_linker_script, ClientNpmBinding, ClientNpmBindings,
+    ReactIslandSsr, ReactRecord,
 };
 use crate::runtime::react_host::{
     build_host_module_records_script, host_provides, HOST_MODULES, REFUSED_MODULES,
@@ -164,6 +165,8 @@ pub fn build_browser_npm_runtime_script() -> String {
          // the same string the server's QuickJS prelude installs.\n",
     );
     out.push_str(&npm_record_linker_script());
+    out.push('\n');
+    out.push_str(&island_record_helpers());
     out.push_str(&format!(
         "\n(function() {{\n  \
          if (typeof globalThis.process === 'undefined') {{\n    \
@@ -528,55 +531,55 @@ fn build_small_runtime_graph(
         }
     }
 
-    // Pass 2 — shake each specifier once, against the unioned demand.
+    // Pass 2 — link every specifier in one graph, against the unioned demand.
     let mut graph = ClientNpmGraph::default();
     let mut resolved: BTreeMap<String, BundledSpecifier> = BTreeMap::new();
-    let mut artifacts_by_package: BTreeMap<String, Vec<NpmArtifact>> = BTreeMap::new();
-    let mut emitted_keys: BTreeSet<String> = BTreeSet::new();
+    let mut records_by_package: BTreeMap<String, BTreeMap<String, Record>> = BTreeMap::new();
     let mut styles_by_package: BTreeMap<String, Vec<std::path::PathBuf>> = BTreeMap::new();
 
-    for (specifier, names) in &demand {
-        match bundle_npm_dependency_for_demand(project_root, specifier, names, &options) {
-            Ok(bundle) => {
+    for (specifier, linked) in link_packages(project_root, &demand, &options, Output::Browser) {
+        match linked {
+            Ok(linked) => {
                 let mut packages = BTreeSet::new();
-                for artifact in &bundle.artifacts {
-                    let package = owning_package(&artifact.key, &bundle.package_name);
+                let mut styles = linked.styles;
+                for record in linked.records {
+                    let package = record
+                        .package
+                        .clone()
+                        .unwrap_or_else(|| linked.package.clone());
                     packages.insert(package.clone());
-                    // Deduped by record key across the whole build: `prop-types`
-                    // reached from two packages is emitted once.
-                    if emitted_keys.insert(artifact.key.clone()) {
-                        artifacts_by_package
-                            .entry(package)
-                            .or_default()
-                            .push(artifact.clone());
-                    }
+                    styles.extend(record.styles.iter().cloned());
+                    // Keyed by record: `prop-types` reached from two packages
+                    // is emitted once.
+                    records_by_package
+                        .entry(package)
+                        .or_default()
+                        .insert(record.artifact.key.clone(), record);
                 }
-                if !bundle.styles.is_empty() {
-                    packages.insert(bundle.package_name.clone());
-                    let sheet = styles_by_package
-                        .entry(bundle.package_name.clone())
-                        .or_default();
-                    for style in bundle.styles {
+                if !styles.is_empty() {
+                    packages.insert(linked.package.clone());
+                    let sheet = styles_by_package.entry(linked.package).or_default();
+                    for style in styles {
                         if !sheet.contains(&style) {
                             sheet.push(style);
                         }
                     }
                 }
                 resolved.insert(
-                    specifier.clone(),
+                    specifier,
                     BundledSpecifier {
-                        bindings: bundle.bindings,
+                        bindings: linked.bindings,
                         packages,
                     },
                 );
             }
-            Err(err) => {
+            Err(reason) => {
                 for (module_path, scanned) in &per_island {
-                    if scanned.contains_key(specifier) {
+                    if scanned.contains_key(&specifier) {
                         graph.failures.push(ClientNpmFailure {
                             module_path: module_path.clone(),
                             specifier: specifier.clone(),
-                            reason: err.to_string(),
+                            reason: reason.clone(),
                         });
                     }
                 }
@@ -585,14 +588,8 @@ fn build_small_runtime_graph(
     }
 
     // Pass 3 — one content-hashed chunk per package.
-    for (package, artifacts) in artifacts_by_package {
-        let mut script = String::new();
-        for artifact in &artifacts {
-            script.push_str(&artifact.script);
-            if !script.ends_with('\n') {
-                script.push('\n');
-            }
-        }
+    for (package, records) in records_by_package {
+        let script = joined(records.values());
         let url = format!(
             "{CLIENT_NPM_CHUNK_PREFIX}{slug}.{hash:016x}.js",
             slug = slugify_package(&package),
@@ -658,32 +655,6 @@ fn build_small_runtime_graph(
 struct BundledSpecifier {
     bindings: BTreeMap<String, crate::bundler::npm::ResolvedExport>,
     packages: BTreeSet<String>,
-}
-
-/// The package a record key belongs to — `npm:<name>@<version>/<path>`.
-///
-/// This, not the demanding specifier, is what decides a chunk: an artifact
-/// belongs to whoever published it, so a shared dependency is emitted once for
-/// the whole build.
-pub(crate) fn owning_package(record_key: &str, fallback: &str) -> String {
-    let Some(rest) = record_key
-        .strip_prefix(REACT_KEY_PREFIX)
-        .or_else(|| record_key.strip_prefix("npm:"))
-    else {
-        // An alias artifact is keyed by the bare specifier, not a record key.
-        return fallback.to_string();
-    };
-    // `@scope/name@version/...` — the version separator is the LAST `@`
-    // before the first `/` that follows the (possibly scoped) name.
-    let name_end = rest
-        .char_indices()
-        .skip(usize::from(rest.starts_with('@')))
-        .find(|(_, c)| *c == '@')
-        .map(|(index, _)| index);
-    match name_end {
-        Some(index) => rest[..index].to_string(),
-        None => fallback.to_string(),
-    }
 }
 
 /// A package name as a filesystem/URL-safe slug: `@scope/pkg` → `scope__pkg`.
@@ -923,20 +894,6 @@ mod tests {
     #[test]
     fn an_unparseable_island_yields_no_demand_rather_than_a_panic() {
         assert!(scan_client_npm_demand("function ( { ) }").is_empty());
-    }
-
-    #[test]
-    fn a_record_key_names_its_own_package() {
-        assert_eq!(owning_package("npm:clsx@2.1.0/dist/clsx.m.js", "x"), "clsx");
-        assert_eq!(
-            owning_package("npm:@radix-ui/react-slot@1.0.2/dist/index.mjs", "x"),
-            "@radix-ui/react-slot"
-        );
-        // An alias artifact is keyed by the bare specifier and falls back.
-        assert_eq!(
-            owning_package("lucide-react", "lucide-react"),
-            "lucide-react"
-        );
     }
 
     #[test]

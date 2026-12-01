@@ -311,6 +311,7 @@ fn what_one_render_leaves_behind_is_not_there_for_the_next() {
 fn packages_two_islands_share_are_one_file_and_the_rest_travel_with_their_island() {
     let dir = app();
     let pad = format!("/* {} */", "x".repeat(20));
+    let all: String = (0..900).map(|n| format!("f{n},")).collect();
     let big: String = (0..900)
         .map(|n| format!("export function f{n}() {{ return {n}; }} {pad}\n"))
         .collect();
@@ -322,7 +323,7 @@ fn packages_two_islands_share_are_one_file_and_the_rest_travel_with_their_island
     write(
         dir.path(),
         "big/index.js",
-        &format!("import {{ useState }} from 'react';\n{big}\nexport const useBig = () => useState(0)[0] + f1();"),
+        &format!("import {{ useState }} from 'react';\n{big}\nexport const useBig = () => useState(0)[0] + [{all}].length;"),
     );
     let island = |name: &str, extra: &str| {
         format!("import {{ useBig }} from 'big'; {extra} export default function {name}() {{ return <p>{{useBig()}}</p>; }}")
@@ -502,4 +503,398 @@ fn the_browser_bridge_parses_and_names_one_global_per_job() {
     ] {
         assert!(script.contains(name));
     }
+}
+
+// ── What an island downloads ───────────────────────────────────────────
+
+/// An ES package `name`: its files, and whether it declares itself free of
+/// side effects.
+fn es_package(root: &Path, name: &str, side_effects: &str, files: &[(&str, &str)]) {
+    write(
+        root,
+        &format!("{name}/package.json"),
+        &format!(
+            r#"{{"name":"{name}","version":"1.0.0","type":"module","main":"index.js"{side_effects}}}"#
+        ),
+    );
+    for (file, body) in files {
+        write(root, &format!("{name}/{file}"), body);
+    }
+}
+
+/// A `CommonJS` package of one file.
+fn cjs_package(root: &Path, name: &str, body: &str) {
+    write(
+        root,
+        &format!("{name}/package.json"),
+        &format!(r#"{{"name":"{name}","version":"1.0.0","main":"index.js"}}"#),
+    );
+    write(root, &format!("{name}/index.js"), body);
+}
+
+const PURE: &str = r#","sideEffects":false"#;
+
+/// A React island whose module starts with `imports` and draws `expression`.
+fn panel(imports: &str, expression: &str) -> String {
+    format!("import {{ useReducer }} from 'react'; {imports} export default function Panel() {{ useReducer((s) => s, 0); return <p>{{{expression}}}</p>; }}")
+}
+
+/// Builds one island; its browser script and what the server draws.
+fn built(root: &Path, imports: &str, expression: &str) -> (String, String) {
+    let source = panel(imports, expression);
+    let graph = graph_of(root, &["src/Panel.tsx"], &[("src/Panel.tsx", &source)]);
+    assert!(graph.failures().is_empty(), "{:?}", graph.failures());
+    (
+        script_of(&graph, "src/Panel.tsx"),
+        render(&graph, "src/Panel.tsx", "{}").unwrap(),
+    )
+}
+
+#[test]
+fn an_unused_export_of_a_used_file_is_not_sent() {
+    let dir = app();
+    es_package(
+        dir.path(),
+        "kit",
+        PURE,
+        &[("index.js", "const SHARED = 'shared'; export function used() { return 'USED' + SHARED; } function helper() { return 'HELPER_OF_UNUSED'; } export function unused() { return helper(); } export const list = ['UNUSED_LIST'], one = 'UNUSED_ONE'; export class Gone { m() { return 'UNUSED_CLASS'; } } Gone.displayName = 'UNUSED_NAME';")],
+    );
+    let (script, html) = built(dir.path(), "import { used } from 'kit';", "used()");
+    assert_eq!(html, "<p>USEDshared</p>");
+    assert!(script.contains("USED"));
+    for gone in [
+        "HELPER_OF_UNUSED",
+        "UNUSED_LIST",
+        "UNUSED_ONE",
+        "UNUSED_CLASS",
+        "UNUSED_NAME",
+    ] {
+        assert!(!script.contains(gone), "{gone} is not used");
+    }
+}
+
+#[test]
+fn a_statement_with_an_effect_survives_and_so_does_what_it_needs() {
+    let dir = app();
+    es_package(
+        dir.path(),
+        "kit",
+        PURE,
+        &[("index.js", "const table = { n: 0 }; function bump() { table.n += 1; } bump(); for (const x of [1, 2]) { table.n += x; } export const read = () => table.n; export function unused() {}")],
+    );
+    let (_, html) = built(dir.path(), "import { read } from 'kit';", "read()");
+    assert_eq!(html, "<p>4</p>");
+}
+
+#[test]
+fn a_property_set_on_a_kept_function_is_kept() {
+    let dir = app();
+    es_package(
+        dir.path(),
+        "kit",
+        PURE,
+        &[
+            ("index.js", "import { part } from './part.js'; export function Root() {} Root.Part = part; Root.prototype.tag = 'T'; export const other = 1;"),
+            ("part.js", "export const part = 'PART';"),
+        ],
+    );
+    let (_, html) = built(
+        dir.path(),
+        "import { Root } from 'kit';",
+        "Root.Part + new Root().tag",
+    );
+    assert_eq!(html, "<p>PARTT</p>");
+}
+
+#[test]
+fn a_property_set_through_another_name_is_kept() {
+    let dir = app();
+    es_package(
+        dir.path(),
+        "kit",
+        PURE,
+        &[("index.js", "const store = {}; const alias = store; alias.late = 'LATE'; const wrap = (x) => x; export function Base() {} const Wrapped = /*#__PURE__*/ wrap(Base); Wrapped.mark = 'MARK'; export const read = () => store.late + Base.mark;")],
+    );
+    let (_, html) = built(dir.path(), "import { read } from 'kit';", "read()");
+    assert_eq!(html, "<p>LATEMARK</p>");
+}
+
+#[test]
+fn a_pure_annotated_call_is_dropped_and_an_unannotated_one_is_kept() {
+    let dir = app();
+    es_package(
+        dir.path(),
+        "kit",
+        PURE,
+        &[("index.js", "const log = []; function make(x) { log.push(x); return x; } export const a = /*#__PURE__*/ make('ANNOTATED'); export const b = make('PLAIN'); export const read = () => log.join();")],
+    );
+    let (script, html) = built(dir.path(), "import { read } from 'kit';", "read()");
+    assert_eq!(html, "<p>PLAIN</p>");
+    assert!(!script.contains("ANNOTATED"));
+}
+
+#[test]
+fn a_file_is_run_for_its_effects_unless_its_package_says_it_has_none() {
+    for (declared, expected) in [
+        ("", "<p>first,second</p>"),
+        (PURE, "<p></p>"),
+        (r#","sideEffects":["./first.js"]"#, "<p>first</p>"),
+        (r#","sideEffects":["*.css"]"#, "<p></p>"),
+        (r#","sideEffects":true"#, "<p>first,second</p>"),
+    ] {
+        let dir = app();
+        es_package(
+            dir.path(),
+            "kit",
+            declared,
+            &[
+                ("index.js", "import './first.js'; import { nothing } from './second.js'; import './idle.js'; export const read = () => (globalThis.ran || []).join();"),
+                ("first.js", "(globalThis.ran = globalThis.ran || []).push('first');"),
+                ("second.js", "(globalThis.ran = globalThis.ran || []).push('second'); export const nothing = 1;"),
+                ("idle.js", "export const idle = 'IDLE_FILE';"),
+            ],
+        );
+        let (script, html) = built(dir.path(), "import { read } from 'kit';", "read()");
+        assert_eq!(html, expected, "{declared}");
+        assert!(!script.contains("IDLE_FILE"));
+        assert!(
+            !script.contains("idle.js"),
+            "nothing in it runs: {declared}"
+        );
+    }
+}
+
+#[test]
+fn a_folder_that_only_names_its_module_type_keeps_its_packages_declaration() {
+    let dir = app();
+    write(
+        dir.path(),
+        "kit/package.json",
+        r#"{"name":"kit","version":"1.0.0","module":"esm/index.js","sideEffects":false}"#,
+    );
+    write(dir.path(), "kit/esm/package.json", r#"{"type":"module"}"#);
+    write(
+        dir.path(),
+        "kit/esm/index.js",
+        "import './noise.js'; export const a = 'A';",
+    );
+    write(
+        dir.path(),
+        "kit/esm/noise.js",
+        "globalThis.noise = 'NOISE';",
+    );
+    let (script, html) = built(dir.path(), "import { a } from 'kit';", "a");
+    assert_eq!(html, "<p>A</p>");
+    assert!(!script.contains("NOISE"));
+}
+
+#[test]
+fn two_specifiers_of_one_package_do_not_bring_its_barrel() {
+    let dir = app();
+    es_package(
+        dir.path(),
+        "kit",
+        PURE,
+        &[
+            ("index.js", "export * from './a.js'; export { b as bee } from './b.js'; export { default as Third } from './c.js';"),
+            ("a.js", "export const a = 'A';"),
+            ("b.js", "import { a } from './index.js'; export const b = a + 'B';"),
+            ("c.js", "export default 'UNUSED_THIRD';"),
+        ],
+    );
+    let (script, html) = built(
+        dir.path(),
+        "import { bee } from 'kit'; import { a } from 'kit/a.js';",
+        "bee + a",
+    );
+    assert_eq!(html, "<p>ABA</p>");
+    assert!(!script.contains("UNUSED_THIRD"));
+    assert!(!script.contains("kit@1.0.0/index.js"), "{script}");
+}
+
+#[test]
+fn a_namespace_used_by_name_is_a_demand_for_those_names() {
+    let dir = app();
+    es_package(
+        dir.path(),
+        "kit",
+        PURE,
+        &[
+            ("index.js", "import * as inner from './inner.js'; export { inner }; export const all = () => Object.keys(inner).join();"),
+            ("inner.js", "export { deep as x } from './deep.js'; export const y = 'WHY'; export * from './star.js';"),
+            ("deep.js", "export const deep = 'DEEP';"),
+            ("star.js", "export const z = 'ZED'; export default 'NOT_IN_A_STAR';"),
+        ],
+    );
+    let (script, html) = built(
+        dir.path(),
+        "import * as kit from 'kit'; import { inner } from 'kit';",
+        "kit.inner.x + inner.x",
+    );
+    assert_eq!(html, "<p>DEEPDEEP</p>");
+    assert!(!script.contains("NOT_IN_A_STAR"));
+    let (_, html) = built(dir.path(), "import { all } from 'kit';", "all()");
+    assert_eq!(html, "<p>x,y,z</p>");
+    // Held as a value, it is all of them.
+    let (_, html) = built(
+        dir.path(),
+        "import * as kit from 'kit'; const held = kit;",
+        "Object.keys(held).join()",
+    );
+    assert_eq!(html, "<p>all,inner</p>");
+    let (script, html) = built(dir.path(), "import { inner } from 'kit';", "inner.z");
+    assert_eq!(html, "<p>ZED</p>");
+    assert!(!script.contains("WHY") && !script.contains("DEEP"));
+}
+
+#[test]
+fn a_commonjs_file_reads_the_same_through_a_barrel() {
+    let dir = app();
+    es_package(
+        dir.path(),
+        "kit",
+        PURE,
+        &[
+            (
+                "index.js",
+                "export { default as d, named } from 'old'; export * from 'older';",
+            ),
+            (
+                "only.mjs",
+                "import whole from 'compiled'; export const viaNode = typeof whole.default;",
+            ),
+        ],
+    );
+    cjs_package(
+        dir.path(),
+        "old",
+        "module.exports = { named: 'N', whole: 'W' };",
+    );
+    cjs_package(dir.path(), "older", "exports.starred = 'S';");
+    cjs_package(
+        dir.path(),
+        "compiled",
+        "Object.defineProperty(exports, '__esModule', { value: true }); exports.default = function() {};",
+    );
+    let (_, html) = built(
+        dir.path(),
+        "import { d, named, starred } from 'kit'; import { viaNode } from 'kit/only.mjs'; import old, { whole } from 'old'; import fn from 'compiled';",
+        "d.whole + named + starred + viaNode + old.named + whole + typeof fn",
+    );
+    assert_eq!(html, "<p>WNSfunctionNWfunction</p>");
+}
+
+#[test]
+fn a_commonjs_file_that_requires_an_es_module_gets_all_of_it() {
+    let dir = app();
+    es_package(
+        dir.path(),
+        "kit",
+        PURE,
+        &[
+            (
+                "index.js",
+                "export const a = 'A'; export { b } from './b.js';",
+            ),
+            ("b.js", "export const b = 'B';"),
+        ],
+    );
+    cjs_package(
+        dir.path(),
+        "old",
+        "var kit = require('kit'); module.exports = function(n) { return kit[n]; };",
+    );
+    let (_, html) = built(dir.path(), "import old from 'old';", "old('a') + old('b')");
+    assert_eq!(html, "<p>AB</p>");
+}
+
+#[test]
+fn bindings_stay_live_and_shadows_are_not_confused() {
+    let dir = app();
+    es_package(
+        dir.path(),
+        "kit",
+        PURE,
+        &[
+            ("index.js", "export { count, bump } from './count.js'; export { shadow } from './shadow.js';"),
+            ("count.js", "export let count = 0; export function bump() { count += 1; return count; }"),
+            ("shadow.js", "import { label } from './label.js'; export function shadow(label) { return { label }; } export const keep = label;"),
+            ("label.js", "export const label = 'SHADOWED_LABEL';"),
+        ],
+    );
+    let (script, html) = built(
+        dir.path(),
+        "import { count, bump, shadow } from 'kit'; bump();",
+        "count + shadow('s').label",
+    );
+    assert_eq!(html, "<p>1s</p>");
+    assert!(!script.contains("SHADOWED_LABEL"));
+}
+
+#[test]
+fn a_dynamic_import_and_a_destructured_export_are_kept() {
+    let dir = app();
+    es_package(
+        dir.path(),
+        "kit",
+        PURE,
+        &[
+            ("index.js", "const source = { left: 'L', right: 'R' }; export const { left, right: renamed } = source; export const later = () => import('./later.js');"),
+            ("later.js", "export const later = 'LATER_FILE';"),
+        ],
+    );
+    let (script, html) = built(
+        dir.path(),
+        "import { left, renamed, later } from 'kit'; const keep = later;",
+        "left + renamed + typeof keep",
+    );
+    assert_eq!(html, "<p>LRfunction</p>");
+    assert!(script.contains("LATER_FILE"));
+}
+
+#[test]
+fn a_name_nothing_exports_fails_the_island_that_asks_for_it_and_no_other() {
+    let dir = app();
+    es_package(
+        dir.path(),
+        "kit",
+        PURE,
+        &[("index.js", "export const a = 1;")],
+    );
+    let asks = panel("import { missing } from 'kit';", "missing");
+    let fine = panel("import { a } from 'kit';", "a");
+    let graph = graph_of(
+        dir.path(),
+        &["src/Asks.tsx", "src/Fine.tsx"],
+        &[("src/Asks.tsx", &asks), ("src/Fine.tsx", &fine)],
+    );
+    assert!(graph.react_island("src/Asks.tsx").is_none());
+    assert_eq!(render(&graph, "src/Fine.tsx", "{}").unwrap(), "<p>1</p>");
+    let failure = graph.failures().first().expect("a reason");
+    assert_eq!(failure.specifier, "kit");
+    assert!(failure.reason.contains("missing"), "{}", failure.reason);
+}
+
+#[test]
+fn package_code_is_mangled_and_its_licence_is_not_lost() {
+    let dir = app();
+    es_package(
+        dir.path(),
+        "kit",
+        PURE,
+        &[("index.js", "/*! kit v1 | MIT licence */\n/* an ordinary remark */\nexport function used(aLongParameterName) { const aLongLocalName = aLongParameterName + 1; return { aPropertyName: aLongLocalName }; }")],
+    );
+    let (script, html) = built(
+        dir.path(),
+        "import { used } from 'kit';",
+        "used(1).aPropertyName",
+    );
+    assert_eq!(html, "<p>2</p>");
+    assert!(script.contains("kit v1 | MIT licence"));
+    assert!(!script.contains("ordinary remark"));
+    assert!(!script.contains("aLongParameterName") && !script.contains("aLongLocalName"));
+    assert!(
+        script.contains("aPropertyName"),
+        "properties keep their names"
+    );
 }

@@ -618,7 +618,7 @@ fn directory_entry_target(dir: &Path) -> Option<String> {
 /// Node's answer is still taken first when it says ESM (an explicit
 /// `"type": "module"` is a declaration, not a guess); the content check only
 /// ever *promotes* a would-be CJS file, and only on evidence.
-fn classify_format(path: &Path, source: &str) -> NpmModuleFormat {
+pub(super) fn classify_format(path: &Path, source: &str) -> NpmModuleFormat {
     match path.extension().and_then(|e| e.to_str()) {
         Some("mjs") => NpmModuleFormat::Esm,
         Some("cjs") => NpmModuleFormat::Cjs,
@@ -734,10 +734,10 @@ fn has_module_keyword(source: &str) -> bool {
 
 /// A package the walker has located on disk.
 #[derive(Debug, Clone)]
-struct ResolvedPackage {
-    name: String,
+pub(super) struct ResolvedPackage {
+    pub(super) name: String,
     version: String,
-    dir: PathBuf,
+    pub(super) dir: PathBuf,
     /// The bundle this package is being resolved for.
     target: BundleTarget,
     /// The manifest's `browser` map, when this bundle is for a browser.
@@ -770,7 +770,7 @@ impl Default for BundleTarget {
 
 /// Resolve a bare specifier to its entry file, starting the `node_modules`
 /// walk from `search_dir`.
-fn resolve_bare_entry(
+pub(super) fn resolve_bare_entry(
     search_dir: &Path,
     specifier: &str,
     target: BundleTarget,
@@ -985,7 +985,7 @@ fn browser_replacement(package: &ResolvedPackage, file: &Path) -> Option<Replace
 }
 
 /// Where one specifier written inside a package lands.
-enum FileEdge {
+pub(super) enum FileEdge {
     File(ResolvedPackage, PathBuf),
     /// A stylesheet a package imports. It has no module value; the page links
     /// the file.
@@ -994,14 +994,14 @@ enum FileEdge {
     Empty,
 }
 
-fn is_stylesheet(path: &Path) -> bool {
+pub(super) fn is_stylesheet(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("css"))
 }
 
 /// [`resolve_from_file`], with a browser bundle's answers for modules a browser
 /// does not have.
-fn resolve_edge(
+pub(super) fn resolve_edge(
     importer_package: &ResolvedPackage,
     importer_path: &Path,
     raw: &str,
@@ -1126,7 +1126,7 @@ pub fn package_is_installed(importer: &Path, specifier: &str) -> bool {
 }
 
 /// Canonical record key for a file inside a package.
-fn record_key(package: &ResolvedPackage, file: &Path) -> String {
+pub(super) fn record_key(package: &ResolvedPackage, file: &Path) -> String {
     let relative = file.strip_prefix(&package.dir).map_or_else(
         |_| file.to_string_lossy().replace('\\', "/"),
         |rel| rel.to_string_lossy().replace('\\', "/"),
@@ -1144,20 +1144,31 @@ fn record_key(package: &ResolvedPackage, file: &Path) -> String {
 /// external actually provides — and are empty for CJS, where a `require` gives
 /// no static name list at all.
 #[derive(Debug, Clone)]
-struct FileImport {
-    specifier: String,
+pub(super) struct FileImport {
+    pub(super) specifier: String,
     /// Imported names; `default` for a default import, [`STAR_DEMAND`] for a
     /// namespace import, empty for a side-effect-only import or any `require`.
     names: Vec<String>,
     /// A dynamic `import("…")`: it may never run, so a target that does not
     /// resolve is left out rather than failing the bundle.
-    optional: bool,
+    pub(super) optional: bool,
+}
+
+impl FileImport {
+    /// An `import("specifier")`.
+    pub(super) fn dynamic(specifier: &str) -> Self {
+        Self {
+            specifier: specifier.to_string(),
+            names: Vec::new(),
+            optional: true,
+        }
+    }
 }
 
 /// Every import edge out of one file, in source order.
 #[derive(Debug, Clone, Default)]
-struct FileImports {
-    entries: Vec<FileImport>,
+pub(super) struct FileImports {
+    pub(super) entries: Vec<FileImport>,
 }
 
 /// Raw import/require specifiers found in one parsed file, with the names each
@@ -1166,7 +1177,7 @@ struct FileImports {
 /// 🔑 **One parse, one truth.** [`collect_specifiers`] is a projection of this,
 /// so the specifier walk and the host-export check can never see different
 /// import lists for the same file.
-fn collect_imports(
+pub(super) fn collect_imports(
     path: &Path,
     source: &str,
     format: NpmModuleFormat,
@@ -1239,14 +1250,14 @@ fn dynamic_imports<N: VisitWith<DeferredLoadCollector>>(node: &N) -> Vec<FileImp
 }
 
 /// Does this platform follow dynamic imports? The server never has.
-const fn follows(entry: &FileImport, options: &ShakeOptions) -> bool {
+pub(super) const fn follows(entry: &FileImport, options: &ShakeOptions) -> bool {
     !entry.optional || options.target.platform.is_island()
 }
 
 /// May this edge be left out of an island's bundle? A `require` of a package
 /// that is not installed is how an optional dependency is written, and it throws
 /// if it is reached; a dynamic import may never run at all.
-fn may_be_missing(
+pub(super) fn may_be_missing(
     entry: &FileImport,
     format: NpmModuleFormat,
     options: &ShakeOptions,
@@ -1387,27 +1398,10 @@ fn esm_specifiers(module: &Module) -> Vec<String> {
 // declarations — no scope analysis, no binding resolution, no side-effect
 // inference inside a function body. The barrel *is* the index.
 //
-// ⚠️ **Deliberate boundary: no intra-file dead-code elimination.** Once a file is
-// reached, every byte of it ships. Removing an unused local inside a reached
-// module is a different discipline — full scope analysis — and the measurement
-// says it is not where the bytes are. Shaking `lucide-react` for one icon:
-//
-// ```text
-// whole 848 231 B → shaken 156 991 B, of which lucide's own code is 3 507 B
-// ```
-//
-// **97.8% of what survives is dependencies** — `react` (98 kB across three
-// files, 89 kB of it `react.development.js`), `prop-types` (34 kB), `react-is`
-// (13 kB), `object-assign` (3 kB). Those go away by *externalising* the client
-// runtime and by substituting `NODE_ENV`, not by pruning statements. Intra-file
-// DCE would be a scope-analysis pass fighting for a few hundred bytes of the
-// 3 507 while 153 kB sat beside it untouched.
-//
-// 🪤 **And this codebase has no minifier at all** — no `swc_ecma_minifier`, no
-// terser, and `CodegenConfig::default()` means `minify: false`, so client JS
-// ships pretty-printed. That is a larger and more general lever than DCE (it
-// applies to every island, not only npm), and it is deliberately not smuggled in
-// here. What this pass removes is whole files, which is where the 854 lives.
+// What an island downloads goes further: `bundler::island_link` drops unused
+// statements inside a file too. This export graph is what decides which files
+// an import reaches when the question is only whether they need React
+// ([`host_uses`]).
 
 /// Where one exported name comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1568,22 +1562,6 @@ pub struct ResolvedExport {
     pub export_name: String,
 }
 
-/// A tree-shaken bundle: only the files needed to answer a specific demand.
-#[derive(Debug, Clone)]
-pub struct ShakenNpmBundle {
-    pub specifier: String,
-    pub package_name: String,
-    pub package_version: String,
-    /// Demanded name → the record and property to bind it to. The importer
-    /// binds against this directly, so **no barrel is emitted at all**.
-    pub bindings: BTreeMap<String, ResolvedExport>,
-    pub artifacts: Vec<NpmArtifact>,
-    /// True when the package could not be shaken and was taken whole.
-    pub taken_whole: bool,
-    /// Stylesheets the bundled files import.
-    pub styles: Vec<PathBuf>,
-}
-
 /// What a bare specifier means to a **client** bundle when the host already
 /// provides it, or refuses to.
 ///
@@ -1653,6 +1631,11 @@ impl ShakeOptions {
         self
     }
 
+    /// What is known at build time.
+    pub(super) const fn defines(&self) -> &Defines {
+        &self.defines
+    }
+
     /// The externals table, for callers that need to emit matching host records.
     #[must_use]
     pub const fn externals(&self) -> &BTreeMap<String, ExternalTarget> {
@@ -1678,7 +1661,10 @@ impl ShakeOptions {
 /// a host record is a feature (a bundle with no artifacts), not a check. If a
 /// host specifier ever does reach this point it falls through to
 /// `node_modules`, which is the pre-existing behaviour, not a new one.
-fn check_entry_external(specifier: &str, options: &ShakeOptions) -> Result<(), NpmBundleError> {
+pub(super) fn check_entry_external(
+    specifier: &str,
+    options: &ShakeOptions,
+) -> Result<(), NpmBundleError> {
     if let Some(ExternalTarget::Refused { reason }) = options.externals.get(specifier) {
         return Err(NpmBundleError::ExternalRefused {
             specifier: specifier.to_string(),
@@ -1687,135 +1673,6 @@ fn check_entry_external(specifier: &str, options: &ShakeOptions) -> Result<(), N
         });
     }
     Ok(())
-}
-
-/// Bundle `specifier` carrying only what `demand` needs.
-///
-/// # Why this is a second entry point and not a parameter on the first
-///
-/// [`bundle_npm_dependency`] serves the **server**, which registers a package
-/// whole because it cannot know which export an action will reach. This serves
-/// the **browser**, where the demand set is exactly the island's import list and
-/// every unshaken byte is transferred to a user. Two different questions; making
-/// one function answer both with a flag would put the server's correctness at
-/// the mercy of a client-side optimisation.
-///
-/// # How a barrel disappears
-///
-/// A demanded name is resolved *through* re-export edges to the file that
-/// defines it, and the importer is bound to that file's record. So
-/// `import { Check } from "lucide-react"` emits a reference to
-/// `…/icons/check.js` and the 854-line barrel is never emitted — which is also
-/// why pruning the barrel's own body is unnecessary: nothing points at it.
-///
-/// # What `options` adds
-///
-/// * **Externals** — a specifier the host already provides is never walked, so a package's `import
-///   'react'` costs zero bytes instead of 98 kB.
-/// * **Defines** — `process.env.NODE_ENV` folds to `"production"` before the specifier scan, so a
-///   `NODE_ENV` fork contributes *one* arm to the graph rather than both. See
-///   [`crate::bundler::defines`].
-///
-/// # When shaking is declined
-///
-/// Only a package declaring `"sideEffects": false` is shaken. Without that
-/// declaration a file may matter for reasons no export graph can see (a polyfill
-/// installing itself, a registry populating on import), and dropping it would
-/// break the package silently at runtime — the worst failure this codebase has.
-/// Such a package is taken whole and says so via [`ShakenNpmBundle::taken_whole`].
-/// ⚠️ A whole-taken package still goes through the **server** bundler, so it is
-/// neither externalised nor define-folded: those are properties of the shaken
-/// walk, and pretending otherwise would emit a graph whose scan and lowering
-/// disagreed.
-///
-/// # Errors
-/// The resolution errors of [`bundle_npm_dependency`], plus a loud failure when
-/// a demanded name is exported by nothing in the graph, when a package imports a
-/// refused external, or when it imports a name the host external does not have.
-pub fn bundle_npm_dependency_for_demand(
-    search_dir: &Path,
-    specifier: &str,
-    demand: &BTreeSet<String>,
-    options: &ShakeOptions,
-) -> Result<ShakenNpmBundle, NpmBundleError> {
-    check_entry_external(specifier, options)?;
-    let (entry_package, entry_path) = resolve_bare_entry(search_dir, specifier, options.target)?;
-    if options.target.platform.is_island() && is_stylesheet(&entry_path) {
-        return Ok(ShakenNpmBundle {
-            specifier: specifier.to_string(),
-            package_name: entry_package.name,
-            package_version: entry_package.version,
-            bindings: demand
-                .iter()
-                .map(|name| {
-                    (
-                        name.clone(),
-                        ResolvedExport {
-                            record_key: EMPTY_RECORD_KEY.to_string(),
-                            export_name: name.clone(),
-                        },
-                    )
-                })
-                .collect(),
-            artifacts: Vec::new(),
-            taken_whole: true,
-            styles: vec![entry_path],
-        });
-    }
-
-    // A star demand cannot be narrowed, and an unshakeable package must not be.
-    let shakeable = package_declares_no_side_effects(&entry_package)
-        && !demand.iter().any(|name| name == STAR_DEMAND);
-    if !shakeable {
-        // 🔑 The SAME options. An unshakeable package taken whole for the
-        // browser must still externalise and fold, or a single package without
-        // `"sideEffects": false` silently reintroduces the 157 kB this phase
-        // exists to remove.
-        let whole = bundle_npm_dependency(search_dir, specifier, options)?;
-        let bindings = demand
-            .iter()
-            .map(|name| {
-                (
-                    name.clone(),
-                    ResolvedExport {
-                        record_key: whole.entry_key.clone(),
-                        export_name: name.clone(),
-                    },
-                )
-            })
-            .collect();
-        return Ok(ShakenNpmBundle {
-            specifier: whole.specifier,
-            package_name: whole.package_name,
-            package_version: whole.package_version,
-            bindings,
-            artifacts: whole.artifacts,
-            taken_whole: true,
-            styles: whole.styles,
-        });
-    }
-
-    let mut walk = DemandWalk::new(specifier, options);
-    let mut bindings = BTreeMap::new();
-    for name in demand {
-        let resolved = walk.resolve(&entry_package, &entry_path, name, 0)?;
-        bindings.insert(name.clone(), resolved);
-    }
-    // Every file reached by resolution is live; a live file needs its own
-    // imports whole, because without intra-file DCE we cannot tell which import
-    // the used export depends on.
-    walk.close_over_imports()?;
-    let styles = std::mem::take(&mut walk.styles);
-
-    Ok(ShakenNpmBundle {
-        specifier: specifier.to_string(),
-        package_name: entry_package.name.clone(),
-        package_version: entry_package.version.clone(),
-        bindings,
-        artifacts: walk.into_artifacts()?,
-        taken_whole: false,
-        styles,
-    })
 }
 
 /// `"sideEffects": false` on the package's own manifest.
@@ -1842,7 +1699,7 @@ enum Edge {
     /// A real file inside some package.
     File(ResolvedPackage, PathBuf),
     /// A stylesheet; see [`FileEdge::Style`].
-    Style(PathBuf),
+    Style,
 }
 
 /// One file, read, classified and define-folded exactly once.
@@ -1858,11 +1715,11 @@ struct PreparedFile {
     imports: std::sync::Arc<FileImports>,
 }
 
-/// The demand-driven walk: resolution state plus the live file set.
+/// The walk behind [`host_uses`]: files, not the statements in them.
 struct DemandWalk<'a> {
     specifier: String,
     options: &'a ShakeOptions,
-    /// Files that must be emitted, in insertion order.
+    /// Files reached, in insertion order.
     live: Vec<(ResolvedPackage, PathBuf)>,
     live_keys: BTreeSet<PathBuf>,
     /// `(file, name)` pairs already resolved, so a re-export cycle terminates.
@@ -1873,11 +1730,8 @@ struct DemandWalk<'a> {
     prepared: HashMap<PathBuf, PreparedFile>,
     /// Export surfaces, cached for the same reason and on the same key.
     export_maps: HashMap<PathBuf, std::sync::Arc<ExportMap>>,
-    /// Stylesheets the live files import, in first-seen order.
-    styles: Vec<PathBuf>,
-    /// `Some` collects what is imported from a host module instead of checking
-    /// it; see [`host_uses`].
-    host_uses: Option<Vec<HostUse>>,
+    /// What is imported from a host module.
+    host_uses: Vec<HostUse>,
 }
 
 /// One import of a host module, from inside a package.
@@ -1894,7 +1748,7 @@ pub struct HostUse {
 /// the way its browser bundle would.
 ///
 /// # Errors
-/// The resolution errors of [`bundle_npm_dependency_for_demand`].
+/// The resolution errors of [`bundle_npm_dependency`].
 pub fn host_uses(
     search_dir: &Path,
     specifier: &str,
@@ -1922,7 +1776,6 @@ pub fn host_uses(
         return Ok(Vec::new());
     }
     let mut walk = DemandWalk::new(specifier, &options);
-    walk.host_uses = Some(Vec::new());
     if package_declares_no_side_effects(&package) && !demand.contains(STAR_DEMAND) {
         for name in demand {
             // A name nothing exports is the bundler's error to report.
@@ -1934,7 +1787,7 @@ pub fn host_uses(
         walk.mark_live(&package, &path);
     }
     walk.close_over_imports()?;
-    Ok(walk.host_uses.unwrap_or_default())
+    Ok(walk.host_uses)
 }
 
 impl<'a> DemandWalk<'a> {
@@ -1947,8 +1800,7 @@ impl<'a> DemandWalk<'a> {
             resolving: BTreeSet::new(),
             prepared: HashMap::new(),
             export_maps: HashMap::new(),
-            styles: Vec::new(),
-            host_uses: None,
+            host_uses: Vec::new(),
         }
     }
 
@@ -2025,7 +1877,7 @@ impl<'a> DemandWalk<'a> {
             }),
             None => Ok(match resolve_edge(package, path, raw)? {
                 FileEdge::File(dep_package, dep_path) => Edge::File(dep_package, dep_path),
-                FileEdge::Style(path) => Edge::Style(path),
+                FileEdge::Style(_) => Edge::Style,
                 FileEdge::Empty => Edge::Host(EMPTY_RECORD_KEY.to_string()),
             }),
         }
@@ -2097,7 +1949,7 @@ impl<'a> DemandWalk<'a> {
                         record_key: host_key,
                         export_name: imported,
                     }),
-                    Edge::Style(_) => Ok(ResolvedExport {
+                    Edge::Style => Ok(ResolvedExport {
                         record_key: EMPTY_RECORD_KEY.to_string(),
                         export_name: imported,
                     }),
@@ -2165,106 +2017,17 @@ impl<'a> DemandWalk<'a> {
                     Err(err) => return Err(err),
                 };
                 match edge {
-                    Edge::Host(_) => match self.host_uses.as_mut() {
-                        Some(uses) => uses.push(HostUse {
-                            specifier: entry.specifier.clone(),
-                            names: entry.names.clone(),
-                            source: prepared.source.clone(),
-                        }),
-                        None => self.check_host_import(&path, entry)?,
-                    },
+                    Edge::Host(_) => self.host_uses.push(HostUse {
+                        specifier: entry.specifier.clone(),
+                        names: entry.names.clone(),
+                        source: prepared.source.clone(),
+                    }),
                     Edge::File(dep_package, dep_path) => self.mark_live(&dep_package, &dep_path),
-                    Edge::Style(style) => {
-                        if !self.styles.contains(&style) {
-                            self.styles.push(style);
-                        }
-                    }
+                    Edge::Style => {}
                 }
             }
         }
         Ok(())
-    }
-
-    /// Every name a live file imports from a host module must be a name that
-    /// host actually provides.
-    ///
-    /// 🔑 **Checked here, at build, rather than left to produce `undefined` at
-    /// first render.** This is the same rule Phase 1 set for a demanded name
-    /// nothing exports, applied to the other end of the edge.
-    ///
-    /// ⚠️ **Boundary: a namespace import is unverifiable.** `import * as React
-    /// from 'react'` followed by `React.useSyncExternalStore(…)` is a member
-    /// access on an object, and answering it would need whole-file member
-    /// analysis rather than an import list. The same is true of CJS
-    /// `require('react').x`. Both pass, and a missing member surfaces as an
-    /// ordinary `undefined is not a function` at run time.
-    fn check_host_import(&self, path: &Path, entry: &FileImport) -> Result<(), NpmBundleError> {
-        let Some(ExternalTarget::Host { provides, .. }) =
-            self.options.externals.get(&entry.specifier)
-        else {
-            return Ok(());
-        };
-        for name in &entry.names {
-            if name == STAR_DEMAND || provides.contains(name) {
-                continue;
-            }
-            return Err(NpmBundleError::ExternalExportMissing {
-                specifier: entry.specifier.clone(),
-                name: name.clone(),
-                importer: path.to_path_buf(),
-                provides: provides.iter().cloned().collect::<Vec<_>>().join(", "),
-            });
-        }
-        Ok(())
-    }
-
-    /// Lower every live file to its registration artifact.
-    fn into_artifacts(mut self) -> Result<Vec<NpmArtifact>, NpmBundleError> {
-        let live = std::mem::take(&mut self.live);
-        let mut artifacts = Vec::with_capacity(live.len());
-        for (package, path) in &live {
-            let key = record_key(package, path);
-            let prepared = self.prepare(path)?;
-
-            let mut resolve_map: BTreeMap<String, String> = BTreeMap::new();
-            for entry in &prepared.imports.entries {
-                if resolve_map.contains_key(&entry.specifier) || !follows(entry, self.options) {
-                    continue;
-                }
-                let edge = match self.edge(package, path, &entry.specifier) {
-                    Ok(edge) => edge,
-                    Err(err) if may_be_missing(entry, prepared.format, self.options, &err) => {
-                        continue
-                    }
-                    Err(err) => return Err(err),
-                };
-                let resolved = match edge {
-                    Edge::Host(host_key) => host_key,
-                    Edge::File(dep_package, dep_path) => record_key(&dep_package, &dep_path),
-                    Edge::Style(_) => EMPTY_RECORD_KEY.to_string(),
-                };
-                resolve_map.insert(entry.specifier.clone(), resolved);
-            }
-
-            // The lowering takes a `HashMap`; the walk keeps a `BTreeMap` so the
-            // emitted resolve table is byte-stable across runs, which is what
-            // lets the client chunk be content-hashed and cached.
-            let resolve_map: HashMap<String, String> = resolve_map.into_iter().collect();
-            let script =
-                compile_npm_module_script(&key, &prepared.source, prepared.format, &resolve_map)
-                    .map_err(|err| NpmBundleError::Compile {
-                        key: key.clone(),
-                        path: path.clone(),
-                        message: err.to_string(),
-                    })?;
-            let source_hash = stable_source_hash(&prepared.source);
-            artifacts.push(NpmArtifact {
-                key,
-                script,
-                source_hash,
-            });
-        }
-        Ok(artifacts)
     }
 }
 
@@ -2501,40 +2264,6 @@ pub fn bundle_npm_dependency(
 ) -> Result<NpmDependencyBundle, NpmBundleError> {
     check_entry_external(specifier, options)?;
     let (entry_package, entry_path) = resolve_bare_entry(search_dir, specifier, options.target)?;
-    bundle_from(specifier, entry_package, entry_path, options)
-}
-
-/// [`bundle_npm_dependency`] from a file named by its path inside `package`,
-/// whatever the package's `exports` map publishes. The first of `candidates`
-/// that exists is the entry.
-///
-/// # Errors
-/// As [`bundle_npm_dependency`].
-pub fn bundle_npm_file(
-    search_dir: &Path,
-    package: &str,
-    candidates: &[&str],
-    options: &ShakeOptions,
-) -> Result<NpmDependencyBundle, NpmBundleError> {
-    let (entry_package, _) = resolve_bare_entry(search_dir, package, options.target)?;
-    let entry = candidates
-        .iter()
-        .map(|file| entry_package.dir.join(file))
-        .find(|path| path.is_file())
-        .ok_or_else(|| NpmBundleError::FileNotFound {
-            specifier: package.to_string(),
-            importer: format!("<entry of '{package}'>"),
-            tried: entry_package.dir.join(candidates.first().unwrap_or(&"")),
-        })?;
-    bundle_from(package, entry_package, entry, options)
-}
-
-fn bundle_from(
-    specifier: &str,
-    entry_package: ResolvedPackage,
-    entry_path: PathBuf,
-    options: &ShakeOptions,
-) -> Result<NpmDependencyBundle, NpmBundleError> {
     let entry_key = record_key(&entry_package, &entry_path);
 
     let mut artifacts = Vec::new();
@@ -3194,8 +2923,22 @@ mod tests {
         pkg
     }
 
-    fn demand(names: &[&str]) -> BTreeSet<String> {
-        names.iter().map(|n| (*n).to_string()).collect()
+    /// One specifier, linked the way an island's is.
+    fn linked(
+        dir: &Path,
+        specifier: &str,
+        names: &[&str],
+        options: &ShakeOptions,
+    ) -> Result<crate::bundler::island_link::LinkedSpecifier, String> {
+        let names = names.iter().map(|n| (*n).to_string()).collect();
+        crate::bundler::island_link::link_packages(
+            dir,
+            &[(specifier.to_string(), names)].into(),
+            options,
+            crate::bundler::island_link::Output::Engine,
+        )
+        .remove(specifier)
+        .unwrap()
     }
 
     /// The headline rule: a demanded name is resolved *through* both barrels to
@@ -3207,20 +2950,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         barrel_package(dir.path());
 
-        let shaken = bundle_npm_dependency_for_demand(
-            dir.path(),
-            "barrel",
-            &demand(&["Beta"]),
-            &ShakeOptions::default(),
-        )
-        .unwrap();
+        let shaken = linked(dir.path(), "barrel", &["Beta"], &ShakeOptions::default()).unwrap();
 
-        assert!(!shaken.taken_whole);
         let beta = shaken.bindings.get("Beta").expect("Beta resolved");
         assert!(beta.record_key.ends_with("esm/icons/beta.js"), "{beta:?}");
         assert_eq!(beta.export_name, "default");
 
-        let keys: Vec<&str> = shaken.artifacts.iter().map(|a| a.key.as_str()).collect();
+        let keys: Vec<&str> = shaken
+            .records
+            .iter()
+            .map(|r| r.artifact.key.as_str())
+            .collect();
         assert!(
             !keys.iter().any(|k| k.ends_with("index.js")),
             "no barrel should be emitted: {keys:?}"
@@ -3232,27 +2972,20 @@ mod tests {
             "unreached siblings must not ship: {keys:?}"
         );
         // The leaf and the helper its import demands, and nothing else.
-        assert_eq!(shaken.artifacts.len(), 2, "{keys:?}");
+        assert_eq!(shaken.records.len(), 2, "{keys:?}");
     }
 
-    /// A live file's own imports come with it, because without intra-file DCE we
-    /// cannot know which import the used export depends on.
+    /// What a live file uses comes with it.
     #[test]
     fn a_live_file_pulls_its_own_imports() {
         let dir = tempfile::tempdir().unwrap();
         barrel_package(dir.path());
 
-        let shaken = bundle_npm_dependency_for_demand(
-            dir.path(),
-            "barrel",
-            &demand(&["Alpha"]),
-            &ShakeOptions::default(),
-        )
-        .unwrap();
+        let shaken = linked(dir.path(), "barrel", &["Alpha"], &ShakeOptions::default()).unwrap();
         assert!(shaken
-            .artifacts
+            .records
             .iter()
-            .any(|a| a.key.ends_with("esm/shared.js")));
+            .any(|r| r.artifact.key.ends_with("esm/shared.js")));
     }
 
     /// Two names share one graph — the helper is emitted once, not per name.
@@ -3261,32 +2994,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         barrel_package(dir.path());
 
-        let one = bundle_npm_dependency_for_demand(
+        let one = linked(dir.path(), "barrel", &["Alpha"], &ShakeOptions::default()).unwrap();
+        let two = linked(
             dir.path(),
             "barrel",
-            &demand(&["Alpha"]),
-            &ShakeOptions::default(),
-        )
-        .unwrap();
-        let two = bundle_npm_dependency_for_demand(
-            dir.path(),
-            "barrel",
-            &demand(&["Alpha", "Beta"]),
+            &["Alpha", "Beta"],
             &ShakeOptions::default(),
         )
         .unwrap();
 
-        assert_eq!(one.artifacts.len(), 2);
-        assert_eq!(two.artifacts.len(), 3, "one extra leaf, one shared helper");
+        assert_eq!(one.records.len(), 2);
+        assert_eq!(two.records.len(), 3, "one extra leaf, one shared helper");
     }
 
-    /// 🔒 Without `"sideEffects": false` the package is taken whole and says so.
-    /// A file can matter for reasons no export graph can see — a polyfill
-    /// installing itself, a registry populating on import — and dropping one
-    /// breaks the package at runtime, silently, which is the worst outcome
-    /// available.
+    /// 🔒 Without `"sideEffects": false` every file the entry imports may matter
+    /// for reasons no export graph can see — a polyfill installing itself, a
+    /// registry populating on import — so the island loads the entry, and every
+    /// statement that might be noticed comes with it.
     #[test]
-    fn a_package_without_the_declaration_is_never_shaken() {
+    fn a_package_without_the_declaration_keeps_every_effect() {
         let dir = tempfile::tempdir().unwrap();
         let pkg = barrel_package(dir.path());
         std::fs::write(
@@ -3295,24 +3021,21 @@ mod tests {
         )
         .unwrap();
 
-        let shaken = bundle_npm_dependency_for_demand(
-            dir.path(),
-            "barrel",
-            &demand(&["Beta"]),
-            &ShakeOptions::default(),
-        )
-        .unwrap();
-        assert!(shaken.taken_whole);
-        assert!(shaken.artifacts.len() > 3, "the whole package ships");
-        // The binding still resolves — through the entry record, as before.
-        assert!(shaken.bindings.contains_key("Beta"));
+        let shaken = linked(dir.path(), "barrel", &["Beta"], &ShakeOptions::default()).unwrap();
+        // Every icon calls `shared(…)` as it loads.
+        for icon in ["alpha", "beta", "gamma"] {
+            assert!(shaken
+                .records
+                .iter()
+                .any(|r| r.artifact.key.ends_with(&format!("{icon}.js"))));
+        }
+        let beta = shaken.bindings.get("Beta").expect("bound");
+        assert!(beta.record_key.ends_with("esm/index.js"), "{beta:?}");
     }
 
-    /// The array form of `sideEffects` names files that *do* have effects.
-    /// Honouring it needs glob matching per file; declining to shake is the
-    /// safe reading of a declaration we do not fully implement.
+    /// The array form of `sideEffects` names the files that do have effects.
     #[test]
-    fn the_array_form_of_side_effects_declines_shaking() {
+    fn the_array_form_of_side_effects_names_files() {
         let dir = tempfile::tempdir().unwrap();
         let pkg = barrel_package(dir.path());
         std::fs::write(
@@ -3322,14 +3045,8 @@ mod tests {
         )
         .unwrap();
 
-        let shaken = bundle_npm_dependency_for_demand(
-            dir.path(),
-            "barrel",
-            &demand(&["Beta"]),
-            &ShakeOptions::default(),
-        )
-        .unwrap();
-        assert!(shaken.taken_whole);
+        let shaken = linked(dir.path(), "barrel", &["Beta"], &ShakeOptions::default()).unwrap();
+        assert_eq!(shaken.records.len(), 2, "the leaf and its helper");
     }
 
     /// A name nothing exports is a build error, not a chunk whose binding is
@@ -3339,13 +3056,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         barrel_package(dir.path());
 
-        let err = bundle_npm_dependency_for_demand(
-            dir.path(),
-            "barrel",
-            &demand(&["Delta"]),
-            &ShakeOptions::default(),
-        )
-        .unwrap_err();
+        let err = linked(dir.path(), "barrel", &["Delta"], &ShakeOptions::default()).unwrap_err();
         let message = err.to_string();
         assert!(
             message.contains("Delta"),
@@ -3369,12 +3080,7 @@ mod tests {
 
         // Either a clean "not exported" error or a bound record — never a hang
         // or a stack overflow.
-        let _ = bundle_npm_dependency_for_demand(
-            dir.path(),
-            "loopy",
-            &demand(&["Whatever"]),
-            &ShakeOptions::default(),
-        );
+        let _ = linked(dir.path(), "loopy", &["Whatever"], &ShakeOptions::default());
     }
 
     /// CommonJS has no static export graph, so a CJS entry is opaque to this
@@ -3391,13 +3097,7 @@ mod tests {
         .unwrap();
         std::fs::write(pkg.join("index.js"), "module.exports = { hello: 1 };").unwrap();
 
-        let shaken = bundle_npm_dependency_for_demand(
-            dir.path(),
-            "cjspkg",
-            &demand(&["hello"]),
-            &ShakeOptions::default(),
-        )
-        .unwrap();
+        let shaken = linked(dir.path(), "cjspkg", &["hello"], &ShakeOptions::default()).unwrap();
         let hello = shaken.bindings.get("hello").expect("bound");
         assert!(hello.record_key.ends_with("index.js"));
         assert_eq!(hello.export_name, "hello");
@@ -3521,17 +3221,9 @@ mod tests {
             matches!(err, NpmBundleError::ExternalRefused { .. }),
             "{err}"
         );
-        let err = bundle_npm_dependency_for_demand(
-            dir.path(),
-            "react-dom/client",
-            &demand(&["default"]),
-            &options,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, NpmBundleError::ExternalRefused { .. }),
-            "{err}"
-        );
+        let refused = err.to_string();
+        let err = linked(dir.path(), "react-dom/client", &["default"], &options).unwrap_err();
+        assert_eq!(err, refused);
 
         // The server takes the same package whole, on purpose: loading is not
         // rendering, and 79.6% npm coverage is the loading number.

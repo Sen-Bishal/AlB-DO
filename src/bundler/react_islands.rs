@@ -8,17 +8,19 @@
 //! The same records render the island on the server ([`ReactIslandSsr`]), which
 //! is what makes hydration an adoption: one bundle, two hosts.
 
-use crate::bundler::client_npm::{owning_package, ClientNpmChunk, ClientNpmFailure};
 use crate::bundler::client_npm::{slugify_package, CLIENT_NPM_CHUNK_PREFIX};
+use crate::bundler::client_npm::{ClientNpmChunk, ClientNpmFailure};
 use crate::bundler::defines::Defines;
-use crate::bundler::npm::{
-    bundle_npm_dependency_for_demand, bundle_npm_file, BundleTarget, NpmArtifact,
-    NpmDependencyBundle, Platform, ShakeOptions, EMPTY_RECORD_KEY, REACT_KEY_PREFIX, STAR_DEMAND,
+use crate::bundler::island_link::{
+    joined, package_key, AppAnswer, AppModules, Linked, Linker, Output, Record, RENDERER_ROOT,
 };
-use crate::bundler::react_use::{is_react_specifier, ModuleImports};
+use crate::bundler::npm::{
+    BundleTarget, NpmArtifact, Platform, ShakeOptions, EMPTY_RECORD_KEY, REACT_KEY_PREFIX,
+};
+use crate::bundler::react_use::is_react_specifier;
 use crate::runtime::engine::stable_source_hash;
 use crate::runtime::quickjs_engine::{
-    compile_react_app_module, npm_record_linker_script, resolve_relative_module, ReactIslandSsr,
+    island_record_helpers, npm_record_linker_script, resolve_relative_module, ReactIslandSsr,
     ReactRecord,
 };
 use serde::{Deserialize, Serialize};
@@ -93,11 +95,12 @@ const REACT_BRIDGE: &str = r#"
 #[must_use]
 pub fn build_react_runtime_script() -> String {
     format!(
-        "{linker}\n(function() {{\n  if (typeof globalThis.process === 'undefined') {{\n    \
+        "{linker}\n{records}\n(function() {{\n  if (typeof globalThis.process === 'undefined') {{\n    \
          globalThis.process = Object.freeze({{ env: Object.freeze({{ NODE_ENV: '{env}' }}) }});\n  \
          }}\n  if (typeof globalThis.global === 'undefined') {{ globalThis.global = globalThis; }}\n\
          }})();\n{REACT_BRIDGE}",
         linker = npm_record_linker_script(),
+        records = island_record_helpers(),
         env = crate::bundler::defines::NODE_ENV_VALUE,
     )
 }
@@ -121,36 +124,6 @@ struct ServerHalf {
     entry_key: String,
     react_key: String,
     renderer_key: String,
-}
-
-impl ServerHalf {
-    fn new(
-        half: IslandHalf,
-        renderer: &NpmDependencyBundle,
-        files: &mut BTreeMap<String, String>,
-    ) -> Self {
-        let mut records: BTreeSet<String> = BTreeSet::new();
-        for artifact in half.packages.iter().chain(&half.own) {
-            records.insert(artifact.key.clone());
-            files
-                .entry(artifact.key.clone())
-                .or_insert_with(|| artifact.script.clone());
-        }
-        for artifact in &renderer.artifacts {
-            if artifact.key.starts_with(SSR_KEY_PREFIX) {
-                records.insert(artifact.key.clone());
-                files
-                    .entry(artifact.key.clone())
-                    .or_insert_with(|| artifact.script.clone());
-            }
-        }
-        Self {
-            records,
-            entry_key: half.entry_key,
-            react_key: half.react_key,
-            renderer_key: renderer.entry_key.clone(),
-        }
-    }
 }
 
 impl ReactIsland {
@@ -208,15 +181,6 @@ pub struct ReactIslands {
     pub server_files: BTreeMap<String, String>,
 }
 
-/// One npm specifier, bundled for a browser and bound to the real React.
-struct Bundled {
-    /// The record an importer's `require` gets.
-    record_key: String,
-    artifacts: Vec<Arc<NpmArtifact>>,
-    /// The sheet its files import, when they import any.
-    sheet: Option<String>,
-}
-
 fn options(platform: Platform) -> ShakeOptions {
     ShakeOptions::new(BTreeMap::new(), Defines::browser()).for_target(BundleTarget {
         platform,
@@ -231,62 +195,157 @@ fn options(platform: Platform) -> ShakeOptions {
 /// both halves, but a package may name different files for each.
 const SSR_KEY_PREFIX: &str = "react-ssr:";
 
-/// Every package an app's React islands import, bundled for one side.
-#[derive(Default)]
-struct Packages {
-    bundled: BTreeMap<String, Bundled>,
-    reasons: BTreeMap<String, String>,
-    styles: BTreeMap<String, Vec<PathBuf>>,
-    emitted: BTreeMap<String, Arc<NpmArtifact>>,
+/// The app's modules, as the linker asks for them.
+struct App<'a> {
+    project_root: &'a Path,
+    modules: &'a HashMap<String, String>,
+    platform: Platform,
+    /// The record `import … from "albedo"` reads React's hooks off.
+    react_key: String,
 }
 
-impl Packages {
-    fn new(
-        project_root: &Path,
-        demand: &BTreeMap<String, BTreeSet<String>>,
-        platform: Platform,
-    ) -> Self {
-        let options = options(platform);
-        let mut out = Self::default();
-        for (specifier, names) in demand {
-            match bundle(project_root, specifier, names, &options) {
-                Ok((bundle_out, styles, package)) => {
-                    let artifacts = bundle_out
-                        .artifacts
-                        .into_iter()
-                        .map(|artifact| {
-                            Arc::clone(out.emitted.entry(artifact.key.clone()).or_insert(artifact))
-                        })
-                        .collect();
-                    let sheet = (!styles.is_empty()).then(|| format!("{package} (styles)"));
-                    let files = out.styles.entry(package).or_default();
-                    for style in styles {
-                        if !files.contains(&style) {
-                            files.push(style);
-                        }
-                    }
-                    out.bundled.insert(
-                        specifier.clone(),
-                        Bundled {
-                            record_key: bundle_out.record_key,
-                            artifacts,
-                            sheet,
-                        },
-                    );
-                }
-                Err(reason) => {
-                    out.reasons.insert(specifier.clone(), reason);
-                }
-            }
-        }
-        out
+impl AppModules for App<'_> {
+    fn module(&self, path: &str) -> Option<(String, String)> {
+        let source = self.modules.get(path)?;
+        Some((app_key(path), with_link(source).into_owned()))
     }
 
-    fn record_key(&self, specifier: &str) -> Option<&str> {
-        self.bundled
-            .get(specifier)
-            .map(|found| found.record_key.as_str())
+    fn resolve(&self, module: &str, specifier: &str) -> AppAnswer {
+        match specifier {
+            "albedo" => return AppAnswer::Record(albedo_record(&self.react_key)),
+            "albedo/forge" | "albedo/sources" | "albedo/query" => {
+                return AppAnswer::Key(EMPTY_RECORD_KEY.to_string())
+            }
+            _ => {}
+        }
+        if !specifier.starts_with('.') {
+            // A client build has no part in a server render.
+            return if self.platform == Platform::ReactServer && specifier.starts_with(REACT_CLIENT)
+            {
+                AppAnswer::Key(EMPTY_RECORD_KEY.to_string())
+            } else {
+                AppAnswer::Package
+            };
+        }
+        let record = |found: Option<NpmArtifact>, what: &str| {
+            found.map_or_else(
+                || AppAnswer::Missing(format!("no such {what}")),
+                AppAnswer::Record,
+            )
+        };
+        if let Some(target) = resolve_relative_module(module, specifier, self.modules) {
+            AppAnswer::Module(target)
+        } else if specifier.ends_with(".module.css") {
+            record(
+                css_module_record(self.project_root, module, specifier),
+                "CSS module",
+            )
+        } else if specifier.ends_with(".css") {
+            AppAnswer::Key(EMPTY_RECORD_KEY.to_string())
+        } else if specifier.ends_with(".json") {
+            record(
+                json_record(self.project_root, module, specifier),
+                "JSON file",
+            )
+        } else {
+            AppAnswer::Missing(format!(
+                "'{module}' imports it and no project module answers"
+            ))
+        }
     }
+}
+
+/// Link every island for one side. The second half is each root package that
+/// did not resolve, and why.
+fn link(
+    project_root: &Path,
+    islands: &BTreeSet<String>,
+    modules: &HashMap<String, String>,
+    platform: Platform,
+) -> (Linked, BTreeMap<&'static str, String>) {
+    let options = options(platform);
+    let app = App {
+        project_root,
+        modules,
+        platform,
+        react_key: package_key(project_root, REACT, &options).unwrap_or_default(),
+    };
+    let mut linker = Linker::new(project_root, options, &app);
+    let mut reasons = BTreeMap::new();
+    let roots: &[&'static str] = if platform == Platform::ReactServer {
+        &[REACT, REACT_JSX]
+    } else {
+        &[REACT, REACT_JSX, REACT_CLIENT]
+    };
+    for root in roots {
+        if let Err(err) = linker.root_package(root) {
+            reasons.insert(*root, err.to_string());
+        }
+    }
+    if platform == Platform::ReactServer {
+        linker.root_package_file("react-dom", &REACT_SERVER_FILES);
+    }
+    for island in islands {
+        linker.root_module(island);
+    }
+    let output = if platform == Platform::ReactServer {
+        Output::Engine
+    } else {
+        Output::Browser
+    };
+    (linker.finish(output), reasons)
+}
+
+/// One island on one side.
+struct IslandHalf {
+    entry_key: String,
+    react_key: String,
+    client_key: String,
+    /// Every record it reaches, its own modules' included.
+    keys: BTreeSet<String>,
+}
+
+/// One island out of a linked side, or the specifier that failed and why.
+fn island_half(
+    linked: &Linked,
+    reasons: &BTreeMap<&'static str, String>,
+    island: &str,
+    platform: Platform,
+) -> Result<IslandHalf, (String, String)> {
+    let failed = |(specifier, reason): (String, String)| {
+        let reason = if is_react_specifier(&specifier) {
+            format!("{reason} — run `npm install react react-dom`")
+        } else {
+            reason
+        };
+        (specifier, reason)
+    };
+    let root = |name: &'static str| match reasons.get(name) {
+        Some(reason) => Err(failed((name.to_string(), reason.clone()))),
+        None => linked.reach(name).map_err(failed),
+    };
+    let react = root(REACT)?;
+    let jsx = root(REACT_JSX)?;
+    let client = if platform == Platform::ReactServer {
+        None
+    } else {
+        Some(root(REACT_CLIENT)?)
+    };
+    let own = linked.reach(island).map_err(failed)?;
+    let mut keys = own.keys;
+    keys.extend(react.keys);
+    keys.extend(jsx.keys);
+    let mut client_key = EMPTY_RECORD_KEY.to_string();
+    if let Some(client) = client {
+        keys.extend(client.keys);
+        client_key = client.root_key;
+    }
+    Ok(IslandHalf {
+        entry_key: own.root_key,
+        react_key: react.root_key,
+        client_key,
+        keys,
+    })
 }
 
 /// Build every React island of an app. `islands` are module paths; `modules` is
@@ -302,108 +361,104 @@ pub fn build_react_islands(
         return out;
     }
 
-    // Each island's own modules, and what they import.
-    let mut closures: BTreeMap<String, BTreeMap<String, ModuleImports>> = BTreeMap::new();
-    let mut demand: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for island in islands {
-        let closure = module_closure(island, modules);
-        for imports in closure.values() {
-            for (specifier, names) in &imports.npm {
-                demand
-                    .entry(specifier.clone())
-                    .or_default()
-                    .extend(names.iter().cloned());
-            }
-        }
-        closures.insert(island.clone(), closure);
-    }
-    for specifier in [REACT, REACT_JSX, REACT_CLIENT] {
-        demand.entry(specifier.to_string()).or_default();
-    }
-    for (specifier, names) in &mut demand {
-        if is_react_specifier(specifier) {
-            *names = [STAR_DEMAND.to_string()].into_iter().collect();
-        }
-    }
+    let (browser, browser_reasons) = link(project_root, islands, modules, Platform::Browser);
+    let (server, server_reasons) = link(project_root, islands, modules, Platform::ReactServer);
+    let renderer = server.reach(RENDERER_ROOT).ok();
 
-    let browser = Packages::new(project_root, &demand, Platform::Browser);
-    let mut demand = demand;
-    // A client build has no part in a server render.
-    demand.remove(REACT_CLIENT);
-    let server = Packages::new(project_root, &demand, Platform::ReactServer);
-    let renderer = bundle_npm_file(
-        project_root,
-        "react-dom",
-        &REACT_SERVER_FILES,
-        &options(Platform::ReactServer),
-    )
-    .ok();
-
-    let core: BTreeSet<&String> = [REACT, REACT_JSX, REACT_CLIENT]
+    let core: BTreeSet<String> = [REACT, REACT_JSX, REACT_CLIENT]
         .iter()
-        .filter_map(|specifier| browser.bundled.get(*specifier))
-        .flat_map(|found| found.artifacts.iter().map(|artifact| &artifact.key))
+        .filter_map(|specifier| browser.reach(specifier).ok())
+        .flat_map(|reach| reach.keys)
         .collect();
 
-    let mut built: BTreeMap<String, (ReactIsland, String)> = BTreeMap::new();
+    let mut built: BTreeMap<String, (ReactIsland, Vec<&Record>)> = BTreeMap::new();
     // Which islands each package file is for.
     let mut users: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (island, closure) in &closures {
-        match build_island(project_root, island, closure, modules, &browser) {
-            Ok((half, client_key)) => {
-                for artifact in &half.packages {
-                    if !core.contains(&artifact.key) {
-                        users
-                            .entry(artifact.key.clone())
-                            .or_default()
-                            .insert(island.clone());
-                    }
-                }
-                let ssr = renderer.as_ref().and_then(|renderer| {
-                    let half = build_island(project_root, island, closure, modules, &server)
-                        .ok()?
-                        .0;
-                    Some(ServerHalf::new(half, renderer, &mut out.server_files))
+    // Every sheet's files, by the sheet's name.
+    let mut sheets: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for island in islands {
+        let half = match island_half(&browser, &browser_reasons, island, Platform::Browser) {
+            Ok(half) => half,
+            Err((specifier, reason)) => {
+                out.failures.push(ClientNpmFailure {
+                    module_path: island.clone(),
+                    specifier,
+                    reason,
                 });
-                let script = joined(half.own.iter().map(|artifact| artifact.script.as_str()));
-                let one = ReactIsland {
-                    entry_key: half.entry_key,
-                    react_key: half.react_key,
-                    client_key,
-                    ssr,
-                    chunks: half.sheets,
-                };
-                built.insert(island.clone(), (one, script));
+                continue;
             }
-            Err((specifier, reason)) => out.failures.push(ClientNpmFailure {
-                module_path: island.clone(),
-                specifier,
-                reason,
-            }),
+        };
+        let mut chunks: BTreeSet<String> = BTreeSet::new();
+        let mut own: Vec<&Record> = Vec::new();
+        for record in half.keys.iter().filter_map(|key| browser.records.get(key)) {
+            if !record.styles.is_empty() {
+                // An app module's sheet is named by the package it is in.
+                for style in &record.styles {
+                    let package = record.package.clone().unwrap_or_else(|| package_of(style));
+                    let name = format!("{package} (styles)");
+                    let files = sheets.entry(name.clone()).or_default();
+                    if !files.contains(style) {
+                        files.push(style.clone());
+                    }
+                    chunks.insert(name);
+                }
+            }
+            let key = &record.artifact.key;
+            if record.package.is_none() {
+                own.push(record);
+            } else if !core.contains(key) {
+                users.entry(key.clone()).or_default().insert(island.clone());
+            }
         }
+        let ssr = renderer.as_ref().and_then(|renderer| {
+            let half = island_half(&server, &server_reasons, island, Platform::ReactServer).ok()?;
+            let mut records = half.keys;
+            records.extend(renderer.keys.iter().cloned());
+            for key in &records {
+                if let Some(record) = server.records.get(key) {
+                    out.server_files
+                        .entry(key.clone())
+                        .or_insert_with(|| record.artifact.script.clone());
+                }
+            }
+            Some(ServerHalf {
+                records,
+                entry_key: half.entry_key,
+                react_key: half.react_key,
+                renderer_key: renderer.root_key.clone(),
+            })
+        });
+        let one = ReactIsland {
+            entry_key: half.entry_key,
+            react_key: half.react_key,
+            client_key: half.client_key,
+            ssr,
+            chunks,
+        };
+        built.insert(island.clone(), (one, own));
     }
 
     // A page asks for few files, and none it does not use: React, then one file
     // per distinct set of islands that share packages, then the island's own —
     // which carries whatever nothing else uses.
-    let mut groups: BTreeMap<&BTreeSet<String>, Vec<&Arc<NpmArtifact>>> = BTreeMap::new();
+    let mut groups: BTreeMap<&BTreeSet<String>, Vec<&Record>> = BTreeMap::new();
     for (key, islands) in &users {
-        if let Some(artifact) = browser.emitted.get(key) {
-            groups.entry(islands).or_default().push(artifact);
+        if let Some(record) = browser.records.get(key) {
+            groups.entry(islands).or_default().push(record);
         }
     }
     let mut shared: Vec<(String, ClientNpmChunk)> = Vec::new();
-    for (islands, artifacts) in groups {
-        let script = joined(artifacts.iter().map(|artifact| artifact.script.as_str()));
+    for (islands, records) in groups {
+        let script = joined(records.iter().copied());
         if islands.len() < 2 || script.len() < MIN_SHARED_BYTES {
             for island in islands {
                 if let Some((_, own)) = built.get_mut(island) {
-                    own.push_str(&script);
+                    own.extend(records.iter().copied());
                 }
             }
             continue;
         }
-        let label = label_of(&artifacts);
+        let label = label_of(&records);
         let name = format!("{label} (react, {} islands)", islands.len());
         let name = if shared.iter().any(|(taken, _)| *taken == name) {
             format!("{name} {:x}", stable_source_hash(&script) as u16)
@@ -418,38 +473,35 @@ pub fn build_react_islands(
         shared.push((name.clone(), chunk(&name, &label, script, "js")));
     }
 
-    let core_script = joined(
-        browser
-            .emitted
-            .iter()
-            .filter(|(key, _)| core.contains(key))
-            .map(|(_, artifact)| artifact.script.as_str()),
-    );
+    let core_records: Vec<&Record> = browser
+        .records
+        .iter()
+        .filter(|(key, _)| core.contains(*key))
+        .map(|(_, record)| record)
+        .collect();
+    let core_script = joined(core_records);
     if !built.is_empty() {
         out.chunks
             .push(chunk(REACT_CHUNK, REACT, core_script, "js"));
     }
     out.chunks
         .extend(shared.into_iter().map(|(_, chunk)| chunk));
-    for (package, styles) in &browser.styles {
-        if styles.is_empty() {
-            continue;
-        }
+    for (name, styles) in &sheets {
         let sheet: String = styles
             .iter()
             .filter_map(|path| std::fs::read_to_string(path).ok())
             .map(|css| css + "\n")
             .collect();
-        out.chunks
-            .push(chunk(&format!("{package} (styles)"), package, sheet, "css"));
+        let package = name.trim_end_matches(" (styles)");
+        out.chunks.push(chunk(name, package, sheet, "css"));
     }
-    for (island, (mut one, script)) in built {
+    for (island, (mut one, own)) in built {
         let stem = Path::new(&island)
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or("island");
         let name = format!("{island} (island)");
-        out.chunks.push(chunk(&name, stem, script, "js"));
+        out.chunks.push(chunk(&name, stem, joined(own), "js"));
         one.chunks.insert(name);
         one.chunks.insert(REACT_CHUNK.to_string());
         out.islands.insert(island, one);
@@ -464,29 +516,32 @@ const REACT_CHUNK: &str = "react + react-dom";
 /// island carries its own copy.
 const MIN_SHARED_BYTES: usize = 8 * 1024;
 
-fn joined<'a>(scripts: impl Iterator<Item = &'a str>) -> String {
-    let mut out = String::new();
-    for script in scripts {
-        out.push_str(script);
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
+/// The package that is most of a chunk.
+fn label_of(records: &[&Record]) -> String {
+    let mut bytes: BTreeMap<&str, usize> = BTreeMap::new();
+    for record in records {
+        let package = record.package.as_deref().unwrap_or("packages");
+        let size = bytes.entry(package).or_default();
+        *size = size.saturating_add(record.artifact.script.len());
     }
-    out
+    bytes.into_iter().max_by_key(|(_, size)| *size).map_or_else(
+        || "packages".to_string(),
+        |(package, _)| package.to_string(),
+    )
 }
 
-/// The package that is most of a chunk.
-fn label_of(artifacts: &[&Arc<NpmArtifact>]) -> String {
-    let mut bytes: BTreeMap<String, usize> = BTreeMap::new();
-    for artifact in artifacts {
-        let package = owning_package(&artifact.key, "packages");
-        let size = bytes.entry(package).or_default();
-        *size = size.saturating_add(artifact.script.len());
+/// The package a file under `node_modules` belongs to.
+fn package_of(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    let inside = path
+        .rsplit_once("node_modules/")
+        .map_or(path.as_str(), |(_, inside)| inside);
+    let mut parts = inside.split('/');
+    match (parts.next(), parts.next()) {
+        (Some(scope), Some(name)) if scope.starts_with('@') => format!("{scope}/{name}"),
+        (Some(name), _) => name.to_string(),
+        _ => "styles".to_string(),
     }
-    bytes
-        .into_iter()
-        .max_by_key(|(_, size)| *size)
-        .map_or_else(|| "packages".to_string(), |(package, _)| package)
 }
 
 fn chunk(name: &str, package: &str, script: String, ext: &str) -> ClientNpmChunk {
@@ -502,115 +557,8 @@ fn chunk(name: &str, package: &str, script: String, ext: &str) -> ClientNpmChunk
     }
 }
 
-struct BundleOut {
-    record_key: String,
-    artifacts: Vec<Arc<NpmArtifact>>,
-}
-
-type Bundling = Result<(BundleOut, Vec<PathBuf>, String), String>;
-
-fn bundle(
-    project_root: &Path,
-    specifier: &str,
-    names: &BTreeSet<String>,
-    options: &ShakeOptions,
-) -> Bundling {
-    let shaken = bundle_npm_dependency_for_demand(project_root, specifier, names, options)
-        .map_err(|err| {
-            if is_react_specifier(specifier) {
-                format!("{err} — run `npm install react react-dom`")
-            } else {
-                err.to_string()
-            }
-        })?;
-    // Aliases are for the engines' bare-specifier table, which holds the host
-    // build of the same package.
-    let mut artifacts: Vec<Arc<NpmArtifact>> = shaken
-        .artifacts
-        .into_iter()
-        .filter(|artifact| artifact.key.starts_with(options.target().key_prefix))
-        .map(Arc::new)
-        .collect();
-
-    let whole = shaken.bindings.get(STAR_DEMAND);
-    let record_key = match whole {
-        Some(binding) if binding.export_name == STAR_DEMAND => binding.record_key.clone(),
-        // One file answers every name as itself.
-        _ if shaken.taken_whole => shaken
-            .bindings
-            .values()
-            .next()
-            .map_or_else(|| EMPTY_RECORD_KEY.to_string(), |b| b.record_key.clone()),
-        // Each name lives in its own file: a record that forwards them.
-        _ => {
-            let key = format!("{}{specifier}#names", options.target().key_prefix);
-            let mut script = format!(
-                "globalThis.__ALBEDO_NPM_FACTORIES[{}] = function(exports) {{\n  \
-                 const get = globalThis.__albedo_require_record;\n  \
-                 Object.defineProperty(exports, '__esModule', {{ value: true }});\n",
-                js(&key)
-            );
-            for (name, binding) in &shaken.bindings {
-                let read = if binding.export_name == STAR_DEMAND {
-                    format!("get({})", js(&binding.record_key))
-                } else {
-                    format!(
-                        "get({})[{}]",
-                        js(&binding.record_key),
-                        js(&binding.export_name)
-                    )
-                };
-                script.push_str(&format!(
-                    "  Object.defineProperty(exports, {}, {{ enumerable: true, get: function() {{ return {read}; }} }});\n",
-                    js(name)
-                ));
-            }
-            script.push_str("};");
-            artifacts.push(Arc::new(NpmArtifact {
-                key: key.clone(),
-                source_hash: stable_source_hash(&script),
-                script,
-            }));
-            key
-        }
-    };
-    Ok((
-        BundleOut {
-            record_key,
-            artifacts,
-        },
-        shaken.styles,
-        shaken.package_name,
-    ))
-}
-
 fn js(text: &str) -> String {
     serde_json::Value::String(text.to_string()).to_string()
-}
-
-/// The island's module and every project module it reaches.
-fn module_closure(
-    island: &str,
-    modules: &HashMap<String, String>,
-) -> BTreeMap<String, ModuleImports> {
-    let mut closure = BTreeMap::new();
-    let mut queue = vec![island.to_string()];
-    while let Some(key) = queue.pop() {
-        if closure.contains_key(&key) {
-            continue;
-        }
-        let Some(source) = modules.get(&key) else {
-            continue;
-        };
-        let imports = ModuleImports::read(&key, source);
-        for specifier in &imports.relative {
-            if let Some(target) = resolve_relative_module(&key, specifier, modules) {
-                queue.push(target);
-            }
-        }
-        closure.insert(key, imports);
-    }
-    closure
 }
 
 /// A project module's record key. The path is hashed: it may be this machine's.
@@ -620,121 +568,6 @@ fn app_key(module: &str) -> String {
         .and_then(|stem| stem.to_str())
         .unwrap_or("module");
     format!("react-app:{stem}.{:08x}", stable_source_hash(module) as u32)
-}
-
-/// One island on one side.
-struct IslandHalf {
-    entry_key: String,
-    react_key: String,
-    /// Its own modules' records.
-    own: Vec<Arc<NpmArtifact>>,
-    /// The package files it reaches.
-    packages: Vec<Arc<NpmArtifact>>,
-    sheets: BTreeSet<String>,
-}
-
-/// The island and its React client's record key, or the specifier that failed
-/// and why.
-type IslandOutcome = Result<(IslandHalf, String), (String, String)>;
-
-fn build_island(
-    project_root: &Path,
-    island: &str,
-    closure: &BTreeMap<String, ModuleImports>,
-    modules: &HashMap<String, String>,
-    from: &Packages,
-) -> IslandOutcome {
-    let mut packages: BTreeMap<String, Arc<NpmArtifact>> = BTreeMap::new();
-    let mut sheets: BTreeSet<String> = BTreeSet::new();
-    let mut use_package = |specifier: &str| -> Result<String, (String, String)> {
-        let Some(found) = from.bundled.get(specifier) else {
-            let reason = from
-                .reasons
-                .get(specifier)
-                .cloned()
-                .unwrap_or_else(|| "was not bundled".to_string());
-            return Err((specifier.to_string(), reason));
-        };
-        sheets.extend(found.sheet.iter().cloned());
-        for artifact in &found.artifacts {
-            packages
-                .entry(artifact.key.clone())
-                .or_insert_with(|| Arc::clone(artifact));
-        }
-        Ok(found.record_key.clone())
-    };
-    let react_key = use_package(REACT)?;
-    let jsx_key = use_package(REACT_JSX)?;
-    let client_key = if from.record_key(REACT_CLIENT).is_some() {
-        use_package(REACT_CLIENT)?
-    } else if let Some(reason) = from.reasons.get(REACT_CLIENT) {
-        return Err((REACT_CLIENT.to_string(), reason.clone()));
-    } else {
-        EMPTY_RECORD_KEY.to_string()
-    };
-    let albedo = Arc::new(albedo_record(Some(&react_key)));
-
-    let mut own: Vec<Arc<NpmArtifact>> = vec![albedo];
-    for (module, imports) in closure {
-        let mut resolve: HashMap<String, String> = HashMap::new();
-        resolve.insert(REACT_JSX.to_string(), jsx_key.clone());
-        resolve.insert("albedo".to_string(), ALBEDO_RECORD_KEY.to_string());
-        for module_specifier in ["albedo/forge", "albedo/sources", "albedo/query"] {
-            resolve.insert(module_specifier.to_string(), EMPTY_RECORD_KEY.to_string());
-        }
-        for specifier in imports.npm.keys() {
-            if from.record_key(specifier).is_none() && specifier.starts_with(REACT_CLIENT) {
-                resolve.insert(specifier.clone(), EMPTY_RECORD_KEY.to_string());
-                continue;
-            }
-            resolve.insert(specifier.clone(), use_package(specifier)?);
-        }
-        for specifier in &imports.relative {
-            let key = if let Some(target) = resolve_relative_module(module, specifier, modules) {
-                app_key(&target)
-            } else if specifier.ends_with(".module.css") {
-                let record = css_module_record(project_root, module, specifier)
-                    .ok_or_else(|| (specifier.clone(), "no such CSS module".to_string()))?;
-                let key = record.key.clone();
-                own.push(Arc::new(record));
-                key
-            } else if specifier.ends_with(".css") {
-                EMPTY_RECORD_KEY.to_string()
-            } else if specifier.ends_with(".json") {
-                let record = json_record(project_root, module, specifier)
-                    .ok_or_else(|| (specifier.clone(), "no such JSON file".to_string()))?;
-                let key = record.key.clone();
-                own.push(Arc::new(record));
-                key
-            } else {
-                return Err((
-                    specifier.clone(),
-                    format!("'{module}' imports it and no project module answers"),
-                ));
-            };
-            resolve.insert(specifier.clone(), key);
-        }
-        let key = app_key(module);
-        let source = modules.get(module).map(String::as_str).unwrap_or_default();
-        let script = compile_react_app_module(&key, module, &with_link(source), &resolve)
-            .map_err(|err| (module.clone(), err.to_string()))?;
-        own.push(Arc::new(NpmArtifact {
-            key,
-            source_hash: stable_source_hash(&script),
-            script,
-        }));
-    }
-
-    Ok((
-        IslandHalf {
-            entry_key: app_key(island),
-            react_key,
-            own,
-            packages: packages.into_values().collect(),
-            sheets,
-        },
-        client_key,
-    ))
 }
 
 /// `<Link>` needs no import on the server renderer; give it one here.
@@ -759,7 +592,7 @@ fn with_link(source: &str) -> std::borrow::Cow<'_, str> {
 
 /// What `import … from "albedo"` gives a React island: React's own hooks, a
 /// plain-anchor `Link`, and an inert `action` (its body is the server's).
-fn albedo_record(react_key: Option<&str>) -> NpmArtifact {
+fn albedo_record(react_key: &str) -> NpmArtifact {
     let script = format!(
         "globalThis.__ALBEDO_NPM_FACTORIES[{key}] = function(exports) {{\n  \
          const record = globalThis.__albedo_require_record({react});\n  \
@@ -775,7 +608,7 @@ fn albedo_record(react_key: Option<&str>) -> NpmArtifact {
          throw new Error('useSharedSlot is not available in a component that runs on React; \
          read it in a parent component and pass the value as a prop');\n  }};\n}};",
         key = js(ALBEDO_RECORD_KEY),
-        react = js(react_key.unwrap_or(EMPTY_RECORD_KEY)),
+        react = js(react_key),
     );
     NpmArtifact {
         key: ALBEDO_RECORD_KEY.to_string(),

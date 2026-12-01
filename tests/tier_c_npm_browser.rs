@@ -666,3 +666,43 @@ fn every_global_the_host_table_promises_exists_in_the_browser_runtime() {
          and silently falls back, which is a hydration mismatch rather than an error"
     );
 }
+
+/// What an island downloads: the exports it uses, mangled, in one graph. Two
+/// specifiers naming one file each keep what they asked of it.
+#[test]
+fn an_unused_export_of_a_used_file_is_not_chunked() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = dir.path().join("node_modules").join("glyphs");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("package.json"),
+        r#"{ "name": "glyphs", "version": "1.0.0", "module": "index.js", "sideEffects": false }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("index.js"),
+        "import { createElement } from 'react';
+         function glyph(aLongName) { return createElement('svg', { d: aLongName }); }
+         export function Sun() { return glyph('SUN_PATH'); }
+         export function Moon() { return glyph('MOON_PATH'); }
+         export function Star() { return glyph('STAR_PATH'); }",
+    )
+    .unwrap();
+    std::fs::write(pkg.join("more.js"), "export { Star } from './index.js';").unwrap();
+
+    let source = r#"
+        import { Sun } from "glyphs";
+        import { Star } from "glyphs/more.js";
+        export default function Sky() { return <b><Sun /><Star /></b>; }
+    "#;
+    let graph = build_client_npm_graph(dir.path(), &[island(source)]);
+    assert!(graph.failures().is_empty(), "{:?}", graph.failures());
+    let script = &graph.chunks()[0].script;
+    assert!(script.contains("SUN_PATH") && script.contains("STAR_PATH"));
+    assert!(!script.contains("MOON_PATH"), "{script}");
+    assert!(!script.contains("aLongName"), "{script}");
+    assert!(
+        !script.contains("more.js"),
+        "bound past the barrel: {script}"
+    );
+}

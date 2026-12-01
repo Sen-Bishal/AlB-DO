@@ -4955,7 +4955,186 @@ impl VisitMut for ImportMetaShim {
     }
 }
 
+/// One file of an island's bundle, as a record registered through
+/// [`island_record_helpers`].
+///
+/// In an ES module every specifier is already a record key. `resolve` is a
+/// `CommonJS` module's map of specifiers to keys.
+pub(crate) fn compile_island_module(
+    key: &str,
+    source: &str,
+    format: NpmModuleFormat,
+    resolve: &HashMap<String, String>,
+) -> RuntimeResult<String> {
+    let key_literal = js_string_literal(key, key)?;
+    match format {
+        NpmModuleFormat::Esm => {
+            let (body, interop) = esm_to_commonjs_with(key, source, true)?;
+            let params: String = ISLAND_INTEROP
+                .iter()
+                .filter(|(name, _)| interop.contains(name))
+                .map(|(_, param)| format!(", {param}"))
+                .collect();
+            let wanted: Vec<&str> = ISLAND_INTEROP
+                .iter()
+                .filter(|(name, _)| interop.contains(name))
+                .map(|(_, param)| *param)
+                .collect();
+            // Which interop functions it takes, one letter each, and whether
+            // Node would treat it as an ES module.
+            let mut flags: String = wanted
+                .iter()
+                .filter_map(|param| param.chars().last())
+                .collect();
+            if key.ends_with(".mjs") {
+                flags.push('n');
+            }
+            let flags = if flags.is_empty() {
+                String::new()
+            } else {
+                format!(", {}", js_string_literal(&flags, key)?)
+            };
+            Ok(format!(
+                "__albedo_esm({key_literal}, function(exports, require{params}) {{\n{body}\n}}{flags});"
+            ))
+        }
+        NpmModuleFormat::Cjs => {
+            // Sorted, so a chunk's bytes — and the hash in its URL — are stable.
+            let ordered: BTreeMap<&String, &String> = resolve.iter().collect();
+            let map = serde_json::to_string(&ordered).map_err(|err| {
+                RuntimeError::load(
+                    LoadErrorKind::EngineFailure,
+                    format!("failed to serialize require map for npm module '{key}': {err}"),
+                )
+            })?;
+            Ok(format!(
+                "__albedo_cjs({key_literal}, {map}, function(module, exports, require, __filename, __dirname, global) {{\n{source}\n}});"
+            ))
+        }
+        NpmModuleFormat::Json => compile_npm_json_module(key, source),
+    }
+}
+
+/// The interop functions an ES module's lowering calls, and the parameter each
+/// record takes it as.
+const ISLAND_INTEROP: [(&str, &str); 3] = [
+    ("_interop_require_default", "__albedo_interop_d"),
+    ("_interop_require_wildcard", "__albedo_interop_w"),
+    ("_export_star", "__albedo_interop_s"),
+];
+
+/// What registers the records of an island's bundle, on both sides.
+pub(crate) fn island_record_helpers() -> String {
+    r#"
+(function(g) {
+  if (g.__albedo_esm) { return; }
+  var has = Object.prototype.hasOwnProperty;
+  var define = Object.defineProperty;
+  function value(key, node) {
+    var record = g.__albedo_require_record(key);
+    if (!record || record.__albedo_cjs !== true) { return record; }
+    return node ? g.__albedo_node_view(record) : record.__albedo_cjs_value;
+  }
+  function byDefault(module) { return module && module.__esModule ? module : { default: module }; }
+  function star(from, to) {
+    Object.keys(from).forEach(function(name) {
+      if (name === 'default' || has.call(to, name)) { return; }
+      define(to, name, { enumerable: true, get: function() { return from[name]; } });
+    });
+    return from;
+  }
+  function wildcard() {
+    var known = new WeakMap();
+    return function(module) {
+      if (module && module.__esModule) { return module; }
+      if (module === null || (typeof module !== 'object' && typeof module !== 'function')) { return { default: module }; }
+      if (known.has(module)) { return known.get(module); }
+      var out = { __proto__: null };
+      for (var name in module) {
+        if (name === 'default' || !has.call(module, name)) { continue; }
+        var found = Object.getOwnPropertyDescriptor(module, name);
+        if (found && (found.get || found.set)) { define(out, name, found); } else { out[name] = module[name]; }
+      }
+      out.default = module;
+      known.set(module, out);
+      return out;
+    };
+  }
+  g.__albedo_esm = function(key, body, flags) {
+    flags = flags || '';
+    var node = flags.indexOf('n') >= 0;
+    g.__ALBEDO_NPM_FACTORIES[key] = function(exports) {
+      var args = [exports, function(from) { return value(from, node); }];
+      for (var i = 0; i < flags.length; i++) {
+        if (flags[i] === 'd') { args.push(byDefault); }
+        else if (flags[i] === 'w') { args.push(wildcard()); }
+        else if (flags[i] === 's') { args.push(star); }
+      }
+      body.apply(undefined, args);
+    };
+  };
+  g.__albedo_cjs = function(key, map, body) {
+    g.__ALBEDO_NPM_FACTORIES[key] = function(exports) {
+      var module = { exports: {} };
+      define(exports, '__albedo_cjs', { value: true });
+      define(exports, '__albedo_cjs_value', { get: function() { return module.exports; } });
+      var require = function(specifier) {
+        var from = String(specifier);
+        if (!has.call(map, from)) { throw new Error('@MISSING@' + from); }
+        return value(map[from], false);
+      };
+      body.call(module.exports, module, module.exports, require, key, key.slice(0, Math.max(0, key.lastIndexOf('/'))), g);
+      var out = module.exports;
+      exports['default'] = out && out.__esModule === true && 'default' in out ? out.default : out;
+      if (out && (typeof out === 'object' || typeof out === 'function')) {
+        Object.keys(out).forEach(function(name) {
+          if (name !== 'default') { exports[name] = out[name]; }
+        });
+      }
+    };
+  };
+})(globalThis);
+"#
+    .replace("@MISSING@", MODULE_MISSING_MARKER)
+}
+
 fn esm_to_commonjs(key: &str, source: &str) -> RuntimeResult<String> {
+    esm_to_commonjs_with(key, source, false).map(|(code, _)| code)
+}
+
+/// Renames the interop functions to the parameters a record takes them as.
+struct InteropParams {
+    helpers: swc_common::Mark,
+    unresolved: swc_common::SyntaxContext,
+    used: Vec<&'static str>,
+    unknown: bool,
+}
+
+impl VisitMut for InteropParams {
+    fn visit_mut_ident(&mut self, ident: &mut swc_ecma_ast::Ident) {
+        if ident.ctxt.outer() != self.helpers {
+            return;
+        }
+        let Some((name, param)) = ISLAND_INTEROP.iter().find(|(name, _)| *name == &*ident.sym)
+        else {
+            self.unknown = true;
+            return;
+        };
+        if !self.used.contains(name) {
+            self.used.push(name);
+        }
+        ident.sym = (*param).into();
+        ident.ctxt = self.unresolved;
+    }
+}
+
+/// `interop_as_params`: take the interop functions as parameters rather than
+/// define them in the module. Returns the code and the names it takes.
+fn esm_to_commonjs_with(
+    key: &str,
+    source: &str,
+    interop_as_params: bool,
+) -> RuntimeResult<(String, Vec<&'static str>)> {
     use swc_common::comments::SingleThreadedComments;
     use swc_ecma_transforms_base::feature::FeatureFlag;
     use swc_ecma_transforms_base::fixer::fixer;
@@ -4972,7 +5151,14 @@ fn esm_to_commonjs(key: &str, source: &str) -> RuntimeResult<String> {
         let top_level_mark = Mark::new();
         module.visit_mut_with(&mut ImportMetaShim);
         module.visit_mut_with(&mut resolver(unresolved_mark, top_level_mark, false));
-        HELPERS.set(&Helpers::new(false), || {
+        let helpers = Helpers::new(false);
+        let mut interop = InteropParams {
+            helpers: helpers.mark(),
+            unresolved: swc_common::SyntaxContext::empty().apply_mark(unresolved_mark),
+            used: Vec::new(),
+            unknown: false,
+        };
+        HELPERS.set(&helpers, || {
             module.visit_mut_with(&mut common_js::<SingleThreadedComments>(
                 unresolved_mark,
                 Config {
@@ -4982,7 +5168,12 @@ fn esm_to_commonjs(key: &str, source: &str) -> RuntimeResult<String> {
                 FeatureFlag::all(),
                 None,
             ));
-            module.visit_mut_with(&mut inject_helpers(unresolved_mark));
+            if interop_as_params {
+                module.visit_mut_with(&mut interop);
+            }
+            if !interop_as_params || interop.unknown {
+                module.visit_mut_with(&mut inject_helpers(unresolved_mark));
+            }
         });
         module.visit_mut_with(&mut hygiene());
         module.visit_mut_with(&mut fixer(None));
@@ -5000,32 +5191,28 @@ fn esm_to_commonjs(key: &str, source: &str) -> RuntimeResult<String> {
                 format!("failed to emit npm module '{key}': {err}"),
             )
         })?;
-        String::from_utf8(code).map_err(|err| {
-            RuntimeError::load(
-                LoadErrorKind::EngineFailure,
-                format!("npm module '{key}' is not UTF-8: {err}"),
-            )
-        })
+        String::from_utf8(code)
+            .map_err(|err| {
+                RuntimeError::load(
+                    LoadErrorKind::EngineFailure,
+                    format!("npm module '{key}' is not UTF-8: {err}"),
+                )
+            })
+            .map(|code| (code, interop.used))
     })
 }
 
-/// One of the app's own modules, as a record of a React island's bundle.
+/// One of the app's own modules, as the ES module a React island's bundle links.
 ///
 /// TypeScript is stripped and JSX becomes `react/jsx-runtime` calls; from there
-/// it is an ES module like any other in the bundle. `resolve` must also map
-/// `react/jsx-runtime`.
-pub(crate) fn compile_react_app_module(
-    key: &str,
-    specifier: &str,
-    source: &str,
-    resolve: &HashMap<String, String>,
-) -> RuntimeResult<String> {
+/// it is an ES module like any other in the bundle.
+pub(crate) fn lower_react_app_module(specifier: &str, source: &str) -> RuntimeResult<String> {
     use swc_ecma_transforms_base::fixer::fixer;
     use swc_ecma_transforms_base::hygiene::hygiene;
 
     let source = source.trim_start_matches('\u{feff}');
     let globals = Globals::new();
-    let module_source = GLOBALS.set(&globals, || {
+    GLOBALS.set(&globals, || {
         let (mut module, source_map) =
             parse_module_with_fallback(specifier, source, syntax_for_specifier(specifier))?;
         let unresolved_mark = Mark::new();
@@ -5049,8 +5236,7 @@ pub(crate) fn compile_react_app_module(
         module.visit_mut_with(&mut hygiene());
         module.visit_mut_with(&mut fixer(None));
         emit_module_source(specifier, &module, source_map)
-    })?;
-    compile_npm_esm_module(key, &module_source, resolve)
+    })
 }
 
 /// Empties every `action(…)` call: the body is the server's, and must not be
@@ -5146,7 +5332,10 @@ fn react_realm_fragments() -> Rc<Vec<PreludeFragment>> {
                     "globalThis.process = { env: { NODE_ENV: 'production' } };",
                 ),
             ),
-            PreludeFragment::new("the React realm's linker", npm_record_linker_script()),
+            PreludeFragment::new(
+                "the React realm's linker",
+                format!("{}\n{}", npm_record_linker_script(), island_record_helpers()),
+            ),
             PreludeFragment::new("the React realm's renderer", REACT_SSR_GLOBALS.to_string()),
         ]);
     }

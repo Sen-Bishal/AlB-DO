@@ -23,11 +23,9 @@
 use dom_render_compiler::bundler::client_npm::{
     build_client_npm_graph, client_shake_options, ClientIsland,
 };
-use dom_render_compiler::bundler::npm::{
-    bundle_npm_dependency, bundle_npm_dependency_for_demand, NpmArtifact, ShakeOptions,
-};
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use dom_render_compiler::bundler::island_link::{link_packages, LinkedSpecifier, Output};
+use dom_render_compiler::bundler::npm::{bundle_npm_dependency, NpmArtifact, ShakeOptions};
+use std::path::{Path, PathBuf};
 
 fn corpus() -> Option<PathBuf> {
     let dir = PathBuf::from(
@@ -37,8 +35,30 @@ fn corpus() -> Option<PathBuf> {
     dir.join("node_modules").is_dir().then_some(dir)
 }
 
-fn demand(names: &[&str]) -> BTreeSet<String> {
-    names.iter().map(|name| (*name).to_string()).collect()
+/// One specifier, linked the way an island's is.
+fn linked(
+    dir: &Path,
+    specifier: &str,
+    names: &[&str],
+    options: &ShakeOptions,
+) -> Result<LinkedSpecifier, String> {
+    let names = names.iter().map(|name| (*name).to_string()).collect();
+    link_packages(
+        dir,
+        &[(specifier.to_string(), names)].into(),
+        options,
+        Output::Engine,
+    )
+    .remove(specifier)
+    .expect("asked for")
+}
+
+fn artifacts(linked: &LinkedSpecifier) -> Vec<NpmArtifact> {
+    linked
+        .records
+        .iter()
+        .map(|record| (*record.artifact).clone())
+        .collect()
 }
 
 /// The headline. One icon must not cost the whole icon set.
@@ -52,18 +72,13 @@ fn one_lucide_icon_does_not_drag_in_the_whole_set() {
 
     let whole = bundle_npm_dependency(&dir, "lucide-react", &ShakeOptions::default())
         .expect("bundles whole");
-    let shaken = bundle_npm_dependency_for_demand(
-        &dir,
-        "lucide-react",
-        &demand(&["Check"]),
-        &ShakeOptions::default(),
-    )
-    .expect("bundles shaken");
+    let shaken =
+        linked(&dir, "lucide-react", &["Check"], &ShakeOptions::default()).expect("bundles shaken");
 
     eprintln!(
         "lucide-react: whole = {} artifacts, shaken for `Check` = {}",
         whole.artifacts.len(),
-        shaken.artifacts.len()
+        artifacts(&shaken).len()
     );
     // 🔑 **Bytes, not just files.** A file count is a proxy; what a user
     // downloads is bytes, and reporting the proxy is how a saving gets
@@ -72,8 +87,7 @@ fn one_lucide_icon_does_not_drag_in_the_whole_set() {
     let bytes = |artifacts: &[dom_render_compiler::bundler::npm::NpmArtifact]| -> usize {
         artifacts.iter().map(|a| a.script.len()).sum()
     };
-    let own: Vec<_> = shaken
-        .artifacts
+    let own: Vec<_> = artifacts(&shaken)
         .iter()
         .filter(|a| a.key.contains("lucide-react@"))
         .cloned()
@@ -81,23 +95,19 @@ fn one_lucide_icon_does_not_drag_in_the_whole_set() {
     eprintln!(
         "    bytes: whole {} · shaken {} · of which lucide's own {} ({} files)",
         bytes(&whole.artifacts),
-        bytes(&shaken.artifacts),
+        bytes(&artifacts(&shaken)),
         bytes(&own),
         own.len()
     );
-    for artifact in &shaken.artifacts {
+    for artifact in &artifacts(&shaken) {
         eprintln!("    · {:>8} B  {}", artifact.script.len(), artifact.key);
     }
 
     assert!(
-        !shaken.taken_whole,
-        "lucide-react declares sideEffects:false"
-    );
-    assert!(
-        shaken.artifacts.len() * 20 < whole.artifacts.len(),
+        artifacts(&shaken).len() * 20 < whole.artifacts.len(),
         "shaking must be an order-of-magnitude saving, not a rounding error: \
          {} vs {}",
-        shaken.artifacts.len(),
+        artifacts(&shaken).len(),
         whole.artifacts.len()
     );
 
@@ -110,8 +120,7 @@ fn one_lucide_icon_does_not_drag_in_the_whole_set() {
         check.record_key
     );
     assert!(
-        !shaken
-            .artifacts
+        !artifacts(&shaken)
             .iter()
             .any(|a| a.key.ends_with("icons/index.js")),
         "the 854-line barrel must not be emitted — nothing points at it"
@@ -127,32 +136,26 @@ fn two_icons_share_one_graph() {
         return;
     };
 
-    let one = bundle_npm_dependency_for_demand(
+    let one = linked(&dir, "lucide-react", &["Check"], &ShakeOptions::default()).expect("bundles");
+    let two = linked(
         &dir,
         "lucide-react",
-        &demand(&["Check"]),
-        &ShakeOptions::default(),
-    )
-    .expect("bundles");
-    let two = bundle_npm_dependency_for_demand(
-        &dir,
-        "lucide-react",
-        &demand(&["Check", "ArrowLeft"]),
+        &["Check", "ArrowLeft"],
         &ShakeOptions::default(),
     )
     .expect("bundles");
 
     eprintln!(
         "lucide-react: 1 icon = {} artifacts, 2 icons = {}",
-        one.artifacts.len(),
-        two.artifacts.len()
+        artifacts(&one).len(),
+        artifacts(&two).len()
     );
     assert!(
-        two.artifacts.len() > one.artifacts.len(),
+        artifacts(&two).len() > artifacts(&one).len(),
         "a second icon must add its own file"
     );
     assert!(
-        two.artifacts.len() < one.artifacts.len() * 2,
+        artifacts(&two).len() < artifacts(&one).len() * 2,
         "the shared helper must not be duplicated per icon"
     );
 }
@@ -168,48 +171,32 @@ fn one_date_fns_function_does_not_drag_in_the_library() {
 
     let whole =
         bundle_npm_dependency(&dir, "date-fns", &ShakeOptions::default()).expect("bundles whole");
-    let shaken = bundle_npm_dependency_for_demand(
-        &dir,
-        "date-fns",
-        &demand(&["format"]),
-        &ShakeOptions::default(),
-    )
-    .expect("bundles shaken");
+    let shaken =
+        linked(&dir, "date-fns", &["format"], &ShakeOptions::default()).expect("bundles shaken");
 
     eprintln!(
         "date-fns: whole = {} artifacts, shaken for `format` = {}",
         whole.artifacts.len(),
-        shaken.artifacts.len()
+        artifacts(&shaken).len()
     );
     assert!(
-        shaken.artifacts.len() < whole.artifacts.len(),
+        artifacts(&shaken).len() < whole.artifacts.len(),
         "shaking must remove something"
     );
 }
 
-/// A package that does **not** declare `sideEffects: false` is taken whole, and
-/// says so. Silently dropping a file that installs a polyfill on import is the
-/// failure mode this refusal exists to prevent.
+/// A package that does **not** declare `sideEffects: false` still binds; what it
+/// keeps is pinned in `bundler::npm`.
 #[test]
 #[ignore = "needs a real node_modules; see the module docs"]
-fn a_package_without_a_side_effect_declaration_is_taken_whole() {
+fn a_package_without_a_side_effect_declaration_binds() {
     let Some(dir) = corpus() else {
         eprintln!("SKIP: no corpus on disk");
         return;
     };
 
     // `clsx` ships no `sideEffects` field.
-    let shaken = bundle_npm_dependency_for_demand(
-        &dir,
-        "clsx",
-        &demand(&["default"]),
-        &ShakeOptions::default(),
-    )
-    .expect("bundles");
-    assert!(
-        shaken.taken_whole,
-        "without the declaration the package must not be shaken"
-    );
+    let shaken = linked(&dir, "clsx", &["default"], &ShakeOptions::default()).expect("bundles");
     assert!(shaken.bindings.contains_key("default"));
 }
 
@@ -223,10 +210,10 @@ fn an_unexported_name_is_a_build_error() {
         return;
     };
 
-    let err = bundle_npm_dependency_for_demand(
+    let err = linked(
         &dir,
         "lucide-react",
-        &demand(&["NoSuchIconExistsAnywhere"]),
+        &["NoSuchIconExistsAnywhere"],
         &ShakeOptions::default(),
     )
     .expect_err("an unexported name must not resolve");
@@ -262,33 +249,23 @@ fn externalising_react_collapses_the_client_payload() {
         return;
     };
 
-    let server = bundle_npm_dependency_for_demand(
-        &dir,
-        "lucide-react",
-        &demand(&["Check"]),
-        &ShakeOptions::default(),
-    )
-    .expect("server-shaped bundle");
-    let client = bundle_npm_dependency_for_demand(
-        &dir,
-        "lucide-react",
-        &demand(&["Check"]),
-        &client_shake_options(),
-    )
-    .expect("client-shaped bundle");
+    let server = linked(&dir, "lucide-react", &["Check"], &ShakeOptions::default())
+        .expect("server-shaped bundle");
+    let client = linked(&dir, "lucide-react", &["Check"], &client_shake_options())
+        .expect("client-shaped bundle");
 
     eprintln!(
         "lucide-react `Check`: server-shaped {} B / {} files → client-shaped {} B / {} files",
-        total_bytes(&server.artifacts),
-        server.artifacts.len(),
-        total_bytes(&client.artifacts),
-        client.artifacts.len()
+        total_bytes(&artifacts(&server)),
+        artifacts(&server).len(),
+        total_bytes(&artifacts(&client)),
+        artifacts(&client).len()
     );
-    for artifact in &client.artifacts {
+    for artifact in &artifacts(&client) {
         eprintln!("    · {:>8} B  {}", artifact.script.len(), artifact.key);
     }
 
-    let keys: Vec<&str> = client.artifacts.iter().map(|a| a.key.as_str()).collect();
+    let keys: Vec<String> = artifacts(&client).into_iter().map(|a| a.key).collect();
     assert!(
         !keys.iter().any(|key| key.starts_with("npm:react@")),
         "react must be externalised, not bundled: {keys:?}"
@@ -303,10 +280,10 @@ fn externalising_react_collapses_the_client_payload() {
          NODE_ENV folding removes: {keys:?}"
     );
     assert!(
-        total_bytes(&client.artifacts) * 4 < total_bytes(&server.artifacts),
+        total_bytes(&artifacts(&client)) * 4 < total_bytes(&artifacts(&server)),
         "externalisation must be a step change, not a trim: {} vs {}",
-        total_bytes(&client.artifacts),
-        total_bytes(&server.artifacts)
+        total_bytes(&artifacts(&client)),
+        total_bytes(&artifacts(&server))
     );
 }
 
@@ -321,15 +298,10 @@ fn the_node_env_fold_drops_the_development_arm() {
         return;
     };
 
-    let client = bundle_npm_dependency_for_demand(
-        &dir,
-        "lucide-react",
-        &demand(&["Check"]),
-        &client_shake_options(),
-    )
-    .expect("client-shaped bundle");
+    let client = linked(&dir, "lucide-react", &["Check"], &client_shake_options())
+        .expect("client-shaped bundle");
 
-    let keys: Vec<&str> = client.artifacts.iter().map(|a| a.key.as_str()).collect();
+    let keys: Vec<String> = artifacts(&client).into_iter().map(|a| a.key).collect();
     if keys.iter().any(|key| key.starts_with("npm:prop-types@")) {
         assert!(
             !keys
