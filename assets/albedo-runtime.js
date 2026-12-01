@@ -775,6 +775,9 @@ export class Bakabox {
   }
 
   _opSlotSet({ slotId, value }) {
+    // A React island reads the value itself; nothing of it is painted here.
+    const live = globalThis.__albedo_live;
+    if (live) live.set(slotId, this._decodeBytes(value));
     const sites = this.slots.get(slotId);
     if (!sites || sites.length === 0) {
       // No bindings yet — common during initial paint where

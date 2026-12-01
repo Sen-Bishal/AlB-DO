@@ -165,6 +165,43 @@ pub enum TopicSpec {
     },
 }
 
+impl TopicSpec {
+    /// What a React island's bundle calls this read by, until a request says
+    /// which topic it is. An island draws many components, whose binding names
+    /// collide; the read itself does not.
+    #[must_use]
+    pub fn lookup_key(&self) -> String {
+        match self {
+            Self::Static(topic) => topic.clone(),
+            Self::Partition {
+                collection,
+                column,
+                key,
+            } => {
+                let key = match key {
+                    KeySource::Param(name) => format!("params.{name}"),
+                    KeySource::Identity => "user.id".to_string(),
+                };
+                format!("{collection}.{column}={key}")
+            }
+            Self::Source {
+                source,
+                route,
+                args,
+            } => {
+                let args: Vec<String> = args
+                    .iter()
+                    .map(|(name, value)| match value {
+                        SourceArg::Param(param) => format!("{name}=params.{param}"),
+                        SourceArg::Literal(text) => format!("{name}={text:?}"),
+                    })
+                    .collect();
+                format!("{source}.{route}({})", args.join(","))
+            }
+        }
+    }
+}
+
 /// One `useSharedSlot` call extracted from a component body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedSlotBinding {
@@ -900,6 +937,33 @@ fn describe_expr(expr: &Expr) -> String {
 /// pattern, same import pins — so the extractor and this rewrite cannot
 /// disagree about which calls are shared slots.
 pub fn rewrite_shared_slot_topic_args(module: &mut Module) {
+    rewrite_topic_args(module, None);
+}
+
+/// [`rewrite_shared_slot_topic_args`] for a React island's bundle: a topic only
+/// a request can name is looked up by what is read ([`TopicSpec::lookup_key`]),
+/// not by the component-local name it is bound to.
+pub fn rewrite_shared_slot_topic_args_by_read(module: &mut Module) {
+    let keys = crate::transforms::forge_queries::legacy_shared_slot_index(module).keys;
+    let mut imports: HashMap<String, ImportBinding> = HashMap::new();
+    for source in [FORGE_BINDINGS_MODULE, SOURCE_BINDINGS_MODULE] {
+        for (local, export_name) in import_locals(module, source) {
+            imports.insert(
+                local,
+                ImportBinding {
+                    source: source.to_string(),
+                    export_name,
+                },
+            );
+        }
+    }
+    rewrite_topic_args(module, Some((imports, keys)));
+}
+
+fn rewrite_topic_args(
+    module: &mut Module,
+    by_read: Option<(HashMap<String, ImportBinding>, SiteKeys)>,
+) {
     let Some(hook_local) = local_name_for(module, "albedo", "useSharedSlot") else {
         return;
     };
@@ -913,6 +977,7 @@ pub fn rewrite_shared_slot_topic_args(module: &mut Module) {
         collections,
         sources,
         sites,
+        by_read,
     });
 }
 
@@ -1003,9 +1068,30 @@ struct TopicArgRewriter {
     sources: HashMap<String, String>,
     /// R5-7 · the legacy FORGE reads (see `forge_queries::legacy_shared_slot_sites`).
     sites: std::collections::HashSet<u32>,
+    /// How to read a call's spec, when lookups are by what is read.
+    by_read: Option<(HashMap<String, ImportBinding>, SiteKeys)>,
 }
 
 impl TopicArgRewriter {
+    /// What to look `call`'s topic up by.
+    fn lookup_name(&self, call: &CallExpr, binding: &str) -> Option<String> {
+        let Some((imports, keys)) = &self.by_read else {
+            return Some(binding.to_string());
+        };
+        let spec = if self.is_where_on_collection(call) {
+            extract_partition(call, &None, imports, true, keys)
+        } else {
+            let Callee::Expr(callee) = &call.callee else {
+                return None;
+            };
+            let Expr::Member(member) = unwrap_parens(callee) else {
+                return None;
+            };
+            extract_source(call, member, &None, imports)
+        };
+        spec.ok().map(|spec| spec.lookup_key())
+    }
+
     /// The replacement for this call's topic argument, or `None` to leave it be.
     fn folded_arg(&self, call: &CallExpr, binding: &str) -> Option<Expr> {
         let arg = unwrap_parens(&call.args.first()?.expr);
@@ -1031,7 +1117,8 @@ impl TopicArgRewriter {
                 if (self.is_where_on_collection(inner) && legacy)
                     || self.is_source_route_call(inner) =>
             {
-                Some(topic_lookup_expr(binding))
+                self.lookup_name(inner, binding)
+                    .map(|name| topic_lookup_expr(&name))
             }
             _ => None,
         }

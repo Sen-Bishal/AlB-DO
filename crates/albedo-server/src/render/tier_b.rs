@@ -150,6 +150,23 @@ pub trait TierBRenderRegistry: Send + Sync {
         data: &HashMap<String, Value>,
     ) -> Result<String, RenderError>;
 
+    /// Render a React island, with what it reads live on this request. Returns
+    /// the markup and the live data it was drawn from, as JSON — the second
+    /// whether or not the first succeeded, since the browser draws what a
+    /// server could not.
+    async fn call_react(
+        &self,
+        render_fn: &str,
+        props: &Value,
+        _reads: &ReactReads,
+        _ctx: &RequestContext,
+    ) -> (Result<String, RenderError>, String) {
+        (
+            self.call(render_fn, props, &HashMap::new()).await,
+            dom_render_compiler::runtime::quickjs_engine::NO_LIVE_DATA.to_string(),
+        )
+    }
+
     /// Gate 2 · B slice 3 — evaluate a route's `generateMetadata(props)` export
     /// to its raw metadata object (the Next.js `Metadata` shape). `key` is the
     /// boot-plan key the route's metadata module was registered under. Returns
@@ -161,6 +178,40 @@ pub trait TierBRenderRegistry: Send + Sync {
         _props: &Value,
     ) -> Result<Option<Value>, RenderError> {
         Ok(None)
+    }
+}
+
+/// What a route's React islands read live, and the columns its pages may be sent.
+#[derive(Debug, Clone, Default)]
+pub struct ReactReads {
+    pub topics: Vec<String>,
+    /// With each `binding` its [`PartitionTopicSpec::lookup_key`].
+    pub partitions: Vec<dom_render_compiler::manifest::schema::PartitionTopicSpec>,
+    /// As `partitions`.
+    pub sources: Vec<dom_render_compiler::manifest::schema::SourceTopicSpec>,
+    pub columns: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl ReactReads {
+    #[must_use]
+    pub fn of(route: &dom_render_compiler::manifest::schema::RouteManifest) -> Self {
+        let mut reads = Self {
+            topics: route.react.topics.clone(),
+            partitions: route.react.partitions.clone(),
+            sources: route.react.sources.clone(),
+            columns: route.shared_slot_columns.clone(),
+        };
+        for spec in &mut reads.partitions {
+            spec.binding = spec.lookup_key();
+        }
+        for spec in &mut reads.sources {
+            spec.binding = spec.lookup_key();
+        }
+        reads
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.topics.is_empty() && self.partitions.is_empty() && self.sources.is_empty()
     }
 }
 
@@ -687,6 +738,98 @@ impl PooledTierBRenderRegistry {
         self
     }
 
+    async fn render_react(
+        &self,
+        render_fn: String,
+        ssr: dom_render_compiler::runtime::quickjs_engine::ReactIslandSsr,
+        props_json: String,
+        live_json: String,
+    ) -> Result<String, RenderError> {
+        self.pool
+            .with_engine(move |engine| {
+                engine
+                    .render_react_island(&ssr, &props_json, &live_json)
+                    .map(|output| output.html)
+                    .map_err(|err| err.to_string())
+            })
+            .await
+            .map_err(|err| err.to_string())
+            .and_then(|rendered| rendered)
+            .map_err(|diagnostic| RenderError::RegistryFailure {
+                render_fn,
+                thrown_message: diagnostic.clone(),
+                diagnostic,
+            })
+    }
+
+    /// What a route's React islands read, at its current values, for one
+    /// request: resolved from its params and principal, warmed, and cut to the
+    /// columns the route's live lane is cut to.
+    async fn live_data(&self, reads: &ReactReads, ctx: &RequestContext) -> String {
+        if reads.is_empty() {
+            return dom_render_compiler::runtime::quickjs_engine::NO_LIVE_DATA.to_string();
+        }
+        let param = |name: &str| ctx.params.get(name).map(String::as_str);
+        let partitions = dom_render_compiler::runtime::resolve_partition_topics(
+            &reads.partitions,
+            ctx.principal.as_ref(),
+            param,
+        );
+        if !partitions.is_empty() {
+            self.warmer.warm(&partitions).await;
+        }
+        let sources = match self.source_registry.as_ref() {
+            Some(registry) if !reads.sources.is_empty() => {
+                dom_render_compiler::runtime::resolve_source_topics(&reads.sources, registry, param)
+            }
+            _ => Vec::new(),
+        };
+        if !sources.is_empty() {
+            self.warmer.warm_sources(&sources).await;
+        }
+
+        let mut topics = serde_json::Map::new();
+        let mut shared = serde_json::Map::new();
+        let named = partitions
+            .iter()
+            .map(|one| (&one.binding, &one.topic))
+            .chain(sources.iter().map(|one| (&one.binding, &one.topic)));
+        for (binding, topic) in named {
+            topics.insert(binding.clone(), Value::String(topic.clone()));
+        }
+        let every = reads
+            .topics
+            .iter()
+            .chain(partitions.iter().map(|one| &one.topic))
+            .chain(sources.iter().map(|one| &one.topic));
+        for topic in every {
+            let bytes = match self.broadcast.get(topic) {
+                // Known to be behind the database: no data beats wrong data.
+                Some(entry) if !self.broadcast.is_withheld(topic) => entry.current_value(),
+                _ => Vec::new(),
+            };
+            let columns = dom_render_compiler::transforms::column_reads::columns_for_topic(
+                &reads.columns,
+                topic,
+            );
+            let bytes = match columns {
+                Some(columns) => dom_render_compiler::runtime::project_value(
+                    &bytes,
+                    &columns.iter().cloned().collect(),
+                ),
+                None => bytes,
+            };
+            shared.insert(
+                topic.clone(),
+                serde_json::json!({
+                    "slot": dom_render_compiler::runtime::broadcast_slot_id(topic).0,
+                    "value": serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+                }),
+            );
+        }
+        serde_json::json!({ "topics": topics, "shared": shared }).to_string()
+    }
+
     /// APERTURE · resolve this component's source bindings against the `params`
     /// the route matched.
     ///
@@ -861,21 +1004,13 @@ impl TierBRenderRegistry for PooledTierBRenderRegistry {
                 return Ok(String::new());
             };
             return self
-                .pool
-                .with_engine(move |engine| {
-                    engine
-                        .render_react_island(&ssr, &props_json)
-                        .map(|output| output.html)
-                        .map_err(|err| err.to_string())
-                })
-                .await
-                .map_err(|err| err.to_string())
-                .and_then(|rendered| rendered)
-                .map_err(|diagnostic| RenderError::RegistryFailure {
-                    render_fn: render_fn_owned,
-                    thrown_message: diagnostic.clone(),
-                    diagnostic,
-                });
+                .render_react(
+                    render_fn_owned,
+                    ssr,
+                    props_json,
+                    dom_render_compiler::runtime::quickjs_engine::NO_LIVE_DATA.to_string(),
+                )
+                .await;
         }
 
         // PRISM · resolve this request's partitions, then materialise them
@@ -957,6 +1092,25 @@ impl TierBRenderRegistry for PooledTierBRenderRegistry {
             thrown_message: failure.thrown_message,
             diagnostic: failure.diagnostic,
         })
+    }
+
+    async fn call_react(
+        &self,
+        render_fn: &str,
+        props: &Value,
+        reads: &ReactReads,
+        ctx: &RequestContext,
+    ) -> (Result<String, RenderError>, String) {
+        let live = self.live_data(reads, ctx).await;
+        let Some(Some(Some(ssr))) = self.plan.get(render_fn).map(|plan| plan.react.clone()) else {
+            // No server build of this React, or no plan: the browser draws it.
+            return (Ok(String::new()), live);
+        };
+        let props_json = serde_json::to_string(props).unwrap_or_else(|_| "{}".to_string());
+        let html = self
+            .render_react(render_fn.to_string(), ssr, props_json, live.clone())
+            .await;
+        (html, live)
     }
 
     async fn call_metadata(&self, key: &str, props: &Value) -> Result<Option<Value>, RenderError> {

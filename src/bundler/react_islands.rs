@@ -21,7 +21,7 @@ use crate::bundler::react_use::is_react_specifier;
 use crate::runtime::engine::stable_source_hash;
 use crate::runtime::quickjs_engine::{
     island_record_helpers, npm_record_linker_script, resolve_relative_module, ReactIslandSsr,
-    ReactRecord,
+    ReactRecord, REACT_LIVE_STORE,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -72,8 +72,18 @@ const REACT_BRIDGE: &str = r#"
     var carried = root.getAttribute('data-albedo-props');
     if (carried) { try { props = JSON.parse(carried); } catch (_e) {} }
     var React = value(island.react);
+    // What the server drew it from, beside its root.
+    var beside = root.nextElementSibling;
+    var seeded = beside && beside.hasAttribute('data-albedo-live')
+      ? g.__albedo_live.seed(JSON.parse(beside.textContent)) : null;
     var client = value(island.client);
     var element = React.createElement(g.__albedo_require_record(island.entry)['default'], props);
+    for (var i = island.around.length - 1; i >= 0; i--) {
+      element = React.createElement(g.__albedo_require_record(island.around[i])['default'], null, element);
+    }
+    if (seeded && g.__albedo_is_npm_module('react-app:albedo')) {
+      element = g.__albedo_require_record('react-app:albedo').__albedo_seeded(seeded, element);
+    }
     var options = { identifierPrefix: island.prefix };
     if (root.firstChild) { client.hydrateRoot(root, element, options); }
     else { client.createRoot(root, options).render(element); }
@@ -95,7 +105,7 @@ const REACT_BRIDGE: &str = r#"
 #[must_use]
 pub fn build_react_runtime_script() -> String {
     format!(
-        "{linker}\n{records}\n(function() {{\n  if (typeof globalThis.process === 'undefined') {{\n    \
+        "{linker}\n{records}\n{REACT_LIVE_STORE}\n(function() {{\n  if (typeof globalThis.process === 'undefined') {{\n    \
          globalThis.process = Object.freeze({{ env: Object.freeze({{ NODE_ENV: '{env}' }}) }});\n  \
          }}\n  if (typeof globalThis.global === 'undefined') {{ globalThis.global = globalThis; }}\n\
          }})();\n{REACT_BRIDGE}",
@@ -132,10 +142,19 @@ impl ReactIsland {
         format!("a{component_id:x}-")
     }
 
-    /// The inline script that names the island to the bridge.
+    /// The record its module is registered under.
     #[must_use]
-    pub fn registration(&self, component_id: u64) -> String {
+    pub fn entry_key(&self) -> &str {
+        &self.entry_key
+    }
+
+    /// The inline script that names the island to the bridge. `providers` are
+    /// the layouts' around it, outermost first.
+    #[must_use]
+    pub fn registration(&self, component_id: u64, providers: &[&Self]) -> String {
+        let around: Vec<&str> = providers.iter().map(|one| one.entry_key()).collect();
         let island = serde_json::json!({
+            "around": around,
             "entry": self.entry_key,
             "react": self.react_key,
             "client": self.client_key,
@@ -149,16 +168,25 @@ impl ReactIsland {
     pub(crate) fn ssr(
         &self,
         component_id: u64,
+        providers: &[&Self],
         files: &BTreeMap<String, ReactRecord>,
     ) -> Option<ReactIslandSsr> {
         let half = self.ssr.as_ref()?;
+        let mut records = half.records.clone();
+        let mut around = Vec::new();
+        for provider in providers {
+            let provider = provider.ssr.as_ref()?;
+            records.extend(provider.records.iter().cloned());
+            around.push(provider.entry_key.clone());
+        }
         Some(ReactIslandSsr {
             records: Arc::new(
-                half.records
+                records
                     .iter()
                     .filter_map(|key| files.get(key).cloned())
                     .collect(),
             ),
+            around,
             entry_key: half.entry_key.clone(),
             react_key: half.react_key.clone(),
             renderer_key: half.renderer_key.clone(),
@@ -604,9 +632,19 @@ fn albedo_record(react_key: &str) -> NpmArtifact {
          rest['data-albedo-link'] = true;\n    \
          return React.createElement('a', rest);\n  }};\n  \
          exports.action = function action() {{ return undefined; }};\n  \
-         exports.useSharedSlot = function useSharedSlot() {{\n    \
-         throw new Error('useSharedSlot is not available in a component that runs on React; \
-         read it in a parent component and pass the value as a prop');\n  }};\n}};",
+         const live = globalThis.__albedo_live;\n  \
+         const Seeded = React.createContext ? React.createContext(null) : null;\n  \
+         exports.__albedo_seeded = function(values, element) {{\n    \
+         return Seeded ? React.createElement(Seeded.Provider, {{ value: values }}, element) : element;\n  }};\n  \
+         exports.useSharedSlot = function useSharedSlot(read) {{\n    \
+         const seeded = React.useContext(Seeded);\n    \
+         const topic = read === null || read === undefined ? '' : String(read);\n    \
+         if (topic !== '' && !live.knows(topic)) {{\n      \
+         throw new Error('useSharedSlot: nothing on this page reads \"' + topic + '\". Call it in a component, \
+         not in a helper: a page is given what its components read');\n    }}\n    \
+         const now = function() {{ return live.read(topic); }};\n    \
+         return React.useSyncExternalStore(live.subscribe(topic), now, function() {{\n      \
+         return seeded && topic in seeded ? seeded[topic] : live.read(topic);\n    }});\n  }};\n}};",
         key = js(ALBEDO_RECORD_KEY),
         react = js(react_key),
     );

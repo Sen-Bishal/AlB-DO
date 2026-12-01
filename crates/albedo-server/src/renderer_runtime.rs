@@ -132,6 +132,9 @@ pub struct RequestIsland {
     pub dynamic_prop_keys: Vec<String>,
     /// How it was served at boot, which is how it is served again.
     pub render: IslandRender,
+    /// What the React islands of its route read live, when they read anything:
+    /// such an island is drawn on every request.
+    pub reads: Option<std::sync::Arc<crate::render::tier_b::ReactReads>>,
 }
 
 /// The two ways an island reaches the page — see
@@ -163,6 +166,44 @@ pub fn react_island_html(
         component_id,
         request_props,
     )
+}
+
+/// The modules of the providers around a route's React islands, outermost first.
+fn provider_paths(
+    index: &ComponentIndex<'_>,
+    route: &dom_render_compiler::manifest::schema::RouteManifest,
+) -> Vec<String> {
+    route
+        .react
+        .provider_layouts
+        .iter()
+        .filter_map(|id| index.by_key.get(id))
+        .map(|layout| {
+            dom_render_compiler::transforms::layout_providers::providers_path(&layout.module_path)
+        })
+        .collect()
+}
+
+/// Live data beside an island's root: what its markup was drawn from.
+#[must_use]
+pub fn live_data_html(live_json: &str) -> String {
+    format!(
+        "<script type=\"application/json\" data-albedo-live>{}</script>",
+        // Inert JSON, but the parser still ends it at `</script`.
+        live_json.replace('<', "\\u003c")
+    )
+}
+
+/// [`island_plan_key`] for a React island inside its layouts' providers: one
+/// island may sit under different layouts on different routes.
+#[must_use]
+pub fn react_plan_key(component_name: &str, providers: &[String]) -> String {
+    let mut key = island_plan_key(component_name);
+    for provider in providers {
+        key.push('|');
+        key.push_str(provider);
+    }
+    key
 }
 
 /// The render-plan key an island is registered under for per-request SSR.
@@ -555,11 +596,11 @@ impl RendererRuntime {
         let Some(ssr) = ssr else {
             return String::new();
         };
-        match self
-            .renderer
-            .engine_mut()
-            .render_react_island(ssr, &props_json)
-        {
+        match self.renderer.engine_mut().render_react_island(
+            ssr,
+            &props_json,
+            dom_render_compiler::runtime::quickjs_engine::NO_LIVE_DATA,
+        ) {
             Ok(output) => output.html,
             Err(err) => {
                 self.island_ssr_failures.push(IslandRenderFailure {
@@ -620,7 +661,12 @@ impl RendererRuntime {
         // only), so phase 2 is free to take `&mut self.renderer` to render.
         let index = ComponentIndex::new(&self.manifest.components);
 
-        let mut routes: Vec<(String, Vec<IslandMeta>)> = Vec::new();
+        let mut routes: Vec<(
+            String,
+            Vec<IslandMeta>,
+            Vec<String>,
+            Option<std::sync::Arc<crate::render::tier_b::ReactReads>>,
+        )> = Vec::new();
         for (path, route) in &self.manifest.routes {
             let route_claimed = claimed.get(path);
             let mut islands = Vec::new();
@@ -658,7 +704,11 @@ impl RendererRuntime {
                 });
             }
             if !islands.is_empty() {
-                routes.push((path.clone(), islands));
+                let reads = route
+                    .react
+                    .reads()
+                    .then(|| std::sync::Arc::new(crate::render::tier_b::ReactReads::of(route)));
+                routes.push((path.clone(), islands, provider_paths(&index, route), reads));
             }
         }
 
@@ -702,10 +752,11 @@ impl RendererRuntime {
         let empty_npm_bindings = ClientNpmBindings::default();
 
         let mut blocks = HashMap::new();
-        for (path, islands) in routes {
+        for (path, islands, providers, reads) in routes {
             let mut placeholders = Vec::new();
             let paths = || islands.iter().map(|island| island.module_path.as_str());
             let mut scripts = String::new();
+            let on_react = paths().any(|path| self.client_npm.react_island(path).is_some());
             if self.client_npm.needs_small_runtime(paths()) {
                 scripts.push_str("<script src=\"/_albedo/client.js\"></script>");
             }
@@ -714,13 +765,14 @@ impl RendererRuntime {
             // that order is the dependency order: an island calls
             // `__albedo_require_record`, which the runtime defines, against
             // factories the chunks registered.
-            let chunk_urls = self.client_npm.chunk_urls_for(paths());
+            let around = providers.iter().filter(|_| on_react).map(String::as_str);
+            let chunk_urls = self.client_npm.chunk_urls_for(paths().chain(around));
             if self.client_npm.needs_npm_runtime(paths()) {
                 scripts.push_str(&format!(
                     "<script src=\"{CLIENT_NPM_RUNTIME_URL}\"></script>"
                 ));
             }
-            if paths().any(|path| self.client_npm.react_island(path).is_some()) {
+            if on_react {
                 scripts.push_str(&format!("<script src=\"{REACT_RUNTIME_URL}\"></script>"));
             }
             for url in chunk_urls {
@@ -734,7 +786,12 @@ impl RendererRuntime {
             let mut request_islands = HashMap::new();
 
             for island in &islands {
-                let react = self.client_npm.react_island(&island.module_path).cloned();
+                let react = self.client_npm.react_registration(
+                    &island.module_path,
+                    island.component_id,
+                    &providers,
+                );
+                let plan_key = react_plan_key(&island.component_name, &providers);
                 request_islands.insert(
                     island.placeholder_id.clone(),
                     RequestIsland {
@@ -742,7 +799,7 @@ impl RendererRuntime {
                         dynamic_prop_keys: island.dynamic_prop_keys.clone(),
                         render: if react.is_some() {
                             IslandRender::React {
-                                plan_key: island_plan_key(&island.component_name),
+                                plan_key,
                                 component_id: island.component_id,
                             }
                         } else {
@@ -751,15 +808,20 @@ impl RendererRuntime {
                                 component_id: island.component_id,
                             }
                         },
+                        reads: reads.clone().filter(|_| react.is_some()),
                     },
                 );
                 let boot_props = boot_island_props(&island.props, &island.dynamic_prop_keys);
-                if let Some(react) = react {
+                if let Some(registration) = react {
+                    // One that reads live data has none at boot; every request
+                    // draws it.
+                    let ssr = self
+                        .client_npm
+                        .react_ssr(&island.module_path, island.component_id, &providers)
+                        .filter(|_| reads.is_none());
                     let html = self.render_react_island_html(
                         &island.module_path,
-                        self.client_npm
-                            .react_ssr(&island.module_path, island.component_id)
-                            .as_ref(),
+                        ssr.as_ref(),
                         &boot_props,
                     );
                     placeholders.push((
@@ -767,9 +829,7 @@ impl RendererRuntime {
                         react_island_html(&html, island.component_id, None),
                     ));
                     scripts.push_str("<script>");
-                    scripts.push_str(&escape_inline_script(
-                        &react.registration(island.component_id),
-                    ));
+                    scripts.push_str(&escape_inline_script(&registration));
                     scripts.push_str("</script>");
                     plan_islands.push(HydrationIslandPlan {
                         component_id: island.component_id,
@@ -975,6 +1035,7 @@ impl RendererRuntime {
                         render: IslandRender::Binding {
                             entry: entry.to_string(),
                         },
+                        reads: None,
                     },
                 );
             }
@@ -1089,6 +1150,7 @@ impl RendererRuntime {
             // source changed, so the two never see each other's — at the cost
             // of a recompile when one engine alternates between them.
             let no_client_references = HashMap::new();
+            let providers = provider_paths(&index, route);
             for node in &route.tier_c {
                 let react =
                     index
@@ -1098,17 +1160,21 @@ impl RendererRuntime {
                             Some(component)
                         });
                 if let Some(component) = react {
-                    plan.entry(island_plan_key(
+                    plan.entry(react_plan_key(
                         &dom_render_compiler::manifest::schema::qualified_component_name(
                             &node.component_id,
                             node.component_key,
                         ),
+                        &providers,
                     ))
                     .or_insert_with(|| {
                         crate::render::tier_b::TierBEntryPlan::for_react(
                             &component.module_path,
-                            self.client_npm
-                                .react_ssr(&component.module_path, component.id),
+                            self.client_npm.react_ssr(
+                                &component.module_path,
+                                component.id,
+                                &providers,
+                            ),
                         )
                     });
                     continue;

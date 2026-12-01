@@ -1419,8 +1419,10 @@ fn measure_client_bytes(
             ));
             continue;
         };
-        if let Some(react) = npm_graph.react_island(&component.module_path) {
-            let bytes = react.registration(component.id).len() as u64;
+        if let Some(registration) =
+            npm_graph.react_registration(&component.module_path, component.id, &[])
+        {
+            let bytes = registration.len() as u64;
             tier_c_island_bytes = tier_c_island_bytes.saturating_add(bytes);
             tier_c_measured += 1;
             continue;

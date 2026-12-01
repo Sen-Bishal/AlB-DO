@@ -10,7 +10,9 @@
 //! - imports something from `react` or `react-dom` the small runtime lacks, or
 //! - renders a component from such a module and hands it children, a spread or a callback. Those
 //!   are not data, so they cannot cross from a server render to a browser one; the boundary moves
-//!   up to the module that does it.
+//!   up to the module that does it, or
+//! - reads what a layout provides ([`crate::transforms::layout_providers`]): it imports the package
+//!   the provider came from, or the app's module that declares the context.
 //!
 //! A package that only draws (`lucide-react`) needs none of this: it server-
 //! renders, and costs an island nothing.
@@ -19,6 +21,7 @@ use crate::bundler::npm::{host_uses, is_bare_npm_specifier, HostUse, STAR_DEMAND
 use crate::runtime::quickjs_engine::{
     parse_module_with_fallback, resolve_relative_module, syntax_for_specifier,
 };
+use crate::transforms::layout_providers::carried;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -322,6 +325,13 @@ impl ModuleImports {
     }
 }
 
+/// Does this module, by its own imports, run on React?
+#[must_use]
+pub fn module_runs_on_react(file: &Path, source: &str) -> bool {
+    let dir = file.parent().unwrap_or(file);
+    ModuleImports::read(&file.to_string_lossy(), source).needs_react(dir)
+}
+
 fn is_package(source: &str) -> bool {
     is_bare_npm_specifier(source)
         || is_react_specifier(source)
@@ -531,6 +541,25 @@ pub fn react_modules<S: std::hash::BuildHasher + Clone + Default>(
         .filter(|(key, read)| eligible(key, read) && read.needs_react(project_root))
         .map(|(key, _)| (*key).clone())
         .collect();
+    let provided = Provided::read(&plain, &index);
+    needs.extend(provided.providers.iter().cloned());
+    for (key, read) in &imports {
+        if !eligible(key, read) {
+            continue;
+        }
+        let from_a_package = read
+            .npm
+            .keys()
+            .any(|specifier| provided.packages.contains(package_of(specifier)));
+        let from_a_context = edges.get(key).is_some_and(|edges| {
+            edges
+                .values()
+                .any(|target| provided.contexts.contains(target))
+        });
+        if from_a_package || from_a_context {
+            needs.insert((*key).clone());
+        }
+    }
 
     loop {
         // Barrels speak for what they re-export.
@@ -595,6 +624,67 @@ pub fn react_modules<S: std::hash::BuildHasher + Clone + Default>(
         needs_react: needs,
         browser_only,
     }
+}
+
+/// What the app's layouts provide.
+#[derive(Default)]
+struct Provided {
+    /// Modules of the app that are providers.
+    providers: BTreeSet<String>,
+    /// Those, and what they reach, that declare a context.
+    contexts: BTreeSet<String>,
+    /// Packages providers come from.
+    packages: BTreeSet<String>,
+}
+
+impl Provided {
+    fn read(sources: &HashMap<String, String>, index: &RelativeIndex<'_>) -> Self {
+        let mut out = Self::default();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for (layout, source) in sources {
+            let Some(carried) = carried(source) else {
+                continue;
+            };
+            let mut queue: Vec<String> = Vec::new();
+            for from in &carried.from {
+                if !from.starts_with('.') {
+                    out.packages.insert(package_of(from).to_string());
+                } else if let Some(target) = index.resolve(layout, from) {
+                    out.providers.insert(target.clone());
+                    queue.push(target);
+                }
+            }
+            while let Some(key) = queue.pop() {
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                let Some(source) = sources.get(&key) else {
+                    continue;
+                };
+                if source.contains("createContext") {
+                    out.contexts.insert(key.clone());
+                }
+                let read = ModuleImports::read(&key, source);
+                queue.extend(
+                    read.relative
+                        .iter()
+                        .filter_map(|specifier| index.resolve(&key, specifier)),
+                );
+            }
+        }
+        out
+    }
+}
+
+/// `@scope/name/deep` → `@scope/name`.
+fn package_of(specifier: &str) -> &str {
+    let slashes = if specifier.starts_with('@') { 1 } else { 0 };
+    specifier
+        .match_indices('/')
+        .nth(slashes)
+        .map_or(specifier, |(at, _)| {
+            specifier.get(..at).unwrap_or(specifier)
+        })
 }
 
 fn imports_any_package(source: &str) -> bool {
@@ -729,6 +819,18 @@ mod tests {
         let found = react_modules(Path::new("."), &app(&[island, api, shared, page]));
         assert!(found.browser_only.contains("src/api.ts"));
         assert!(!found.browser_only.contains("src/shared.ts"));
+    }
+
+    #[test]
+    fn a_scan_of_the_current_folder_resolves_like_any_other() {
+        let dialog = ("./src/ui/dialog.tsx", "import { useReducer } from 'react'; export function Dialog({ children }) { useReducer(x => x, 0); return <div>{children}</div>; }");
+        let wraps = ("./src/routes/a.tsx", "import { Dialog } from '../ui/dialog'; export default function A() { return <Dialog><p/></Dialog>; }");
+        assert_eq!(needs(&[dialog, wraps]).len(), 2);
+        let within = [
+            ("/app/./src/ui/dialog.tsx", dialog.1),
+            ("/app/./src/routes/a.tsx", wraps.1),
+        ];
+        assert_eq!(needs(&within).len(), 2);
     }
 
     #[test]

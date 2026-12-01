@@ -24,6 +24,7 @@ fn many_shared_actions_name_every_endpoint_once_on_each_affected_route() {
             shared_slot_partitions: Vec::new(),
             shared_slot_sources: Vec::new(),
             shared_slot_columns: Default::default(),
+            react: Default::default(),
             action_ids: Vec::new(),
             handler_ids: Vec::new(),
             layout_chain: Vec::new(),

@@ -27,6 +27,7 @@ pub mod events;
 pub mod forge_queries;
 pub mod form;
 pub mod hooks;
+pub mod layout_providers;
 pub mod link;
 pub mod shared_slot_lists;
 pub mod shared_slots;

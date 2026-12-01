@@ -1560,6 +1560,12 @@ impl CompiledProject {
             .unwrap_or_default()
     }
 
+    /// The source a module was read as.
+    #[must_use]
+    pub fn source_of(&self, entry: &str) -> Option<&str> {
+        self.project.module_source(entry)
+    }
+
     /// The compiled component an `entry`'s module exports by default.
     fn entry_component(&self, entry: &str) -> Option<&CompiledComponent> {
         let (module_spec, function_name) = self.project.resolve_entry_component(entry)?;

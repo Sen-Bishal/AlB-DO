@@ -11,7 +11,7 @@
 use dom_render_compiler::bundler::client_npm::{build_island_graph, ClientIsland, ClientNpmGraph};
 use dom_render_compiler::bundler::react_islands::build_react_runtime_script;
 use dom_render_compiler::runtime::engine::{BootstrapPayload, RuntimeEngine};
-use dom_render_compiler::runtime::quickjs_engine::QuickJsEngine;
+use dom_render_compiler::runtime::quickjs_engine::{QuickJsEngine, NO_LIVE_DATA};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -36,7 +36,7 @@ fn install_react(root: &Path) {
     write(
         root,
         "react/cjs/react.production.js",
-        "exports.Fragment = 'fragment'; exports.createElement = function(type, props) { var p = Object.assign({}, props); if (arguments.length > 2) { p.children = [].slice.call(arguments, 2); } return { type: type, props: p }; }; exports.useState = function(v) { return [v, function() {}]; }; exports.useReducer = function(r, v) { return [v, function() {}]; }; exports.useSyncExternalStore = function(s, get, server) { return server(); }; exports.forwardRef = function(f) { return function(p) { return f(p, null); }; }; exports.version = '18.3.1';",
+        "exports.Fragment = 'fragment'; exports.createElement = function(type, props) { var p = Object.assign({}, props); if (arguments.length > 2) { p.children = [].slice.call(arguments, 2); } return { type: type, props: p }; }; exports.useState = function(v) { return [v, function() {}]; }; exports.useReducer = function(r, v) { return [v, function() {}]; }; exports.useSyncExternalStore = function(s, get, server) { return server(); }; exports.forwardRef = function(f) { return function(p) { return f(p, null); }; }; exports.createContext = function(v) { var c = { value: v }; c.Provider = { context: c }; return c; }; exports.useContext = function(c) { return c.value; }; exports.version = '18.3.1';",
     );
     write(
         root,
@@ -71,6 +71,10 @@ function draw(node, o) {
   if (node === null || node === undefined || typeof node === 'boolean') { return ''; }
   if (Array.isArray(node)) { return node.map(function(n) { return draw(n, o); }).join(''); }
   if (typeof node !== 'object') { return String(node); }
+  if (typeof node.type === 'object' && node.type.context) {
+    var c = node.type.context, was = c.value; c.value = node.props.value;
+    try { return draw(node.props.children, o); } finally { c.value = was; }
+  }
   if (typeof node.type === 'function') { return draw(node.type(node.props), o); }
   var inner = draw(node.props.children, o);
   return node.type === 'fragment' ? inner : '<' + node.type + '>' + inner + '</' + node.type + '>';
@@ -132,9 +136,9 @@ fn engine() -> QuickJsEngine {
 }
 
 fn render(graph: &ClientNpmGraph, island: &str, props: &str) -> Result<String, String> {
-    let ssr = graph.react_ssr(island, 7).expect("has a server half");
+    let ssr = graph.react_ssr(island, 7, &[]).expect("has a server half");
     engine()
-        .render_react_island(&ssr, props)
+        .render_react_island(&ssr, props, NO_LIVE_DATA)
         .map(|out| out.html)
         .map_err(|err| err.to_string())
 }
@@ -257,10 +261,12 @@ fn endless_recursion_is_an_error_not_the_end_of_the_process() {
         &["src/Panel.tsx"],
         &[("src/Panel.tsx", "import { useReducer } from 'react'; function Loop() { return <i><Loop /></i>; } export default function Panel() { useReducer((s) => s, 0); return <Loop />; }")],
     );
-    let ssr = graph.react_ssr("src/Panel.tsx", 7).unwrap();
+    let ssr = graph.react_ssr("src/Panel.tsx", 7, &[]).unwrap();
     let mut engine = engine();
     for _ in 0..2 {
-        let err = engine.render_react_island(&ssr, "{}").unwrap_err();
+        let err = engine
+            .render_react_island(&ssr, "{}", NO_LIVE_DATA)
+            .unwrap_err();
         assert!(err.to_string().contains("stack"), "{err}");
     }
     // And the engine's ordinary limit still holds afterwards.
@@ -281,12 +287,12 @@ fn what_one_render_leaves_behind_is_not_there_for_the_next() {
         &["src/Panel.tsx"],
         &[("src/Panel.tsx", "import { useReducer } from 'react'; let seen = []; export default function Panel({ name }) { useReducer((s) => s, 0); seen.push(name); const before = globalThis.leak || 'none'; globalThis.leak = name; Array.prototype.leak = name; Promise.resolve().then(() => { globalThis.later = name; }); return <p>{seen.join()}:{before}:{typeof globalThis.later}</p>; }")],
     );
-    let ssr = graph.react_ssr("src/Panel.tsx", 7).unwrap();
+    let ssr = graph.react_ssr("src/Panel.tsx", 7, &[]).unwrap();
     let mut engine = engine();
     let before = engine.ledger_len();
     for name in ["ann", "ben"] {
         let html = engine
-            .render_react_island(&ssr, &format!(r#"{{"name":"{name}"}}"#))
+            .render_react_island(&ssr, &format!(r#"{{"name":"{name}"}}"#), NO_LIVE_DATA)
             .unwrap()
             .html;
         assert_eq!(html, format!("<p>{name}:none:undefined</p>"));
@@ -897,4 +903,152 @@ fn package_code_is_mangled_and_its_licence_is_not_lost() {
         script.contains("aPropertyName"),
         "properties keep their names"
     );
+}
+
+// ── Providers from a layout, and live data ─────────────────────────────
+
+/// The app's modules as the compiler reads them: each from disk, through the
+/// one source reader.
+fn read_app(root: &Path, files: &[(&str, &str)]) -> Vec<(String, String)> {
+    for (name, body) in files {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+    files
+        .iter()
+        .map(|(name, _)| {
+            let source =
+                dom_render_compiler::markdown::read_module_source(&root.join(name)).unwrap();
+            ((*name).to_string(), source)
+        })
+        .collect()
+}
+
+const THEME: &str = "import { createContext, useContext } from 'react'; const Theme = createContext('unprovided'); export function ThemeProvider({ name, children }) { return <Theme.Provider value={name}>{children}</Theme.Provider>; } export function useTheme() { return useContext(Theme); }";
+const THEMED: &str = "import { useTheme } from './theme'; export default function Themed() { return <p>{useTheme()}</p>; }";
+
+#[test]
+fn an_island_reads_the_context_a_layout_provides() {
+    let dir = app();
+    let read = read_app(
+        dir.path(),
+        &[
+            ("src/theme.tsx", THEME),
+            ("src/Themed.tsx", THEMED),
+            ("src/Plain.tsx", "import { useState } from 'react'; export default function Plain() { const [n] = useState(1); return <p>{n}</p>; }"),
+            ("src/routes/layout.tsx", "import { ThemeProvider } from '../theme'; const name = 'DARK'; export default function Layout() { return <body><nav>n</nav><ThemeProvider name={name}><children /></ThemeProvider></body>; }"),
+            ("src/routes/admin/layout.tsx", "import { ThemeProvider } from '../../theme'; export default function Layout() { return <ThemeProvider name=\"ADMIN\"><children /></ThemeProvider>; }"),
+        ],
+    );
+    let modules: Vec<(&str, &str)> = read
+        .iter()
+        .map(|(key, source)| (key.as_str(), source.as_str()))
+        .collect();
+    let graph = graph_of(dir.path(), &["src/Themed.tsx", "src/Plain.tsx"], &modules);
+    assert!(graph.failures().is_empty(), "{:?}", graph.failures());
+    // Reading a context a layout provides is what puts it on React.
+    assert!(graph.react_island("src/Themed.tsx").is_some());
+    assert!(graph.react_island("src/Plain.tsx").is_none());
+
+    let outer = "src/routes/layout.providers.tsx".to_string();
+    let inner = "src/routes/admin/layout.providers.tsx".to_string();
+    let drawn = |providers: &[String]| {
+        let ssr = graph.react_ssr("src/Themed.tsx", 7, providers).unwrap();
+        engine()
+            .render_react_island(&ssr, "{}", NO_LIVE_DATA)
+            .unwrap()
+            .html
+    };
+    assert_eq!(drawn(&[]), "<p>unprovided</p>");
+    assert_eq!(drawn(std::slice::from_ref(&outer)), "<p>DARK</p>");
+    assert_eq!(drawn(&[outer.clone(), inner]), "<p>ADMIN</p>");
+
+    // The page is told which providers, and loads them.
+    let registration = graph
+        .react_registration("src/Themed.tsx", 7, std::slice::from_ref(&outer))
+        .unwrap();
+    assert!(registration.contains("layout.providers."), "{registration}");
+    assert!(script_of(&graph, &outer).contains("DARK"));
+    assert!(
+        !script_of(&graph, &outer).contains("\"nav\""),
+        "the layout's markup stays on the server"
+    );
+    assert!(graph
+        .react_registration("src/Themed.tsx", 7, &["src/routes/none.tsx".to_string()])
+        .is_none());
+}
+
+const LIVE: &str = "import { useSharedSlot } from 'albedo'; import { messages } from 'albedo/forge'; import { useStore } from 'store'; export default function Live({ params }) { const all = useSharedSlot(messages); const room = useSharedSlot(messages.where({ room: params.id })); useStore(); return <p>{JSON.stringify(all)}|{JSON.stringify(room)}</p>; }";
+
+#[test]
+fn a_react_island_draws_live_data_and_follows_it() {
+    let dir = app();
+    let graph = graph_of(dir.path(), &["src/Live.tsx"], &[("src/Live.tsx", LIVE)]);
+    assert!(graph.failures().is_empty(), "{:?}", graph.failures());
+    let ssr = graph.react_ssr("src/Live.tsx", 7, &[]).unwrap();
+    let live = r#"{"topics":{"messages.room=params.id":"messages:r1"},"shared":{"messages":{"slot":11,"value":[1]},"messages:r1":{"slot":12,"value":null}}}"#;
+    let props = r#"{"params":{"id":"r1"}}"#;
+    let html = engine()
+        .render_react_island(&ssr, props, live)
+        .unwrap()
+        .html;
+    assert_eq!(html, "<p>[1]|null</p>");
+    // No topic string is in the bundle: the server names it.
+    let script = script_of(&graph, "src/Live.tsx");
+    assert!(script.contains("messages.room=params.id") && !script.contains("messages:r1"));
+
+    // A read the page was not given is an error that says so, not a blank.
+    let err = engine()
+        .render_react_island(&ssr, props, NO_LIVE_DATA)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("nothing on this page reads"), "{err}");
+    // A read the request could not resolve (a signed-out visitor) is null.
+    let unresolved = r#"{"topics":{},"shared":{"messages":{"slot":11,"value":[]}}}"#;
+    let html = engine()
+        .render_react_island(&ssr, props, unresolved)
+        .unwrap()
+        .html;
+    assert_eq!(html, "<p>[]|null</p>");
+}
+
+#[test]
+fn the_live_store_takes_the_newest_value_and_tells_only_who_it_changed_for() {
+    let mut engine = engine();
+    engine
+        .load_module(
+            "store.js",
+            &format!(
+                "{}\nexport default function Store() {{
+  var live = globalThis.__albedo_live, log = [];
+  live.set(12, '[9]');
+  var first = live.seed({{ topics: {{ 'a.b=params.c': 'a:x' }}, shared: {{ 'a:x': {{ slot: 12, value: [1] }}, b: {{ slot: 13, value: null }} }} }});
+  live.subscribe('b')(function() {{ log.push('b'); }});
+  var off = live.subscribe('a:x')(function() {{ log.push('a'); }});
+  var held = live.read('a:x');
+  live.set(12, '[9]');
+  live.set(12, '[9,10]');
+  live.set(13, '');
+  live.set(13, 'not json');
+  live.set(99, '[1]');
+  off();
+  live.set(12, '[]');
+  return [JSON.stringify(first['a:x']), JSON.stringify(held), live.topic('a.b=params.c'), String(live.topic('toString')), String(live.knows('c')), JSON.stringify(live.read('a:x')), log.join('')].join('/');
+}}",
+                live_store()
+            ),
+        )
+        .unwrap();
+    let html = engine.render_component("store.js", "{}").unwrap().html;
+    assert!(html.contains("[1]/[9]/a:x/null/false/[]/a"), "{html}");
+}
+
+/// The store out of the script a page loads.
+fn live_store() -> String {
+    let script = build_react_runtime_script();
+    let at = script.find("if (g.__albedo_live)").unwrap();
+    let from = script[..at].rfind("(function(g)").unwrap();
+    let to = script[at..].find("})(globalThis);").unwrap();
+    script[from..at + to + "})(globalThis);".len()].to_string()
 }

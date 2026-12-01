@@ -142,14 +142,25 @@ pub fn is_markdown_page(path: &Path) -> bool {
     })
 }
 
-/// A component's source as the compiler reads it: the file itself, or — for a
-/// Markdown page — the JSX module it lowers to.
+/// A component's source as the compiler reads it: the file itself; for a
+/// Markdown page, the JSX module it lowers to; for a layout, what is left without
+/// its React providers ([`crate::transforms::layout_providers`]).
 ///
 /// A page that cannot be lowered is an `InvalidData` error carrying the
 /// `path:line: message`, so every reader that already refuses an unreadable
 /// module refuses a broken page the same way, with no Markdown case of its own.
 pub fn read_module_source(path: &Path) -> std::io::Result<String> {
     let source = std::fs::read_to_string(path)?;
+    if crate::transforms::layout_providers::is_layout(path) {
+        return crate::transforms::layout_providers::server_source(path, &source).map_err(
+            |reason| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{}: {reason}", path.display()),
+                )
+            },
+        );
+    }
     if !is_markdown_page(path) {
         return Ok(source);
     }

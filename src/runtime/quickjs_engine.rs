@@ -432,6 +432,7 @@ impl QuickJsEngine {
         &mut self,
         island: &ReactIslandSsr,
         props_json: &str,
+        live_json: &str,
     ) -> RuntimeResult<RenderOutput> {
         self.ensure_initialized()?;
         // Nothing here is persistent: see `rebuild_realm`.
@@ -450,7 +451,8 @@ impl QuickJsEngine {
                     })?;
                     context.with(|ctx| {
                         crate::runtime::confinement::stack_starts_here(&ctx);
-                        let rendered = render_react_in(&ctx, island, props_json, bytecode);
+                        let rendered =
+                            render_react_in(&ctx, island, props_json, live_json, bytecode);
                         // A task the packages queued holds this realm, and would
                         // otherwise run inside some later request.
                         for _ in 0..MAX_REACT_JOBS {
@@ -4448,8 +4450,10 @@ pub(crate) fn resolve_relative_module(
     modules
         .keys()
         .find(|key| {
+            // A scan of `.` leaves it in its files' names; `base` has none.
             let normalized_key = key.replace('\\', "/");
-            candidates.contains(&normalized_key)
+            let named = normalized_key.trim_start_matches("./").replace("/./", "/");
+            candidates.contains(&named)
         })
         .cloned()
 }
@@ -5098,6 +5102,61 @@ pub(crate) fn island_record_helpers() -> String {
     .replace("@MISSING@", MODULE_MISSING_MARKER)
 }
 
+/// The page's live values, as React islands read them: seeded from the request
+/// that drew the page, kept current by the `SlotSet`s its live lane brings.
+pub(crate) const REACT_LIVE_STORE: &str = r#"
+(function(g) {
+  if (g.__albedo_live) { return; }
+  var table = function() { return Object.create(null); };
+  var topics = table(), values = table(), texts = table(), slots = table(), early = table();
+  var listeners = table(), subscribers = table();
+  function has(of, key) { return Object.prototype.hasOwnProperty.call(of, key); }
+  function put(topic, value) {
+    var text = JSON.stringify(value);
+    if (has(texts, topic) && texts[topic] === text) { return; }
+    texts[topic] = text;
+    values[topic] = value;
+    (listeners[topic] || []).slice().forEach(function(listener) { listener(); });
+  }
+  g.__albedo_live = {
+    // Returns this seed's values, by topic: what the island's markup holds.
+    seed: function(data) {
+      var seeded = table();
+      Object.keys(data.topics).forEach(function(read) { topics[read] = data.topics[read]; });
+      Object.keys(data.shared).forEach(function(topic) {
+        var one = data.shared[topic];
+        slots[one.slot] = topic;
+        // What the lane brought before this island woke is newer.
+        if (has(early, one.slot)) { put(topic, early[one.slot]); delete early[one.slot]; }
+        else if (!has(values, topic)) { put(topic, one.value); }
+        seeded[topic] = JSON.stringify(one.value) === texts[topic] ? values[topic] : one.value;
+      });
+      return seeded;
+    },
+    set: function(slot, text) {
+      var value = null;
+      try { value = text === '' ? null : JSON.parse(text); } catch (_e) { value = null; }
+      if (has(slots, slot)) { put(slots[slot], value); } else { early[slot] = value; }
+    },
+    topic: function(read) { return has(topics, read) ? topics[read] : null; },
+    knows: function(topic) { return has(values, topic); },
+    read: function(topic) { return has(values, topic) ? values[topic] : null; },
+    subscribe: function(topic) {
+      if (!subscribers[topic]) {
+        subscribers[topic] = function(listener) {
+          (listeners[topic] = listeners[topic] || []).push(listener);
+          return function() {
+            listeners[topic] = listeners[topic].filter(function(other) { return other !== listener; });
+          };
+        };
+      }
+      return subscribers[topic];
+    }
+  };
+  g.__albedo_topic = g.__albedo_live.topic;
+})(globalThis);
+"#;
+
 fn esm_to_commonjs(key: &str, source: &str) -> RuntimeResult<String> {
     esm_to_commonjs_with(key, source, false).map(|(code, _)| code)
 }
@@ -5219,7 +5278,7 @@ pub(crate) fn lower_react_app_module(specifier: &str, source: &str) -> RuntimeRe
         let top_level_mark = Mark::new();
         module.visit_mut_with(&mut resolver(unresolved_mark, top_level_mark, true));
         module.visit_mut_with(&mut strip_type());
-        crate::transforms::shared_slots::rewrite_shared_slot_topic_args(&mut module);
+        crate::transforms::shared_slots::rewrite_shared_slot_topic_args_by_read(&mut module);
         module.visit_mut_with(&mut jsx(
             source_map.clone(),
             None::<SingleThreadedComments>,
@@ -5303,6 +5362,9 @@ impl ReactRecord {
     }
 }
 
+/// The live data of an island that reads none.
+pub const NO_LIVE_DATA: &str = r#"{"topics":{},"shared":{}}"#;
+
 /// Everything an engine needs to server-render one React island.
 #[derive(Debug, Clone)]
 pub struct ReactIslandSsr {
@@ -5313,6 +5375,8 @@ pub struct ReactIslandSsr {
     pub renderer_key: String,
     /// What `useId` starts its ids with, on both sides.
     pub id_prefix: String,
+    /// The providers it is rendered inside, outermost first.
+    pub around: Vec<String>,
 }
 
 /// How many tasks a React render may leave queued and still see run.
@@ -5334,7 +5398,11 @@ fn react_realm_fragments() -> Rc<Vec<PreludeFragment>> {
             ),
             PreludeFragment::new(
                 "the React realm's linker",
-                format!("{}\n{}", npm_record_linker_script(), island_record_helpers()),
+                format!(
+                    "{}\n{}\n{REACT_LIVE_STORE}",
+                    npm_record_linker_script(),
+                    island_record_helpers()
+                ),
             ),
             PreludeFragment::new("the React realm's renderer", REACT_SSR_GLOBALS.to_string()),
         ]);
@@ -5346,6 +5414,7 @@ fn render_react_in(
     ctx: &Ctx<'_>,
     island: &ReactIslandSsr,
     props_json: &str,
+    live_json: &str,
     bytecode: &mut BytecodeCache,
 ) -> RuntimeResult<String> {
     install_console(ctx)?;
@@ -5383,6 +5452,8 @@ fn render_react_in(
             island.id_prefix.as_str(),
             island.react_key.as_str(),
             island.renderer_key.as_str(),
+            island.around.clone(),
+            live_json,
         ))
         .map_err(|err| {
             RuntimeError::render(format!(
@@ -5510,13 +5581,21 @@ const REACT_SSR_GLOBALS: &str = r#"
     var record = g.__albedo_require_record(key);
     return record && record.__albedo_cjs === true ? record.__albedo_cjs_value : record;
   }
-  g.__albedo_react_render = function(entry, propsJson, prefix, reactKey, serverKey) {
+  g.__albedo_react_render = function(entry, propsJson, prefix, reactKey, serverKey, around, liveJson) {
     try {
       var React = value(reactKey);
       var server = value(serverKey);
       var Island = g.__albedo_require_record(entry)['default'];
       if (Island === undefined) { throw new Error('the island has no default export'); }
-      var html = server.renderToString(React.createElement(Island, decode(propsJson)), { identifierPrefix: prefix });
+      var element = React.createElement(Island, decode(propsJson));
+      var seeded = g.__albedo_live.seed(decode(liveJson));
+      for (var i = around.length - 1; i >= 0; i--) {
+        element = React.createElement(g.__albedo_require_record(around[i])['default'], null, element);
+      }
+      if (g.__albedo_is_npm_module('react-app:albedo')) {
+        element = g.__albedo_require_record('react-app:albedo').__albedo_seeded(seeded, element);
+      }
+      var html = server.renderToString(element, { identifierPrefix: prefix });
       return '{"ok":true,"value":' + encode(text(html)) + '}';
     } catch (err) {
       return '{"ok":false,"error":' + encode(text((err && err.message) || err)) + '}';

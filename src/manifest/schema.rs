@@ -272,6 +272,9 @@ pub struct RouteManifest {
     /// [`crate::transforms::column_reads`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shared_slot_columns: BTreeMap<String, Vec<String>>,
+    /// What this route's React islands are given.
+    #[serde(default, skip_serializing_if = "ReactRoute::is_empty")]
+    pub react: ReactRoute,
     /// Phase P · TS-side action handler names + their wire
     /// `action_id`s for this route. Populated once Stream C lands
     /// the `action()` extractor; the field exists now so manifests
@@ -399,6 +402,68 @@ pub struct PartitionTopicSpec {
     /// Where the partition key comes from: `params.id` → `RouteParam("id")`,
     /// `user.id` → `Identity`.
     pub key: PartitionKeySource,
+}
+
+/// What a route gives the React islands on it.
+///
+/// The reads are a subset of the route's own ([`RouteManifest::shared_slot_topics`]
+/// and its neighbours): those a component drawn inside an island makes. The
+/// route's live lane already sends exactly these, so an island is seeded nothing
+/// its page could not read.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReactRoute {
+    /// The layouts whose providers wrap them, by component id, outermost first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_layouts: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partitions: Vec<PartitionTopicSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<SourceTopicSpec>,
+}
+
+impl ReactRoute {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.provider_layouts.is_empty() && !self.reads()
+    }
+
+    /// Does an island on this route read live data?
+    #[must_use]
+    pub const fn reads(&self) -> bool {
+        !self.topics.is_empty() || !self.partitions.is_empty() || !self.sources.is_empty()
+    }
+}
+
+impl PartitionTopicSpec {
+    /// What a React island's bundle calls this read by: the read itself, which
+    /// two components spelling it alike share. See
+    /// [`crate::transforms::shared_slots::TopicSpec::lookup_key`].
+    #[must_use]
+    pub fn lookup_key(&self) -> String {
+        let key = match &self.key {
+            PartitionKeySource::RouteParam(name) => format!("params.{name}"),
+            PartitionKeySource::Identity => "user.id".to_string(),
+        };
+        format!("{}.{}={key}", self.collection, self.column)
+    }
+}
+
+impl SourceTopicSpec {
+    /// As [`PartitionTopicSpec::lookup_key`].
+    #[must_use]
+    pub fn lookup_key(&self) -> String {
+        let args: Vec<String> = self
+            .args
+            .iter()
+            .map(|arg| match arg {
+                SourceArgSpec::Param { name, param } => format!("{name}=params.{param}"),
+                SourceArgSpec::Literal { name, value } => format!("{name}={value:?}"),
+            })
+            .collect();
+        format!("{}.{}({})", self.source, self.route, args.join(","))
+    }
 }
 
 /// Where a [`PartitionTopicSpec`]'s key is read from on a request.

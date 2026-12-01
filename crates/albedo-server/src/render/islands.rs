@@ -39,8 +39,8 @@
 
 use crate::render::tier_b::{RequestContext, TierBRenderRegistry};
 use crate::renderer_runtime::{
-    is_serve_wireable, mark_island_html, react_island_html, reactive_install_script, IslandRender,
-    RequestIsland, RouteHydration,
+    is_serve_wireable, live_data_html, mark_island_html, react_island_html,
+    reactive_install_script, IslandRender, RequestIsland, RouteHydration,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::Value;
@@ -97,7 +97,7 @@ pub async fn render_request_islands(
             continue;
         };
         renders.push(async move {
-            let rendered = render_island(island, props, services, registry).await;
+            let rendered = render_island(island, props, ctx, services, registry).await;
             (index, rendered)
         });
     }
@@ -165,7 +165,7 @@ fn request_props(
         None => boot.clone(),
     };
     let carried_differs = matches!(carried, Some(Some(_))) && props != boot;
-    if !carried_differs && island.dynamic_prop_keys.is_empty() {
+    if !carried_differs && island.dynamic_prop_keys.is_empty() && island.reads.is_none() {
         return None;
     }
     for key in &island.dynamic_prop_keys {
@@ -179,6 +179,7 @@ fn request_props(
 async fn render_island(
     island: &RequestIsland,
     props: Value,
+    ctx: &RequestContext,
     services: &IslandServices,
     registry: &(dyn TierBRenderRegistry + Send + Sync),
 ) -> Result<(String, Option<String>), String> {
@@ -225,7 +226,14 @@ async fn render_island(
         } => {
             // A render that throws is left to the browser, which has these
             // props; the boot render would show another request's.
-            let html = match registry.call(plan_key, &props, &HashMap::new()).await {
+            let (rendered, live) = match &island.reads {
+                Some(reads) => {
+                    let (html, live) = registry.call_react(plan_key, &props, reads, ctx).await;
+                    (html, Some(live))
+                }
+                None => (registry.call(plan_key, &props, &HashMap::new()).await, None),
+            };
+            let html = match rendered {
                 Ok(html) => html,
                 Err(reason) => {
                     error!(
@@ -237,7 +245,11 @@ async fn render_island(
                     String::new()
                 }
             };
-            Ok((react_island_html(&html, *component_id, Some(&props)), None))
+            let mut markup = react_island_html(&html, *component_id, Some(&props));
+            if let Some(live) = live {
+                markup.push_str(&live_data_html(&live));
+            }
+            Ok((markup, None))
         }
     }
 }
@@ -348,6 +360,7 @@ mod tests {
                     plan_key: "island:Picker".to_string(),
                     component_id: 2,
                 },
+                reads: None,
             },
         );
         RouteHydration {

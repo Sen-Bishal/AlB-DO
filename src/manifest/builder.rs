@@ -404,6 +404,7 @@ impl<'a> ManifestBuilder<'a> {
             shared_slot_partitions,
             shared_slot_sources,
             shared_slot_columns,
+            react: self.collect_react_route(root_component, &layout_chain),
             action_ids,
             handler_ids,
             layout_chain: layout_chain
@@ -1094,6 +1095,79 @@ impl<'a> ManifestBuilder<'a> {
                 .map(|(name, action_id)| RouteActionEntry { name, action_id })
                 .collect(),
         }
+    }
+
+    /// What the route's React islands are given: the providers of the layouts
+    /// around them, and what they and everything they draw read live.
+    fn collect_react_route(
+        &self,
+        root: ComponentId,
+        layout_chain: &[LayoutRef],
+    ) -> crate::manifest::schema::ReactRoute {
+        let mut out = crate::manifest::schema::ReactRoute::default();
+        let Some(compiled) = self.compiled_render_project.as_ref() else {
+            return out;
+        };
+        let mut on_react: Vec<ComponentId> = Vec::new();
+        let mut visited: HashSet<ComponentId> = HashSet::new();
+        let mut stack = vec![root];
+        stack.extend(layout_chain.iter().map(|layout| layout.id));
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            if self
+                .components
+                .get(&id)
+                .is_some_and(|component| component.needs_react)
+            {
+                on_react.push(id);
+            }
+            stack.extend(self.sorted_children(id));
+        }
+        if on_react.is_empty() {
+            return out;
+        }
+
+        for layout in layout_chain {
+            let carries = self
+                .components
+                .get(&layout.id)
+                .and_then(|component| {
+                    self.component_entry_for_project(component, compiled.root.as_path())
+                })
+                .and_then(|entry| compiled.project.source_of(&entry))
+                .is_some_and(|source| {
+                    crate::transforms::layout_providers::carried(source).is_some()
+                });
+            if carries {
+                out.provider_layouts.push(layout.id.as_u64());
+            }
+        }
+
+        let mut topics: BTreeSet<String> = BTreeSet::new();
+        let mut partitions = BTreeSet::new();
+        let mut sources = BTreeSet::new();
+        let mut inside: HashSet<ComponentId> = HashSet::new();
+        while let Some(id) = on_react.pop() {
+            if !inside.insert(id) {
+                continue;
+            }
+            on_react.extend(self.sorted_children(id));
+            let Some(meta) = self.components.get(&id).and_then(|component| {
+                let entry = self.component_entry_for_project(component, compiled.root.as_path())?;
+                compiled.project.component_in_entry(&entry, &component.name)
+            }) else {
+                continue;
+            };
+            topics.extend(meta.static_topics().map(str::to_string));
+            partitions.extend(meta.partition_specs());
+            sources.extend(meta.source_specs());
+        }
+        out.topics = topics.into_iter().collect();
+        out.partitions = partitions.into_iter().collect();
+        out.sources = sources.into_iter().collect();
+        out
     }
 
     /// Phase P · Stream E.1 — wrap a route's inner body content in

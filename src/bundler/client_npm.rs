@@ -56,6 +56,7 @@ use crate::runtime::quickjs_engine::{
 use crate::runtime::react_host::{
     build_host_module_records_script, host_provides, HOST_MODULES, REFUSED_MODULES,
 };
+use crate::transforms::layout_providers::{carried, providers_path};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -375,16 +376,47 @@ impl ClientNpmGraph {
         self.react.get(module_path)
     }
 
+    /// The layouts' providers, by [`providers_path`], in order. `None` when one
+    /// of them did not bundle: an island outside its provider is not the app's.
+    fn providers(&self, paths: &[String]) -> Option<Vec<&ReactIsland>> {
+        paths.iter().map(|path| self.react.get(path)).collect()
+    }
+
+    /// The inline script that names a React island to the bridge, inside the
+    /// layouts' providers.
+    #[must_use]
+    pub fn react_registration(
+        &self,
+        module_path: &str,
+        component_id: u64,
+        providers: &[String],
+    ) -> Option<String> {
+        let providers = self.providers(providers)?;
+        Some(
+            self.react
+                .get(module_path)?
+                .registration(component_id, &providers),
+        )
+    }
+
     /// What an engine needs to server-render a React island.
     #[must_use]
-    pub fn react_ssr(&self, module_path: &str, component_id: u64) -> Option<ReactIslandSsr> {
+    pub fn react_ssr(
+        &self,
+        module_path: &str,
+        component_id: u64,
+        providers: &[String],
+    ) -> Option<ReactIslandSsr> {
+        let providers = self.providers(providers)?;
         let records = self.server_records.get_or_init(|| {
             self.server_files
                 .iter()
                 .map(|(key, script)| (key.clone(), ReactRecord::new(key, script)))
                 .collect()
         });
-        self.react.get(module_path)?.ssr(component_id, records)
+        self.react
+            .get(module_path)?
+            .ssr(component_id, &providers, records)
     }
 
     /// Does any of these islands run on the small runtime?
@@ -460,6 +492,25 @@ pub fn build_island_graph(
     }
 
     let mut graph = build_small_runtime_graph(project_root, per_island);
+    // A layout's providers are bundled as an island is: the same graph, so the
+    // context they give is the one an island reads.
+    let mut provided: HashMap<String, String> = HashMap::new();
+    if !on_react.is_empty() {
+        for (path, source) in modules {
+            if let Some(providers) = carried(source) {
+                let path = providers_path(path);
+                on_react.insert(path.clone());
+                provided.insert(path, providers.source);
+            }
+        }
+    }
+    let with_providers: HashMap<String, String>;
+    let modules = if provided.is_empty() {
+        modules
+    } else {
+        with_providers = modules.clone().into_iter().chain(provided).collect();
+        &with_providers
+    };
     let built = build_react_islands(project_root, &on_react, modules);
     graph.chunks.extend(built.chunks);
     graph.failures.extend(built.failures);

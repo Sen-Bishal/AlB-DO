@@ -2179,11 +2179,14 @@ impl AlbedoServerBuilder {
             // template and engine a request would render it with. Installed
             // here rather than in `register_compiled_project` because the plan
             // does not exist until now; the adapters already hold this cell.
-            let project_readers = self
+            let mut project_readers = self
                 .reactive_project
                 .as_deref()
                 .map(dom_render_compiler::runtime::CompiledProject::collection_reader_counts)
                 .unwrap_or_default();
+            // A React island takes the value, not rows: it is a reader of its own,
+            // even where the component it draws is also one the server draws.
+            count_react_readers(runtime.manifest(), &mut project_readers);
             self.live.install_projector(Arc::new(
                 crate::render::PooledRowProjector::new(
                     pool.clone(),
@@ -6058,6 +6061,25 @@ fn resolve_route_topics(
 /// it and throw away a warm response cache. `None` means the app declared no
 /// sources, in which case the manifest's source specs cannot resolve and the
 /// list is empty.
+/// Add each collection a route's React islands read as one more reader.
+fn count_react_readers(
+    manifest: &dom_render_compiler::manifest::schema::RenderManifestV2,
+    readers: &mut std::collections::HashMap<String, usize>,
+) {
+    let read: std::collections::BTreeSet<&str> = manifest
+        .routes
+        .values()
+        .flat_map(|route| {
+            let partitions = route.react.partitions.iter().map(|spec| &spec.collection);
+            route.react.topics.iter().chain(partitions)
+        })
+        .map(String::as_str)
+        .collect();
+    for collection in read {
+        *readers.entry(collection.to_string()).or_default() += 1;
+    }
+}
+
 /// The page a live lane may be granted, after `src/middleware.ts` has judged a
 /// `GET` of `page_path` — `None` when it would not have served that page.
 ///
