@@ -1593,6 +1593,12 @@ impl BroadcastRegistry {
 
         // ── critical section: prev → compute → store → encode → fan out ──
         let mut guard = topic_entry.lock_value();
+        // T-0118 · a value stored now is a current one. Cleared under the lock
+        // that orders joining against storing, so a joiner is always given the
+        // seed or the frame.
+        if let Some(mut state) = self.tickets.0.get_mut(topic) {
+            state.withheld = false;
+        }
         let (TopicTransition { value, update }, variants) = compute(guard.as_slice());
 
         // One instruction, chosen — see "the S5 rule" in the module docs. The
