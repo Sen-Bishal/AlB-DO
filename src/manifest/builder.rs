@@ -1012,6 +1012,7 @@ impl<'a> ManifestBuilder<'a> {
             stack.push(layout.id);
         }
 
+        let in_islands = self.inside_react(root, layout_chain).0;
         let mut visited: HashSet<ComponentId> = HashSet::new();
         let mut topics: BTreeSet<String> = BTreeSet::new();
         let mut partitions: BTreeSet<PartitionTopicSpec> = BTreeSet::new();
@@ -1072,6 +1073,30 @@ impl<'a> ManifestBuilder<'a> {
                     .and_modify(|merged: &mut ColumnReads| merged.merge(&read))
                     .or_insert(read);
             }
+
+            // A React component may read through its own hooks. Only there: the
+            // server's renderers seed what a component itself reads.
+            if !in_islands.contains(&id) {
+                continue;
+            }
+            for hook in compiled.project.hooks_called_by(meta) {
+                topics.extend(hook.static_topics().map(str::to_string));
+                partitions.extend(hook.partition_specs());
+                sources.extend(hook.source_specs());
+                let function = compiled
+                    .project
+                    .module(&hook.module_spec)
+                    .and_then(|module| module.functions.get(&hook.function_name));
+                for binding in &hook.shared_slots {
+                    let read = function.map_or(ColumnReads::All, |function| {
+                        column_reads(function, &binding.binding_name)
+                    });
+                    columns
+                        .entry(column_key(&binding.spec))
+                        .and_modify(|merged: &mut ColumnReads| merged.merge(&read))
+                        .or_insert(read);
+                }
+            }
         }
 
         RouteReads {
@@ -1097,6 +1122,35 @@ impl<'a> ManifestBuilder<'a> {
         }
     }
 
+    /// The components of a route drawn inside its React islands, and those drawn
+    /// outside them. One may be both.
+    fn inside_react(
+        &self,
+        root: ComponentId,
+        layout_chain: &[LayoutRef],
+    ) -> (HashSet<ComponentId>, HashSet<ComponentId>) {
+        let mut inside: HashSet<ComponentId> = HashSet::new();
+        let mut outside: HashSet<ComponentId> = HashSet::new();
+        let mut stack = vec![(root, false)];
+        stack.extend(layout_chain.iter().map(|layout| (layout.id, false)));
+        while let Some((id, on_react)) = stack.pop() {
+            let on_react = on_react
+                || self
+                    .components
+                    .get(&id)
+                    .is_some_and(|component| component.needs_react);
+            let seen = if on_react { &mut inside } else { &mut outside };
+            if seen.insert(id) {
+                stack.extend(
+                    self.sorted_children(id)
+                        .into_iter()
+                        .map(|child| (child, on_react)),
+                );
+            }
+        }
+        (inside, outside)
+    }
+
     /// What the route's React islands are given: the providers of the layouts
     /// around them, and what they and everything they draw read live.
     fn collect_react_route(
@@ -1108,24 +1162,8 @@ impl<'a> ManifestBuilder<'a> {
         let Some(compiled) = self.compiled_render_project.as_ref() else {
             return out;
         };
-        let mut on_react: Vec<ComponentId> = Vec::new();
-        let mut visited: HashSet<ComponentId> = HashSet::new();
-        let mut stack = vec![root];
-        stack.extend(layout_chain.iter().map(|layout| layout.id));
-        while let Some(id) = stack.pop() {
-            if !visited.insert(id) {
-                continue;
-            }
-            if self
-                .components
-                .get(&id)
-                .is_some_and(|component| component.needs_react)
-            {
-                on_react.push(id);
-            }
-            stack.extend(self.sorted_children(id));
-        }
-        if on_react.is_empty() {
+        let (inside, outside) = self.inside_react(root, layout_chain);
+        if inside.is_empty() {
             return out;
         }
 
@@ -1145,25 +1183,35 @@ impl<'a> ManifestBuilder<'a> {
             }
         }
 
+        let meta = |id: &ComponentId| {
+            let component = self.components.get(id)?;
+            let entry = self.component_entry_for_project(component, compiled.root.as_path())?;
+            compiled.project.component_in_entry(&entry, &component.name)
+        };
         let mut topics: BTreeSet<String> = BTreeSet::new();
         let mut partitions = BTreeSet::new();
         let mut sources = BTreeSet::new();
-        let mut inside: HashSet<ComponentId> = HashSet::new();
-        while let Some(id) = on_react.pop() {
-            if !inside.insert(id) {
-                continue;
+        let mut read: BTreeSet<String> = BTreeSet::new();
+        for meta in inside.iter().filter_map(meta) {
+            for one in std::iter::once(meta).chain(compiled.project.hooks_called_by(meta)) {
+                topics.extend(one.static_topics().map(str::to_string));
+                partitions.extend(one.partition_specs());
+                sources.extend(one.source_specs());
+                read.extend(
+                    one.shared_slots
+                        .iter()
+                        .map(|binding| column_key(&binding.spec)),
+                );
             }
-            on_react.extend(self.sorted_children(id));
-            let Some(meta) = self.components.get(&id).and_then(|component| {
-                let entry = self.component_entry_for_project(component, compiled.root.as_path())?;
-                compiled.project.component_in_entry(&entry, &component.name)
-            }) else {
-                continue;
-            };
-            topics.extend(meta.static_topics().map(str::to_string));
-            partitions.extend(meta.partition_specs());
-            sources.extend(meta.source_specs());
         }
+        let drawn: BTreeSet<String> = outside
+            .iter()
+            .filter_map(meta)
+            .flat_map(|meta| &meta.shared_slots)
+            .map(|binding| column_key(&binding.spec))
+            .collect();
+        out.drawn_too = read.intersection(&drawn).cloned().collect();
+        out.read = read.into_iter().collect();
         out.topics = topics.into_iter().collect();
         out.partitions = partitions.into_iter().collect();
         out.sources = sources.into_iter().collect();

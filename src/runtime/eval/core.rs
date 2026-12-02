@@ -2371,6 +2371,33 @@ impl ComponentProject {
 
     /// Raw TSX/JSX source for a module specifier, if known. Used by the A1
     /// host-object render bridge to load a component into the `QuickJS` engine.
+    /// Where a function imported into `importer` is declared: its module, and its
+    /// name there. Re-exports are followed.
+    pub(crate) fn exported_function(
+        &self,
+        importer: &str,
+        import: &crate::runtime::eval::ImportBinding,
+    ) -> Option<(String, String)> {
+        let mut from = importer.to_string();
+        let mut import = import.clone();
+        // A barrel of barrels, not a cycle.
+        for _ in 0..8 {
+            let target = self.resolve_import(&from, &import.source)?;
+            let module = self.modules.get(&target)?;
+            let name = if import.export_name == "default" {
+                module.default_export.clone()?
+            } else {
+                import.export_name.clone()
+            };
+            if module.functions.contains_key(&name) {
+                return Some((target, name));
+            }
+            import = module.imports.get(&name)?.clone();
+            from = target;
+        }
+        None
+    }
+
     pub fn module_source(&self, specifier: &str) -> Option<&str> {
         let spec = normalize_slashes(specifier);
         self.sources.get(&spec).map(String::as_str)

@@ -140,7 +140,7 @@ mod tests {
             entry_key: format!("npm:{specifier}@1.0.0/index.js"),
             artifacts: vec![NpmArtifact {
                 key: format!("npm:{specifier}@1.0.0/index.js"),
-                script: "globalThis.__albedo_define_record('x', function(){});".to_string(),
+                script: "globalThis.__albedo_define_record('x', function(){});".into(),
                 source_hash: 42,
             }],
             styles: Vec::new(),

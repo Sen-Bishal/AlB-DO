@@ -684,7 +684,7 @@ pub fn run_tests(
         .map(|artifact| {
             (
                 artifact.key.clone(),
-                artifact.script.clone(),
+                artifact.script.to_string(),
                 artifact.source_hash,
             )
         })

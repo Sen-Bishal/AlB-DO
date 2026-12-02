@@ -266,23 +266,45 @@ fn build_append(collection: &str, record: &Map<String, Value>) -> Result<(String
 /// right tool *here* (unlike on `UPDATE`, where it reports post-update values
 /// and loses the origin partition — see [`read_partition`]): an insert has no
 /// "before", so the returned row is unambiguous.
+///
+/// The key comes first, then what `query` selects — every column it reads, not
+/// only those this record wrote, or a field the record left out is missing from
+/// the spliced row and `null` in a re-read one. Byte-agreement with
+/// `materialize_slot` depends on the *names* matching, not the order:
+/// `serde_json::Map` is a `BTreeMap`, so both sides serialize alphabetically.
+/// The third value says whether the returned row is that whole row: a query
+/// that selects anything but columns returns the key alone, and the write then
+/// re-reads.
 pub(crate) fn build_append_returning(
     table: &str,
     key_column: &str,
+    query: &str,
     record: &Map<String, Value>,
-) -> Result<(String, Vec<SqlValue>, Vec<String>)> {
+) -> Result<(String, Vec<SqlValue>, bool)> {
     let (sql, params) = build_append(table, record)?;
-    // Same column set the materialising query selects: the key, then every
-    // written column. Byte-agreement with `materialize_slot` depends on the
-    // *names* matching, not the order — `serde_json::Map` is a `BTreeMap`, so
-    // both sides serialize alphabetically regardless.
-    let mut returned: Vec<String> = vec![key_column.to_string()];
-    returned.extend(record.keys().cloned());
+    let selected = selected_columns(query);
+    let returned = match &selected {
+        Some(columns) => format!("{key_column}, {columns}"),
+        None => key_column.to_string(),
+    };
     Ok((
-        format!("{sql} RETURNING {}", returned.join(", ")),
+        format!("{sql} RETURNING {returned}"),
         params,
-        returned,
+        selected.is_some(),
     ))
+}
+
+/// What `query` selects, when that is plain columns of its one table (or `*`).
+fn selected_columns(query: &str) -> Option<String> {
+    let lower = query.to_ascii_lowercase();
+    let start = lower.trim_start().strip_prefix("select ")?;
+    let at = query.len() - start.len();
+    let end = at + start.find(" from ")?;
+    let items: Vec<&str> = query.get(at..end)?.split(',').map(str::trim).collect();
+    items
+        .iter()
+        .all(|item| *item == "*" || is_safe_identifier(item))
+        .then(|| items.join(", "))
 }
 
 /// Turn one `RETURNING` row into the JSON object shape the materialised array
@@ -1264,8 +1286,8 @@ async fn stage_into<'a>(
             // The authorized record, which for an identity-partitioned
             // collection carries the owner the server put there.
             let record = appended.as_deref().unwrap_or(record);
-            let (sql, params, columns) =
-                build_append_returning(&slot.table, &slot.key_column, record)?;
+            let (sql, params, whole) =
+                build_append_returning(&slot.table, &slot.key_column, &slot.query, record)?;
             let rows = tx.query(&sql, &params).await?;
             // ALB-02 · a signed-in append records its author. An
             // identity-partitioned row already names its owner in its
@@ -1281,7 +1303,8 @@ async fn stage_into<'a>(
             let persisted = rows
                 .rows
                 .first()
-                .and_then(|row| returned_record(&columns, row, &slot.fields));
+                .filter(|_| whole)
+                .and_then(|row| returned_record(&rows.columns, row, &slot.fields));
             // T-0118 · a key the author chose can belong anywhere in the order;
             // only one the database assigned is known to come last.
             let persisted = persisted.filter(|_| !record.contains_key(&slot.key_column));
@@ -2492,6 +2515,90 @@ mod substrate_tests {
             String::from_utf8_lossy(&queried)
         );
         assert!(String::from_utf8_lossy(&value).contains("edited"));
+    }
+
+    /// A field the append left out is still in the row: the query reads every
+    /// column, so the splice must too. It returned only the written ones, and a
+    /// row read `note` as `undefined` until something re-read the collection,
+    /// then as `null` — and every row's bytes changed with it.
+    #[tokio::test]
+    async fn a_field_an_append_leaves_out_is_still_in_the_spliced_row() {
+        use crate::forge::declare::{CollectionDecl, FieldSpec, FieldType};
+        use std::collections::BTreeMap;
+
+        let db = LibSqlSubstrate::open_ephemeral().await.unwrap();
+        let mut fields = BTreeMap::new();
+        fields.insert("name".to_string(), FieldSpec::new(FieldType::Text));
+        fields.insert("note".to_string(), FieldSpec::nullable(FieldType::Text));
+        let mut declarations = BTreeMap::new();
+        declarations.insert(
+            "items".to_string(),
+            CollectionDecl {
+                fields,
+                ..CollectionDecl::default()
+            },
+        );
+        let schema = ForgeSchema::from_declarations(&declarations).unwrap();
+        bootstrap_schema(&db, &schema).await.unwrap();
+        let broadcast = BroadcastRegistry::new();
+        hydrate_topics(&db, &broadcast, &schema).await.unwrap();
+        for name in ["one", "two"] {
+            let mut record = serde_json::Map::new();
+            record.insert("name".into(), Value::String(name.into()));
+            apply_writes(
+                &db,
+                &broadcast,
+                &schema,
+                &[ForgeWrite::Append {
+                    collection: "items".into(),
+                    record,
+                }],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let spliced = broadcast.get("items").unwrap().current_value();
+        let queried = materialize_slot(&db, schema.slot_for_topic("items").unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&spliced),
+            String::from_utf8_lossy(&queried)
+        );
+        assert!(String::from_utf8_lossy(&spliced).contains(r#""note":null"#));
+    }
+
+    /// What a query selects is what an append returns, or the append re-reads.
+    #[test]
+    fn an_append_returns_what_the_query_selects() {
+        let mut record = serde_json::Map::new();
+        record.insert("name".into(), Value::String("x".into()));
+        let returning = |query: &str| {
+            build_append_returning("t", "id", query, &record)
+                .unwrap()
+                .0
+                .split(" RETURNING ")
+                .nth(1)
+                .map(str::to_string)
+        };
+        assert_eq!(
+            returning("SELECT * FROM t ORDER BY id").as_deref(),
+            Some("id, *")
+        );
+        assert_eq!(
+            returning("select id, name,note from t").as_deref(),
+            Some("id, id, name, note")
+        );
+        assert_eq!(
+            returning("SELECT id, upper(name) FROM t"),
+            Some("id".to_string())
+        );
+        assert_eq!(
+            returning("SELECT t.id FROM t JOIN u"),
+            Some("id".to_string())
+        );
     }
 
     /// Item 6 · the two JSON conversions must agree about a declared type.

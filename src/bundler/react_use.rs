@@ -494,6 +494,9 @@ pub struct ReactModules {
     pub needs_react: BTreeSet<String>,
     /// Modules only those reach: nothing on the server imports them.
     pub browser_only: BTreeSet<String>,
+    /// Modules of the app that layouts draw as providers, and what those draw
+    /// their providers from.
+    pub providers: BTreeSet<String>,
 }
 
 /// Find an app's React modules. `sources` is keyed the way its import
@@ -623,6 +626,7 @@ pub fn react_modules<S: std::hash::BuildHasher + Clone + Default>(
     ReactModules {
         needs_react: needs,
         browser_only,
+        providers: provided.reached,
     }
 }
 
@@ -635,12 +639,13 @@ struct Provided {
     contexts: BTreeSet<String>,
     /// Packages providers come from.
     packages: BTreeSet<String>,
+    /// Those modules and every one of the app's they reach.
+    reached: BTreeSet<String>,
 }
 
 impl Provided {
     fn read(sources: &HashMap<String, String>, index: &RelativeIndex<'_>) -> Self {
         let mut out = Self::default();
-        let mut seen: BTreeSet<String> = BTreeSet::new();
         for (layout, source) in sources {
             let Some(carried) = carried(source) else {
                 continue;
@@ -655,7 +660,7 @@ impl Provided {
                 }
             }
             while let Some(key) = queue.pop() {
-                if !seen.insert(key.clone()) {
+                if !out.reached.insert(key.clone()) {
                     continue;
                 }
                 let Some(source) = sources.get(&key) else {

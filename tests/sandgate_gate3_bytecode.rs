@@ -107,7 +107,7 @@ fn does_bytecode_collapse_module_reregistration() {
     let scripts: Vec<(String, String)> = bundle
         .artifacts
         .iter()
-        .map(|a| (a.key.clone(), a.script.clone()))
+        .map(|a| (a.key.clone(), a.script.to_string()))
         .collect();
     let source_bytes: usize = scripts.iter().map(|(_, s)| s.len()).sum();
 

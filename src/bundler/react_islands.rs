@@ -18,10 +18,11 @@ use crate::bundler::npm::{
     BundleTarget, NpmArtifact, Platform, ShakeOptions, EMPTY_RECORD_KEY, REACT_KEY_PREFIX,
 };
 use crate::bundler::react_use::is_react_specifier;
+use crate::runtime::confinement::RecordLibrary;
 use crate::runtime::engine::stable_source_hash;
 use crate::runtime::quickjs_engine::{
     island_record_helpers, npm_record_linker_script, resolve_relative_module, ReactIslandSsr,
-    ReactRecord, REACT_LIVE_STORE,
+    REACT_LIVE_STORE,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -79,9 +80,9 @@ const REACT_BRIDGE: &str = r#"
     var client = value(island.client);
     var element = React.createElement(g.__albedo_require_record(island.entry)['default'], props);
     for (var i = island.around.length - 1; i >= 0; i--) {
-      element = React.createElement(g.__albedo_require_record(island.around[i])['default'], null, element);
+      element = React.createElement(g.__albedo_require_record(island.around[i])['default'], { route: island.route }, element);
     }
-    if (seeded && g.__albedo_is_npm_module('react-app:albedo')) {
+    if (seeded && g.__ALBEDO_MODULES['react-app:albedo']) {
       element = g.__albedo_require_record('react-app:albedo').__albedo_seeded(seeded, element);
     }
     var options = { identifierPrefix: island.prefix };
@@ -129,8 +130,6 @@ pub struct ReactIsland {
 /// What an island's server render runs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ServerHalf {
-    /// Keys into [`ReactIslands::server_files`].
-    records: BTreeSet<String>,
     entry_key: String,
     react_key: String,
     renderer_key: String,
@@ -149,12 +148,13 @@ impl ReactIsland {
     }
 
     /// The inline script that names the island to the bridge. `providers` are
-    /// the layouts' around it, outermost first.
+    /// the layouts' around it, outermost first, on `route`.
     #[must_use]
-    pub fn registration(&self, component_id: u64, providers: &[&Self]) -> String {
+    pub fn registration(&self, component_id: u64, providers: &[&Self], route: &str) -> String {
         let around: Vec<&str> = providers.iter().map(|one| one.entry_key()).collect();
         let island = serde_json::json!({
             "around": around,
+            "route": route,
             "entry": self.entry_key,
             "react": self.react_key,
             "client": self.client_key,
@@ -163,30 +163,24 @@ impl ReactIsland {
         format!("globalThis.__albedo_react_island(\"{component_id}\",{island});")
     }
 
-    /// What an engine needs to server-render it, out of `files`, or `None` when
+    /// What an engine needs to server-render it, out of `records`, or `None` when
     /// this React has no server build ALBEDO can run.
     pub(crate) fn ssr(
         &self,
         component_id: u64,
         providers: &[&Self],
-        files: &BTreeMap<String, ReactRecord>,
+        route: &str,
+        records: &Arc<RecordLibrary>,
     ) -> Option<ReactIslandSsr> {
         let half = self.ssr.as_ref()?;
-        let mut records = half.records.clone();
         let mut around = Vec::new();
         for provider in providers {
-            let provider = provider.ssr.as_ref()?;
-            records.extend(provider.records.iter().cloned());
-            around.push(provider.entry_key.clone());
+            around.push(provider.ssr.as_ref()?.entry_key.clone());
         }
         Some(ReactIslandSsr {
-            records: Arc::new(
-                records
-                    .iter()
-                    .filter_map(|key| files.get(key).cloned())
-                    .collect(),
-            ),
+            records: Arc::clone(records),
             around,
+            route: route.to_string(),
             entry_key: half.entry_key.clone(),
             react_key: half.react_key.clone(),
             renderer_key: half.renderer_key.clone(),
@@ -206,7 +200,7 @@ pub struct ReactIslands {
     pub chunks: Vec<ClientNpmChunk>,
     pub failures: Vec<ClientNpmFailure>,
     /// Record key → registration script, for every server half.
-    pub server_files: BTreeMap<String, String>,
+    pub server_files: BTreeMap<String, Arc<str>>,
 }
 
 fn options(platform: Platform) -> ShakeOptions {
@@ -230,9 +224,15 @@ struct App<'a> {
     platform: Platform,
     /// The record `import … from "albedo"` reads React's hooks off.
     react_key: String,
+    /// Modules layouts draw as providers.
+    provides: &'a BTreeSet<String>,
 }
 
 impl AppModules for App<'_> {
+    fn provides(&self, path: &str) -> bool {
+        self.provides.contains(path)
+    }
+
     fn module(&self, path: &str) -> Option<(String, String)> {
         let source = self.modules.get(path)?;
         Some((app_key(path), with_link(source).into_owned()))
@@ -289,6 +289,7 @@ fn link(
     project_root: &Path,
     islands: &BTreeSet<String>,
     modules: &HashMap<String, String>,
+    provides: &BTreeSet<String>,
     platform: Platform,
 ) -> (Linked, BTreeMap<&'static str, String>) {
     let options = options(platform);
@@ -297,6 +298,7 @@ fn link(
         modules,
         platform,
         react_key: package_key(project_root, REACT, &options).unwrap_or_default(),
+        provides,
     };
     let mut linker = Linker::new(project_root, options, &app);
     let mut reasons = BTreeMap::new();
@@ -383,14 +385,22 @@ pub fn build_react_islands(
     project_root: &Path,
     islands: &BTreeSet<String>,
     modules: &HashMap<String, String>,
+    provides: &BTreeSet<String>,
 ) -> ReactIslands {
     let mut out = ReactIslands::default();
     if islands.is_empty() {
         return out;
     }
 
-    let (browser, browser_reasons) = link(project_root, islands, modules, Platform::Browser);
-    let (server, server_reasons) = link(project_root, islands, modules, Platform::ReactServer);
+    let (browser, browser_reasons) =
+        link(project_root, islands, modules, provides, Platform::Browser);
+    let (server, server_reasons) = link(
+        project_root,
+        islands,
+        modules,
+        provides,
+        Platform::ReactServer,
+    );
     let renderer = server.reach(RENDERER_ROOT).ok();
 
     let core: BTreeSet<String> = [REACT, REACT_JSX, REACT_CLIENT]
@@ -450,7 +460,6 @@ pub fn build_react_islands(
                 }
             }
             Some(ServerHalf {
-                records,
                 entry_key: half.entry_key,
                 react_key: half.react_key,
                 renderer_key: renderer.root_key.clone(),
@@ -636,6 +645,32 @@ fn albedo_record(react_key: &str) -> NpmArtifact {
          const Seeded = React.createContext ? React.createContext(null) : null;\n  \
          exports.__albedo_seeded = function(values, element) {{\n    \
          return Seeded ? React.createElement(Seeded.Provider, {{ value: values }}, element) : element;\n  }};\n  \
+         const Scope = React.createContext ? React.createContext(null) : null;\n  \
+         const cells = Object.create(null);\n  \
+         function cell(at, first) {{\n    \
+         if (!cells[at]) {{\n      \
+         const begun = first(), told = new Set();\n      \
+         const one = cells[at] = {{ now: begun,\n        \
+         read: function() {{ return one.now; }}, begun: function() {{ return begun; }},\n        \
+         hear: function(f) {{ told.add(f); return function() {{ told.delete(f); }}; }},\n        \
+         put: function(next) {{ if (Object.is(next, one.now)) {{ return; }} one.now = next; Array.from(told).forEach(function(f) {{ f(); }}); }} }};\n    }}\n    \
+         return cells[at];\n  }}\n  \
+         function made(value) {{ return typeof value === 'function' ? value() : value; }}\n  \
+         function held(one) {{ return React.useSyncExternalStore(one.hear, one.read, one.begun); }}\n  \
+         exports.AlbedoProvided = function(props) {{ return React.createElement(Scope.Provider, {{ value: props.at }}, props.children); }};\n  \
+         exports.AlbedoState = function(name, first) {{\n    \
+         const scope = React.useContext(Scope);\n    \
+         if (scope === null) {{ return React.useState(first); }}\n    \
+         const one = cell(scope + ' ' + name, function() {{ return made(first); }});\n    \
+         one.set = one.set || function(next) {{ one.put(typeof next === 'function' ? next(one.now) : next); }};\n    \
+         return [held(one), one.set];\n  }};\n  \
+         exports.AlbedoReducer = function(name, reduce, first, make) {{\n    \
+         const scope = React.useContext(Scope);\n    \
+         if (scope === null) {{ return make ? React.useReducer(reduce, first, make) : React.useReducer(reduce, first); }}\n    \
+         const one = cell(scope + ' ' + name, function() {{ return make ? make(first) : first; }});\n    \
+         one.reduce = reduce;\n    \
+         one.send = one.send || function(action) {{ one.put(one.reduce(one.now, action)); }};\n    \
+         return [held(one), one.send];\n  }};\n  \
          exports.useSharedSlot = function useSharedSlot(read) {{\n    \
          const seeded = React.useContext(Seeded);\n    \
          const topic = read === null || read === undefined ? '' : String(read);\n    \
@@ -651,7 +686,7 @@ fn albedo_record(react_key: &str) -> NpmArtifact {
     NpmArtifact {
         key: ALBEDO_RECORD_KEY.to_string(),
         source_hash: stable_source_hash(&script),
-        script,
+        script: script.into(),
     }
 }
 
@@ -706,6 +741,6 @@ fn value_record(name: &str, literal: &str) -> NpmArtifact {
     NpmArtifact {
         key,
         source_hash: stable_source_hash(&script),
-        script,
+        script: script.into(),
     }
 }

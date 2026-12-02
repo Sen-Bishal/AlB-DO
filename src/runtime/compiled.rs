@@ -19,6 +19,7 @@ use crate::ir::action::ActionEnvelope;
 use crate::ir::opcode::{Instruction, InternTableKind, SlotId};
 use crate::runtime::bridge::{HandlerEffect, HandlerInvocation, HandlerRun, PendingRequest};
 use crate::runtime::broadcast::BroadcastRegistry;
+use crate::runtime::confinement::RecordLibrary;
 use crate::runtime::engine::RuntimeEngine;
 use crate::runtime::eval::component::fnv1a_32;
 use crate::runtime::eval::{ComponentFunction, ParamBinding};
@@ -41,6 +42,7 @@ use anyhow::{anyhow, Result};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use swc_common::{sync::Lrc, SourceMap, DUMMY_SP};
 use swc_ecma_ast::{Expr, ExprStmt, Module, ModuleItem, Stmt};
 use swc_ecma_codegen::{text_writer::JsWriter, Config as CodegenConfig, Emitter};
@@ -497,6 +499,8 @@ pub struct CompiledProject {
     /// the engine throws a loud `MODULE_MISSING` naming the specifier the
     /// first time something actually imports it.
     npm_bundles: Vec<NpmDependencyBundle>,
+    /// The records of `npm_bundles`, as every engine loads them.
+    records: Arc<RecordLibrary>,
     /// Bare specifiers that could not be resolved to a package, with the
     /// resolver's reason. See [`Self::unresolved_npm_imports`].
     unresolved_npm_imports: Vec<(String, String)>,
@@ -789,6 +793,12 @@ impl CompiledProject {
         // specifiers that name an existing project module are skipped.
         let (npm_bundles, unresolved_npm_imports) =
             resolve_project_npm(&project, prebuilt.as_ref());
+        let records = Arc::new(RecordLibrary::new(
+            npm_bundles
+                .iter()
+                .flat_map(|bundle| &bundle.artifacts)
+                .map(|artifact| (artifact.key.as_str(), Arc::clone(&artifact.script))),
+        ));
         let deferred_module_loads = scan_deferred_module_loads(&project);
 
         // P6 · index each `<form action="action:NAME">`'s declared field set by
@@ -827,6 +837,7 @@ impl CompiledProject {
             action_declarations,
             css_modules,
             npm_bundles,
+            records,
             unresolved_npm_imports,
             deferred_module_loads,
             action_form_fields,
@@ -895,25 +906,18 @@ impl CompiledProject {
         &self.deferred_module_loads
     }
 
-    /// A2 · load every npm artifact into `engine`. Idempotent and cheap
-    /// after the first call: artifacts are hash-memoized by the engine, and
-    /// the factories they register are lazy — nothing executes until a
-    /// module is actually imported.
+    /// The records of [`Self::npm_bundles`], which engines load as they need them.
+    #[must_use]
+    pub const fn records(&self) -> &Arc<RecordLibrary> {
+        &self.records
+    }
+
+    /// A2 · let `engine` load the project's npm records. One comparison once it
+    /// can: nothing is registered until a module is imported.
     fn preload_npm_bundles(&self, engine: &mut QuickJsEngine) -> Result<()> {
-        for bundle in &self.npm_bundles {
-            for artifact in &bundle.artifacts {
-                engine
-                    .load_precompiled_module(&artifact.key, &artifact.script, artifact.source_hash)
-                    .map_err(|err| {
-                        anyhow!(
-                            "failed to load npm artifact '{}' (from '{}'): {err}",
-                            artifact.key,
-                            bundle.specifier
-                        )
-                    })?;
-            }
-        }
-        Ok(())
+        engine
+            .set_records(&self.records)
+            .map_err(|err| anyhow!("failed to take the project's npm records: {err}"))
     }
 
     pub fn patch(
@@ -933,6 +937,7 @@ impl CompiledProject {
         self.action_declarations = rebuilt.action_declarations;
         self.css_modules = rebuilt.css_modules;
         self.npm_bundles = rebuilt.npm_bundles;
+        self.records = rebuilt.records;
         self.action_import_graphs = rebuilt.action_import_graphs;
         self.action_scopes = rebuilt.action_scopes;
         Ok(report)
@@ -1558,6 +1563,42 @@ impl CompiledProject {
         self.entry_component(entry)
             .map(|component| component.static_topics().map(str::to_string).collect())
             .unwrap_or_default()
+    }
+
+    /// The app's own hooks `component` calls, and those they call: each a
+    /// function named `use…`, declared in the component's module or imported
+    /// from another of the app's.
+    #[must_use]
+    pub fn hooks_called_by(&self, component: &CompiledComponent) -> Vec<&CompiledComponent> {
+        let mut out: Vec<&CompiledComponent> = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut queue = vec![(
+            component.module_spec.clone(),
+            component.function_name.clone(),
+        )];
+        while let Some((module_spec, function_name)) = queue.pop() {
+            if !seen.insert((module_spec.clone(), function_name.clone())) {
+                continue;
+            }
+            let Some(module) = self.module(&module_spec) else {
+                continue;
+            };
+            let Some(function) = module.functions.get(&function_name) else {
+                continue;
+            };
+            if (&module_spec, &function_name) != (&component.module_spec, &component.function_name)
+            {
+                out.extend(self.component_meta(&module_spec, &function_name));
+            }
+            for name in hook_calls(&function.body_stmts) {
+                if module.functions.contains_key(&name) {
+                    queue.push((module_spec.clone(), name));
+                } else if let Some(import) = module.imports.get(&name) {
+                    queue.extend(self.project.exported_function(&module_spec, import));
+                }
+            }
+        }
+        out
     }
 
     /// The source a module was read as.
@@ -2209,8 +2250,7 @@ impl CompiledProject {
 
         // A2 · make sure this engine has the project's npm bundles registered
         // before the handler body (or a module const referencing an import)
-        // runs. Hash-memoized + lazy, so steady-state dispatches pay a map
-        // lookup per artifact.
+        // runs.
         self.preload_npm_bundles(engine)?;
 
         // Seed the JS scope. State values and captured props that exist in the
@@ -2745,7 +2785,7 @@ impl CompiledProject {
 
         // A2 · npm bundles must be registered before the component module
         // loads — its top-level import statements link against the factory
-        // table at load time. Hash-memoized, cheap after the first render.
+        // table at load time.
         self.preload_npm_bundles(engine)?;
 
         // Idempotent by source hash — re-loading an unchanged module is a no-op
@@ -3330,6 +3370,33 @@ fn jsx_node_to_html_js(node: &Expr, parts: &mut Vec<String>, buf: &mut String) -
         }
         other => Err(anyhow!("list item body is not JSX: {other:?}")),
     }
+}
+
+/// Every hook called by name in a function's body.
+fn hook_calls(body: &[swc_ecma_ast::Stmt]) -> HashSet<String> {
+    use swc_ecma_visit::{Visit, VisitWith};
+    struct Calls(HashSet<String>);
+    impl Visit for Calls {
+        fn visit_call_expr(&mut self, call: &swc_ecma_ast::CallExpr) {
+            if let swc_ecma_ast::Callee::Expr(callee) = &call.callee {
+                if let swc_ecma_ast::Expr::Ident(ident) = callee.as_ref() {
+                    let hook = ident
+                        .sym
+                        .strip_prefix("use")
+                        .is_some_and(|rest| rest.starts_with(|c: char| c.is_uppercase()));
+                    if hook {
+                        self.0.insert(ident.sym.to_string());
+                    }
+                }
+            }
+            call.visit_children_with(self);
+        }
+    }
+    let mut calls = Calls(HashSet::new());
+    for stmt in body {
+        stmt.visit_with(&mut calls);
+    }
+    calls.0
 }
 
 /// Render an entry component with hook-compilation enabled.

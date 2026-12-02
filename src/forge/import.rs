@@ -141,8 +141,8 @@ pub async fn import_rows(
     let mut summary = ImportSummary::default();
     for (row, record) in &prepared {
         let written = async {
-            let (sql, params, _columns) =
-                build_append_returning(&slot.table, &slot.key_column, record)?;
+            let (sql, params, _whole) =
+                build_append_returning(&slot.table, &slot.key_column, &slot.query, record)?;
             let returned = tx.query(&sql, &params).await?;
             if let Some(author) = &row.author {
                 let key = returned

@@ -29,6 +29,15 @@
 //! Any other component around `<children />` is the layout's own markup and
 //! stays on the server.
 //!
+//! # One state for every island
+//!
+//! Each island is a React root of its own, so a provider would hold its state once
+//! per island: a theme switched in one would not switch in the next. A provider
+//! the app wrote keeps its `useState` and `useReducer` in one cell for the page
+//! instead ([`share_provider_state`]). Only where a layout draws it: the module
+//! that travels says which providers those are, and what they wrap is outside
+//! that again.
+//!
 //! # How it travels
 //!
 //! In a comment at the end of the layout's source. Every reader of a module's
@@ -47,13 +56,213 @@ use swc_ecma_ast::{
     JSXExprContainer, JSXFragment, JSXObject, JSXOpeningElement, MemberProp, Module, ModuleDecl,
     ModuleItem, ObjectPatProp, Pat, Stmt,
 };
-use swc_ecma_visit::{Visit, VisitWith};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 /// Opens the comment a layout's providers travel in.
 const MARK: &str = "/*albedo:layout-providers ";
 
 /// The name the providers module gives its children.
 const CHILDREN: &str = "__albedo_children";
+
+/// What marks a provider as one a layout draws, in the providers module.
+pub const SCOPE: &str = "AlbedoProvided";
+
+/// What a provider's shared state is kept under: the layout, from `routes/` on,
+/// so a build's path is not in the page.
+fn scope_name(layout: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for part in layout.components().rev() {
+        let part = part.as_os_str().to_string_lossy().to_string();
+        if part == crate::routing::ROUTES_DIRNAME {
+            break;
+        }
+        parts.push(part.replace(['"', '<', '>', '{', '}'], "_"));
+    }
+    parts.reverse();
+    parts.join("/")
+}
+
+/// In a module of the app that provides, gives `useState` and `useReducer` in
+/// each component that draws its children the name of the cell the page keeps
+/// them in: `useState(x)` becomes `AlbedoState("Name.0", x)`.
+pub fn share_provider_state(module: &mut Module) {
+    let react: BTreeMap<String, String> = imports(module)
+        .into_iter()
+        .filter(|(_, (from, _))| from == "react")
+        .map(|(local, (_, name))| (local, name))
+        .collect();
+    let mut sharer = Sharer {
+        react,
+        component: None,
+        depth: 0,
+        count: 0,
+        used: BTreeSet::new(),
+    };
+    module.visit_mut_with(&mut sharer);
+    if sharer.used.is_empty() {
+        return;
+    }
+    let specifiers = sharer
+        .used
+        .iter()
+        .map(|name| {
+            ImportSpecifier::Named(swc_ecma_ast::ImportNamedSpecifier {
+                span: swc_common::DUMMY_SP,
+                local: Ident::new_no_ctxt((*name).into(), swc_common::DUMMY_SP),
+                imported: None,
+                is_type_only: false,
+            })
+        })
+        .collect();
+    module.body.insert(
+        0,
+        ModuleItem::ModuleDecl(ModuleDecl::Import(swc_ecma_ast::ImportDecl {
+            span: swc_common::DUMMY_SP,
+            specifiers,
+            src: Box::new("albedo".into()),
+            type_only: false,
+            with: None,
+            phase: swc_ecma_ast::ImportPhase::Evaluation,
+        })),
+    );
+}
+
+struct Sharer {
+    /// Local name → what it is in React.
+    react: BTreeMap<String, String>,
+    /// The component being read, when it draws its children.
+    component: Option<String>,
+    /// Functions deep inside it.
+    depth: usize,
+    count: usize,
+    used: BTreeSet<&'static str>,
+}
+
+impl Sharer {
+    fn within(&mut self, name: Option<String>, draws: bool, walk: impl FnOnce(&mut Self)) {
+        if self.component.is_some() {
+            self.depth = self.depth.saturating_add(1);
+            walk(self);
+            self.depth = self.depth.saturating_sub(1);
+            return;
+        }
+        self.component = name.filter(|_| draws);
+        self.count = 0;
+        walk(self);
+        self.component = None;
+    }
+
+    /// The shared form of a hook called as `callee`.
+    fn shared(&self, callee: &Expr) -> Option<&'static str> {
+        let name = match callee {
+            Expr::Ident(ident) => self.react.get(&*ident.sym)?.as_str(),
+            Expr::Member(member) => {
+                let (Expr::Ident(object), MemberProp::Ident(prop)) =
+                    (member.obj.as_ref(), &member.prop)
+                else {
+                    return None;
+                };
+                let whole = self.react.get(&*object.sym)?;
+                if !matches!(whole.as_str(), "*" | "default") {
+                    return None;
+                }
+                &prop.sym
+            }
+            _ => return None,
+        };
+        match name {
+            "useState" => Some("AlbedoState"),
+            "useReducer" => Some("AlbedoReducer"),
+            _ => None,
+        }
+    }
+}
+
+/// Does this draw something it was given as children?
+fn draws_children<N: VisitWith<DrawsChildren>>(node: &N) -> bool {
+    let mut found = DrawsChildren(false);
+    node.visit_with(&mut found);
+    found.0
+}
+
+struct DrawsChildren(bool);
+
+impl Visit for DrawsChildren {
+    fn visit_jsx_expr_container(&mut self, container: &JSXExprContainer) {
+        if let JSXExpr::Expr(expr) = &container.expr {
+            self.0 |= match expr.as_ref() {
+                Expr::Ident(ident) => &*ident.sym == "children",
+                Expr::Member(member) => {
+                    matches!(&member.prop, MemberProp::Ident(prop) if &*prop.sym == "children")
+                }
+                _ => false,
+            };
+        }
+        container.visit_children_with(self);
+    }
+}
+
+impl VisitMut for Sharer {
+    fn visit_mut_fn_decl(&mut self, function: &mut swc_ecma_ast::FnDecl) {
+        let name = function.ident.sym.to_string();
+        let draws = draws_children(&function.function.body);
+        self.within(Some(name), draws, |this| {
+            function.function.visit_mut_children_with(this);
+        });
+    }
+
+    fn visit_mut_fn_expr(&mut self, function: &mut swc_ecma_ast::FnExpr) {
+        let name = function.ident.as_ref().map(|ident| ident.sym.to_string());
+        let draws = draws_children(&function.function.body);
+        self.within(
+            name.or_else(|| Some("default".to_string())),
+            draws,
+            |this| function.function.visit_mut_children_with(this),
+        );
+    }
+
+    fn visit_mut_var_declarator(&mut self, declarator: &mut swc_ecma_ast::VarDeclarator) {
+        let name = match &declarator.name {
+            Pat::Ident(ident) => Some(ident.id.sym.to_string()),
+            _ => None,
+        };
+        match (declarator.init.as_deref_mut(), self.component.is_none()) {
+            (Some(Expr::Arrow(arrow)), true) => {
+                let draws = draws_children(&arrow.body);
+                self.within(name, draws, |this| arrow.visit_mut_children_with(this));
+            }
+            _ => declarator.visit_mut_children_with(self),
+        }
+    }
+
+    fn visit_mut_arrow_expr(&mut self, arrow: &mut ArrowExpr) {
+        self.within(None, false, |this| arrow.visit_mut_children_with(this));
+    }
+
+    fn visit_mut_call_expr(&mut self, call: &mut swc_ecma_ast::CallExpr) {
+        call.visit_mut_children_with(self);
+        let (Some(component), 0) = (&self.component, self.depth) else {
+            return;
+        };
+        let swc_ecma_ast::Callee::Expr(callee) = &mut call.callee else {
+            return;
+        };
+        let Some(shared) = self.shared(callee) else {
+            return;
+        };
+        let cell = format!("{component}.{}", self.count);
+        self.count = self.count.saturating_add(1);
+        self.used.insert(shared);
+        **callee = Expr::Ident(Ident::new_no_ctxt(shared.into(), swc_common::DUMMY_SP));
+        call.args.insert(
+            0,
+            swc_ecma_ast::ExprOrSpread {
+                spread: None,
+                expr: Box::new(Expr::Lit(swc_ecma_ast::Lit::Str(cell.as_str().into()))),
+            },
+        );
+    }
+}
 
 /// A layout's providers, as one module.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,7 +352,7 @@ pub fn server_source(path: &Path, source: &str) -> Result<String, String> {
         .map(|(from, _)| from.clone())
         .collect();
     let providers = LayoutProviders {
-        source: providers_source(&text, &module, &found, &carriers)?,
+        source: providers_source(&text, &scope_name(path), &module, &found, &carriers)?,
         from,
     };
 
@@ -156,7 +365,7 @@ pub fn server_source(path: &Path, source: &str) -> Result<String, String> {
             dropped.push(closing);
         }
     }
-    edits.extend(unused_after(&text, &module, &dropped));
+    edits.extend(unused_after(&text, &module, &dropped, &[]));
 
     let json = serde_json::to_string(&providers)
         .map_err(|err| err.to_string())?
@@ -510,6 +719,7 @@ impl Text<'_> {
 /// The layout with only its providers drawn, around its children.
 fn providers_source(
     text: &Text<'_>,
+    layout: &str,
     module: &Module,
     found: &Children,
     carriers: &[&Ancestor],
@@ -551,18 +761,30 @@ fn providers_source(
         }
     };
     let mut drawn = String::new();
-    for carrier in carriers {
+    for (depth, carrier) in carriers.iter().enumerate() {
+        drawn.push_str(&format!("<{SCOPE} at=\"{layout}#{depth}\">"));
         drawn.push_str(text.of(carrier.opening)?);
     }
-    drawn.push_str(&format!("{{{children}}}"));
+    drawn.push_str(&format!("<{SCOPE} at={{null}}>{{{children}}}</{SCOPE}>"));
     for carrier in carriers.iter().rev() {
         if let Some(closing) = carrier.closing {
             drawn.push_str(text.of(closing)?);
         }
+        drawn.push_str(&format!("</{SCOPE}>"));
     }
+    // The rest of the layout is the server's: what only it used would run in the
+    // browser, for every island, with none of the page it was written for.
+    let kept: Vec<Span> = carriers
+        .iter()
+        .flat_map(|carrier| std::iter::once(carrier.opening).chain(carrier.closing))
+        .collect();
     let mut edits = vec![(root.whole, drawn)];
+    edits.extend(unused_after(text, module, &[root.whole], &kept));
     edits.extend(edit);
-    text.edited(edits)
+    Ok(format!(
+        "import {{ {SCOPE} }} from \"albedo\"; {}",
+        text.edited(edits)?
+    ))
 }
 
 /// Is the function at `span` what the module exports by default?
@@ -691,9 +913,14 @@ impl Visit for Names {
     }
 }
 
-/// Edits that remove what nothing uses once `dropped` is gone — and only what
-/// `dropped` used: the rest of the layout is the author's.
-fn unused_after(text: &Text<'_>, module: &Module, dropped: &[Span]) -> Vec<(Span, String)> {
+/// Edits that remove what nothing uses once `dropped`, less `kept`, is gone — and
+/// only what that used: the rest of the layout is the author's.
+fn unused_after(
+    text: &Text<'_>,
+    module: &Module,
+    dropped: &[Span],
+    kept: &[Span],
+) -> Vec<(Span, String)> {
     let mut names = Names::default();
     module.visit_with(&mut names);
     let inside = |span: Span, spans: &[Span]| {
@@ -701,11 +928,12 @@ fn unused_after(text: &Text<'_>, module: &Module, dropped: &[Span]) -> Vec<(Span
             .iter()
             .any(|outer| outer.lo <= span.lo && span.hi <= outer.hi)
     };
+    let stays = |span: Span| inside(span, kept);
     let mut gone: Vec<Span> = dropped.to_vec();
     let mut suspects: BTreeSet<String> = names
         .uses
         .iter()
-        .filter(|(_, span)| inside(*span, &gone))
+        .filter(|(_, span)| inside(*span, &gone) && !stays(*span))
         .map(|(name, _)| name.clone())
         .collect();
     let mut edits: Vec<(Span, String)> = Vec::new();
@@ -718,7 +946,9 @@ fn unused_after(text: &Text<'_>, module: &Module, dropped: &[Span]) -> Vec<(Span
             }
             let used = |name: &String| {
                 names.uses.iter().any(|(used, span)| {
-                    used == name && !inside(*span, &gone) && !inside(*span, &[declared.span])
+                    used == name
+                        && (stays(*span) || !inside(*span, &gone))
+                        && !inside(*span, &[declared.span])
                 })
             };
             if declared.import.is_some() {
@@ -880,13 +1110,31 @@ mod tests {
         );
         let source = providers.expect("carried").source;
         assert!(
-            source.contains("<A x=\"1\"><B>{__albedo_children}</B></A>"),
+            source.contains("<AlbedoProvided at=\"layout.tsx#0\"><A x=\"1\"><AlbedoProvided at=\"layout.tsx#1\"><B><AlbedoProvided at={null}>{__albedo_children}</AlbedoProvided></B></AlbedoProvided></A></AlbedoProvided>"),
             "{source}"
         );
         assert!(
             source.contains("{ children: __albedo_children, route }"),
             "{source}"
         );
+    }
+
+    /// 🔴 The layout's statements ran in the browser, for every island, without
+    /// the props they were written for: `route.length` threw and took every
+    /// React island on the site with it.
+    #[test]
+    fn what_only_the_layouts_markup_used_does_not_travel() {
+        let (server, providers) = read(
+            &[],
+            "import { A, make } from 'a'; import { nav } from './nav'; const links = nav(); export default function L({ route }) { const wide = route.length > 3 ? 'w' : 'n'; const theme = make(route); return <div className={wide}>{links}<A theme={theme}><children /></A></div>; }",
+        );
+        let source = providers.expect("carried").source;
+        for gone in ["wide", "links", "nav"] {
+            assert!(!source.contains(gone), "{gone}: {source}");
+        }
+        assert!(source.contains("const theme = make(route)"), "{source}");
+        assert!(server.contains("const wide") && server.contains("nav()"));
+        assert!(!server.contains("make"), "{server}");
     }
 
     #[test]
@@ -899,7 +1147,7 @@ mod tests {
         assert!(providers
             .expect("carried")
             .source
-            .contains("<A>{children}</A>"));
+            .contains("<A><AlbedoProvided at={null}>{children}</AlbedoProvided></A>"));
         let (server, providers) = read(
             &[],
             "export default function L(props) { return <body>{props.children}</body>; }",
@@ -926,9 +1174,9 @@ mod tests {
         );
         let providers = providers.expect("carried");
         assert_eq!(providers.from, ["../providers".to_string()].into());
-        assert!(providers
-            .source
-            .contains("return <Providers>{__albedo_children}</Providers>"));
+        assert!(providers.source.contains(
+            "<Providers><AlbedoProvided at={null}>{__albedo_children}</AlbedoProvided></Providers>"
+        ));
     }
 
     #[test]

@@ -803,10 +803,10 @@ impl PooledTierBRenderRegistry {
             .chain(partitions.iter().map(|one| &one.topic))
             .chain(sources.iter().map(|one| &one.topic));
         for topic in every {
-            let bytes = match self.broadcast.get(topic) {
+            let (bytes, stamp) = match self.broadcast.get(topic) {
                 // Known to be behind the database: no data beats wrong data.
-                Some(entry) if !self.broadcast.is_withheld(topic) => entry.current_value(),
-                _ => Vec::new(),
+                Some(entry) if !self.broadcast.is_withheld(topic) => entry.stamped_value(),
+                _ => (Vec::new(), 0),
             };
             let columns = dom_render_compiler::transforms::column_reads::columns_for_topic(
                 &reads.columns,
@@ -822,7 +822,8 @@ impl PooledTierBRenderRegistry {
             shared.insert(
                 topic.clone(),
                 serde_json::json!({
-                    "slot": dom_render_compiler::runtime::broadcast_slot_id(topic).0,
+                    "slot": dom_render_compiler::runtime::broadcast::values_slot_id(topic).0,
+                    "v": stamp,
                     "value": serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
                 }),
             );
@@ -1129,10 +1130,15 @@ impl TierBRenderRegistry for PooledTierBRenderRegistry {
         let resolved = self
             .pool
             .with_engine(move |engine| -> Result<Option<Value>, String> {
-                use dom_render_compiler::runtime::engine::RuntimeEngine;
                 for (specifier, code) in &plan.modules {
+                    // As the render that follows loads it, or each would undo
+                    // the other's.
                     engine
-                        .load_module(specifier, code)
+                        .load_module_with_spec(
+                            specifier,
+                            code,
+                            plan.stamp_specs.get(specifier).map(String::as_str),
+                        )
                         .map_err(|err| err.to_string())?;
                 }
                 engine

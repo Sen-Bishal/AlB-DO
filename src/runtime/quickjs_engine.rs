@@ -2,7 +2,10 @@ use super::arena::{ArenaAllocator, ArenaControl, ArenaStats};
 use super::bridge::{
     build_handler_script, decode_handler_run, HandlerInvocation, HandlerOutcome, HandlerRun,
 };
-use super::confinement::{BytecodeCache, ModuleLedger, Origin, PreludeFragment, ReplayOutcome};
+use super::confinement::{
+    BytecodeCache, ModuleLedger, Origin, PreludeFragment, RecordLibrary, RecordSource,
+    ReplayOutcome,
+};
 use super::engine::{
     stable_source_hash, BootstrapPayload, LoadErrorKind, RenderOutput, RuntimeEngine, RuntimeError,
     RuntimeResult,
@@ -59,6 +62,10 @@ const REBUILD_GC_THRESHOLD: usize = 64 * 1024 * 1024;
 /// never does — keeping outstanding request memory bounded by a fixed slack
 /// rather than by the runtime's growth heuristic alone.
 const BOUNDARY_GC_SLACK: usize = 4 * 1024 * 1024;
+
+/// As [`BOUNDARY_GC_SLACK`], for the realms React islands were rendered in, on an
+/// engine nobody settles.
+const REACT_GC_SLACK: usize = 32 * 1024 * 1024;
 use swc_ecma_transforms_react::{jsx, Options as JsxOptions, Runtime as JsxRuntime};
 use swc_ecma_transforms_typescript::strip_type;
 use swc_ecma_visit::{VisitMut, VisitMutWith};
@@ -256,9 +263,9 @@ impl RawMiddlewarePending {
 /// atom tables) into the persistent region before request-scoped reset is enabled.
 ///
 /// This counter-based window is the *implicit* warm-up used by the single-threaded boot
-/// renderer (it renders every route during the window). Code paths that must warm
-/// engines with a known set of components up front — e.g. the multi-engine action/
-/// render pool — instead use the *explicit* [`QuickJsEngine::begin_warmup`] /
+/// renderer (it renders every route during the window). A caller that must warm an
+/// engine with a known set of components up front uses the *explicit*
+/// [`QuickJsEngine::begin_warmup`] /
 /// [`QuickJsEngine::end_warmup`] bracket, which forces persistent mode irrespective of
 /// the counter so an arbitrary number of warm-up renders all intern into the persistent
 /// region. Both mechanisms exist for the same reason: any retained (interned) state a
@@ -297,6 +304,11 @@ pub struct QuickJsEngine {
     /// Compiled bytecode for replayed registrations. In-memory only — see the
     /// audit note in [`crate::runtime::confinement`].
     bytecode: BytecodeCache,
+    /// The npm records this engine's realm loads when asked for one.
+    records: Rc<std::cell::RefCell<RecordSource>>,
+    /// The app modules loaded or rendered since the realm was last rebuilt: what
+    /// the rebuild keeps.
+    used: std::collections::HashSet<String>,
     /// The collector threshold restored after a rebuild — see
     /// [`Self::set_gc_threshold`] and `REBUILD_GC_THRESHOLD`.
     gc_threshold: usize,
@@ -363,6 +375,8 @@ impl QuickJsEngine {
             initialized: false,
             ledger: ModuleLedger::new(),
             bytecode: BytecodeCache::from_env(),
+            records: Rc::default(),
+            used: std::collections::HashSet::new(),
             suspend_ledger: false,
             gc_threshold: DEFAULT_GC_THRESHOLD,
             gc_floor: 0,
@@ -445,6 +459,9 @@ impl QuickJsEngine {
             )),
             Some(runtime) => {
                 runtime.set_max_stack_size(REACT_JS_STACK_LIMIT);
+                // The realm goes with the render, so a collection in it frees
+                // nothing that matters and walks everything it registered.
+                runtime.set_gc_threshold(REBUILD_GC_THRESHOLD);
                 let rendered = stacker::grow(REACT_STACK, || {
                     let context = create_context(runtime).map_err(|err| {
                         RuntimeError::init(format!("QuickJS context creation failed: {err}"))
@@ -464,13 +481,19 @@ impl QuickJsEngine {
                     })
                 });
                 runtime.set_max_stack_size(JS_STACK_LIMIT);
+                runtime.set_gc_threshold(self.gc_threshold);
                 rendered
             }
         };
         if let Some(context) = self.context.as_ref() {
             context.with(|ctx| crate::runtime::confinement::stack_starts_here(&ctx));
         }
-        self.end_request_scope();
+        // What the realm left is collected once the visitor has their page
+        // ([`Self::settle`]), or here when nobody settles and it has piled up.
+        if self.arena.system_live_bytes() > self.gc_floor.saturating_add(REACT_GC_SLACK) {
+            self.collect_garbage();
+        }
+        self.arena.end_request();
         let envelope: RenderEnvelope = serde_json::from_str(&rendered?).map_err(|err| {
             RuntimeError::render(format!("the React render result did not decode: {err}"))
         })?;
@@ -535,8 +558,7 @@ impl QuickJsEngine {
     where
         F: FnOnce(&mut Self) -> RuntimeResult<()>,
     {
-        let arena = Arc::clone(&self.arena);
-        arena.begin_request();
+        self.arena.begin_request();
 
         // 📏 **Suspend the collector for the rebuild only.** A GC here walks the
         // whole prelude and every re-registered module — freshly allocated, all
@@ -555,6 +577,8 @@ impl QuickJsEngine {
             runtime.set_gc_threshold(REBUILD_GC_THRESHOLD);
         }
 
+        let held_before = self.arena.system_live_bytes();
+        let mut made = 0usize;
         let outcome = {
             // 🔑 **Build, then swap — never drop, then build.**
             //
@@ -568,11 +592,13 @@ impl QuickJsEngine {
             // operation all-or-nothing.
             let previous_context = self.context.take();
             let previous_hashes = std::mem::take(&mut self.loaded_module_hashes);
+            let previous_records = self.records.borrow_mut().set_aside();
             self.initialized = false;
             self.bootstrap = self.bootstrap_retained.as_ref().map(Rc::clone);
 
             match self.ensure_initialized().and_then(|()| register(self)) {
                 Ok(()) => {
+                    made = self.arena.system_live_bytes().saturating_sub(held_before);
                     // Dropped INSIDE the arena bracket, like everything else a
                     // rebuild touches — see the growth table above.
                     drop(previous_context);
@@ -581,6 +607,7 @@ impl QuickJsEngine {
                 Err(err) => {
                     self.context = previous_context;
                     self.loaded_module_hashes = previous_hashes;
+                    *self.records.borrow_mut() = previous_records;
                     self.initialized = self.context.is_some();
                     Err(err)
                 }
@@ -589,7 +616,15 @@ impl QuickJsEngine {
         if let Some(runtime) = self.runtime.as_ref() {
             runtime.set_gc_threshold(self.gc_threshold);
         }
-        arena.end_request();
+        // The old realm's objects name each other, so dropping it frees little of
+        // it: the collector does. What is live beyond the new realm is what is
+        // left of the old, and a large one is not left for a render to collect.
+        if outcome.is_ok()
+            && self.arena.system_live_bytes() > made.saturating_add(BOUNDARY_GC_SLACK)
+        {
+            self.collect_garbage();
+        }
+        self.arena.end_request();
         outcome
     }
 
@@ -652,6 +687,7 @@ impl QuickJsEngine {
     pub fn end_warmup(&mut self) {
         self.force_persistent = false;
         self.renders_done = self.renders_done.max(ARENA_WARMUP_RENDERS);
+        self.used.clear();
     }
 
     /// A1 · host-object bridge — run a TSX event handler / server `action()`
@@ -746,7 +782,7 @@ impl QuickJsEngine {
         props_json: &str,
         host_json: Option<&str>,
     ) -> RuntimeResult<RenderOutput> {
-        self.ensure_initialized()?;
+        self.hold(entry)?;
 
         // Movement III: after a short warmup (during which QuickJS finishes allocating its
         // retained, data-dependent runtime-global tables into the persistent region),
@@ -835,7 +871,7 @@ impl QuickJsEngine {
         entry: &str,
         props_json: &str,
     ) -> RuntimeResult<Option<serde_json::Value>> {
-        self.ensure_initialized()?;
+        self.hold(entry)?;
 
         // Same request-arena discipline as a render: after warmup, everything
         // the eval allocates is bump-allocated into the request region and reset
@@ -933,7 +969,7 @@ impl QuickJsEngine {
         user_json: &str,
         journal_json: &str,
     ) -> RuntimeResult<JobRun> {
-        self.ensure_initialized()?;
+        self.hold(entry)?;
 
         let scoped = !self.force_persistent && self.renders_done >= ARENA_WARMUP_RENDERS;
         self.renders_done = self.renders_done.saturating_add(1);
@@ -1113,7 +1149,7 @@ impl QuickJsEngine {
         user_json: &str,
         journal_json: &str,
     ) -> RuntimeResult<MiddlewareRun> {
-        self.ensure_initialized()?;
+        self.hold(entry)?;
 
         let scoped = !self.force_persistent && self.renders_done >= ARENA_WARMUP_RENDERS;
         self.renders_done = self.renders_done.saturating_add(1);
@@ -1269,6 +1305,12 @@ impl QuickJsEngine {
         self.arena.end_request();
     }
 
+    /// Collect what the last job left, if it left much. The pool calls this once
+    /// the job's result has been sent.
+    pub fn settle(&mut self) {
+        self.end_request_scope();
+    }
+
     /// Run a full cycle collection now, and measure future growth from here.
     ///
     /// The request path no longer does this per request (see
@@ -1338,8 +1380,13 @@ impl QuickJsEngine {
         let context = self.context.as_ref().ok_or_else(|| {
             RuntimeError::init("QuickJS context missing after initialization".to_string())
         })?;
+        self.records.borrow_mut().forget();
+        let records = &self.records;
         context.with(|ctx| -> RuntimeResult<()> {
             install_console(&ctx)?;
+            crate::runtime::confinement::install_record_loader(&ctx, records, bytecode).map_err(
+                |err| RuntimeError::init(format!("failed to install the record loader: {err}")),
+            )?;
             for fragment in fragments.iter() {
                 crate::runtime::confinement::eval_prelude_fragment(&ctx, fragment, bytecode)
                     .map_err(|err| {
@@ -1350,7 +1397,9 @@ impl QuickJsEngine {
                         ))
                     })?;
             }
-            Ok(())
+            crate::runtime::confinement::seal_record_loader(&ctx).map_err(|err| {
+                RuntimeError::init(format!("failed to seal the record loader: {err}"))
+            })
         })?;
 
         self.suspend_ledger = true;
@@ -1401,19 +1450,50 @@ impl QuickJsEngine {
         if let Some(spec) = stamp_module_spec {
             code_hash ^= stable_source_hash(spec).rotate_left(1);
         }
+        if !self.used.contains(specifier) {
+            self.used.insert(specifier.to_string());
+        }
         if self.loaded_module_hashes.get(specifier).copied() == Some(code_hash) {
             return Ok(());
         }
 
         self.ensure_initialized()?;
-        let script =
-            compile_module_script_for_quickjs_with_spec(specifier, code, stamp_module_spec)?;
+        let script = crate::runtime::confinement::compiled_script(specifier, code_hash, || {
+            compile_module_script_for_quickjs_with_spec(specifier, code, stamp_module_spec)
+        })?;
+        // Already here at this very source: an import woke it.
+        let woken = self.records.borrow().woken().contains(specifier)
+            && self
+                .ledger
+                .get(specifier)
+                .is_some_and(|entry| entry.hash == code_hash);
+        if !woken {
+            let _ = self.records.borrow_mut().take(specifier);
+            self.eval_module_script(specifier, &script)?;
+        }
 
+        self.loaded_module_hashes
+            .insert(specifier.to_string(), code_hash);
+        if !self.suspend_ledger {
+            self.ledger
+                .record(specifier, script, code_hash, Origin::Project);
+        }
+        Ok(())
+    }
+
+    /// Run a module's registration in the current realm.
+    fn eval_module_script(&self, specifier: &str, script: &str) -> RuntimeResult<()> {
         let context = self.context.as_ref().ok_or_else(|| {
             RuntimeError::init("QuickJS context missing after initialization".to_string())
         })?;
-        context.with(|ctx| {
-            ctx.eval::<(), _>(script.as_str()).map_err(|err| {
+        // A realm that has been rebuilt will be again: what is registered into
+        // it must be freed with it, not kept for the engine's life.
+        let scoped = self.ledger.stats().confinements > 0;
+        if scoped {
+            self.arena.begin_request();
+        }
+        let loaded = context.with(|ctx| {
+            ctx.eval::<(), _>(script).map_err(|err| {
                 RuntimeError::load(
                     LoadErrorKind::EngineFailure,
                     format!(
@@ -1422,13 +1502,24 @@ impl QuickJsEngine {
                     ),
                 )
             })
-        })?;
+        });
+        if scoped {
+            self.arena.end_request();
+        }
+        loaded
+    }
 
-        self.loaded_module_hashes
-            .insert(specifier.to_string(), code_hash);
-        if !self.suspend_ledger {
-            self.ledger
-                .record(specifier, &script, code_hash, Origin::Project);
+    /// Make sure the realm holds `entry`, which it may have left out.
+    fn hold(&mut self, entry: &str) -> RuntimeResult<()> {
+        self.ensure_initialized()?;
+        if self.ledger.get(entry).is_some() && !self.used.contains(entry) {
+            self.used.insert(entry.to_string());
+        }
+        let left_out = self.records.borrow_mut().take(entry);
+        if let Some(left_out) = left_out {
+            self.eval_module_script(entry, &left_out.script)?;
+            self.loaded_module_hashes
+                .insert(entry.to_string(), left_out.hash);
         }
         Ok(())
     }
@@ -1468,16 +1559,32 @@ impl QuickJsEngine {
         // exactly the world that was there, so the map it had is the map it
         // ends with. Deriving it from the ledger instead allocated a fresh
         // `String` per module on every request.
-        let hashes = std::mem::take(&mut self.loaded_module_hashes);
+        let mut hashes = std::mem::take(&mut self.loaded_module_hashes);
+        // 🔑 **What the last request used, not all the app has.** A module's
+        // imports run as it registers, so replaying every page's modules ran
+        // every page's packages in every engine after every request: a page that
+        // prints a name cost 146 ms in an app with 72 packages, and 64 of them
+        // at once 5 GB. The rest are registered when something asks for them.
+        let mut used = std::mem::take(&mut self.used);
+        used.extend(self.records.borrow().woken().iter().cloned());
         let result = self.rebuild_realm(|engine| {
-            outcome = engine.replay_ledger(&ledger)?;
+            outcome = engine.replay_ledger(&ledger, &used)?;
             Ok(())
         });
         self.ledger = ledger;
-        // Restored on BOTH paths: on success the replay re-registered exactly
-        // this set, and on failure `rebuild_realm` rolled the old realm back,
-        // where the same set is still loaded. Leaving it empty after a rollback
-        // would silently re-evaluate every module on next use.
+        // Restored on BOTH paths: on success it is the replayed set once what was
+        // left out is taken from it, and on failure `rebuild_realm` rolled the
+        // old realm back, where the same set is still loaded. Leaving it empty
+        // after a rollback would silently re-evaluate every module on next use.
+        if result.is_ok() {
+            let ledger = &self.ledger;
+            hashes.retain(|specifier, _| {
+                used.contains(specifier)
+                    || ledger
+                        .get(specifier)
+                        .is_none_or(|entry| entry.origin.is_third_party())
+            });
+        }
         self.loaded_module_hashes = hashes;
         if result.is_ok() {
             self.ledger.note_confinement(outcome);
@@ -1485,8 +1592,38 @@ impl QuickJsEngine {
         result
     }
 
+    /// Give this engine the app's npm records, to load as they are asked for.
+    /// Replaces any it had.
+    ///
+    /// # Errors
+    /// When a realm that had loaded from another library cannot be rebuilt.
+    pub fn set_records(&mut self, library: &Arc<RecordLibrary>) -> RuntimeResult<()> {
+        if self.records.borrow_mut().replace(library) {
+            self.confine()?;
+        }
+        Ok(())
+    }
+
+    /// The keys of the records in `library` that do not compile.
+    ///
+    /// # Errors
+    /// When an engine to compile them on cannot be made.
+    pub fn broken_records(library: &RecordLibrary) -> RuntimeResult<Vec<String>> {
+        if library.is_empty() {
+            return Ok(Vec::new());
+        }
+        Self::new().with_ctx(|ctx| crate::runtime::confinement::broken_records(&ctx, library))
+    }
+
     /// Re-evaluate every recorded registration into the current (fresh) realm.
-    fn replay_ledger(&mut self, ledger: &ModuleLedger) -> RuntimeResult<ReplayOutcome> {
+    ///
+    /// Of the app's own modules, those in `used`; the rest are left out of the
+    /// realm until something asks for them.
+    fn replay_ledger(
+        &mut self,
+        ledger: &ModuleLedger,
+        used: &std::collections::HashSet<String>,
+    ) -> RuntimeResult<ReplayOutcome> {
         let mut outcome = ReplayOutcome::default();
         if ledger.is_empty() {
             return Ok(outcome);
@@ -1495,9 +1632,20 @@ impl QuickJsEngine {
             .context
             .as_ref()
             .ok_or_else(|| RuntimeError::init("realm replay ran without a context".to_string()))?;
+        let (replayed, left_out): (Vec<_>, Vec<_>) = ledger
+            .entries()
+            .iter()
+            .partition(|entry| entry.origin.is_third_party() || used.contains(&entry.specifier));
+        {
+            // Before anything runs: what is replayed may import what is not.
+            let mut records = self.records.borrow_mut();
+            for entry in left_out {
+                records.leave_out(entry);
+            }
+        }
         let bytecode = &mut self.bytecode;
         context.with(|ctx| -> RuntimeResult<()> {
-            for entry in ledger.entries() {
+            for entry in replayed {
                 let from_bytecode = crate::runtime::confinement::replay_entry(
                     &ctx, entry, bytecode,
                 )
@@ -1528,8 +1676,14 @@ impl QuickJsEngine {
     /// **static half** of the dirty bit. Tracked in Rust, never in the realm:
     /// see [`ModuleLedger::holds_third_party`].
     #[must_use]
-    pub const fn holds_third_party_code(&self) -> bool {
+    pub fn holds_third_party_code(&self) -> bool {
         self.ledger.holds_third_party()
+            || self
+                .records
+                .borrow()
+                .library
+                .as_ref()
+                .is_some_and(|library| !library.is_empty())
     }
 
     /// **Does this realm need confining right now?**
@@ -1550,7 +1704,7 @@ impl QuickJsEngine {
     /// Fails **closed**: an unreadable realm is a realm we confine.
     #[must_use]
     pub fn third_party_code_ran(&self) -> bool {
-        if !self.ledger.holds_third_party() {
+        if !self.holds_third_party_code() {
             return false;
         }
         let Some(context) = self.context.as_ref() else {
@@ -1636,8 +1790,12 @@ impl RuntimeEngine for QuickJsEngine {
         self.loaded_module_hashes
             .insert(specifier.to_string(), source_hash);
         if !self.suspend_ledger {
-            self.ledger
-                .record(specifier, compiled_script, source_hash, Origin::ThirdParty);
+            self.ledger.record(
+                specifier,
+                Arc::from(compiled_script),
+                source_hash,
+                Origin::ThirdParty,
+            );
         }
         Ok(())
     }
@@ -2523,11 +2681,21 @@ pub fn npm_record_linker_script() -> String {
     return record.__albedo_node_view;
   }};
   const __albedo_has_own = Object.prototype.hasOwnProperty;
+  // The server's: registers a record the first time one is asked for. A browser
+  // has none, and a page's chunks register theirs.
+  const __albedo_load = globalThis.__albedo_load_record;
+  const __albedo_loaded = function(key) {{
+    if (typeof __albedo_load !== 'function' || !__albedo_load(key)) {{ return false; }}
+    const __albedo_seal = globalThis.__albedo_sealed;
+    if (__albedo_seal) {{ __albedo_seal.markThirdPartyRan(); }}
+    return true;
+  }};
 
   globalThis.__albedo_is_npm_module = function(specifier) {{
     const spec = String(specifier);
     return __albedo_has_own.call(globalThis.__ALBEDO_NPM_ALIASES, spec)
-      || __albedo_has_own.call(globalThis.__ALBEDO_NPM_FACTORIES, spec);
+      || __albedo_has_own.call(globalThis.__ALBEDO_NPM_FACTORIES, spec)
+      || (typeof __albedo_load === 'function' && __albedo_load(spec, true));
   }};
 
   globalThis.__albedo_require_record = function(specifier) {{
@@ -2538,6 +2706,9 @@ pub fn npm_record_linker_script() -> String {
     const table = globalThis.__ALBEDO_MODULES;
     if (__albedo_has_own.call(table, key)) {{ return table[key]; }}
     const factory = globalThis.__ALBEDO_NPM_FACTORIES[key];
+    if (typeof factory !== 'function' && __albedo_loaded(key)) {{
+      return globalThis.__albedo_require_record(spec);
+    }}
     if (typeof factory !== 'function') {{
       throw new Error('{MODULE_MISSING_MARKER}' + key);
     }}
@@ -2587,8 +2758,14 @@ fn build_quickjs_module_helpers_script() -> String {
       && candidate.{MODULE_RECORD_FLAG} === true;
   }};
 
+  // Registers an app module the realm left out; `null` when there is none.
+  const __albedo_wake = globalThis.__albedo_wake_module || function() {{ return null; }};
   globalThis.__albedo_require = function(specifier) {{
-    const resolved = globalThis.__ALBEDO_MODULES[specifier];
+    let resolved = globalThis.__ALBEDO_MODULES[specifier];
+    if (typeof resolved === 'undefined') {{
+      const __albedo_woken = __albedo_wake(String(specifier));
+      if (typeof __albedo_woken === 'string') {{ resolved = globalThis.__ALBEDO_MODULES[__albedo_woken]; }}
+    }}
     if (typeof resolved === 'undefined') {{
       throw new Error('{MODULE_MISSING_MARKER}' + specifier);
     }}
@@ -2652,6 +2829,8 @@ fn build_quickjs_module_helpers_script() -> String {
         if (suffixHit === null && nk.endsWith('/' + c)) {{ suffixHit = key; }}
       }}
     }}
+    const woken = __albedo_wake(want);
+    if (typeof woken === 'string') {{ return woken; }}
     return suffixHit !== null ? suffixHit : base;
   }};
 }})();
@@ -5103,20 +5282,66 @@ pub(crate) fn island_record_helpers() -> String {
 }
 
 /// The page's live values, as React islands read them: seeded from the request
-/// that drew the page, kept current by the `SlotSet`s its live lane brings.
+/// that drew the page, kept current by what its live lane brings.
+///
+/// A message is `{v, all}` — the value and the stamp that names it — or
+/// `{v, from, at, del, rows}`, a splice of the value named `from`. One that does
+/// not follow what is held is not applied: the page is read again.
 pub(crate) const REACT_LIVE_STORE: &str = r#"
 (function(g) {
   if (g.__albedo_live) { return; }
   var table = function() { return Object.create(null); };
-  var topics = table(), values = table(), texts = table(), slots = table(), early = table();
-  var listeners = table(), subscribers = table();
+  var topics = table(), held = table(), slots = table(), early = table();
+  var listeners = table(), subscribers = table(), asking = false;
   function has(of, key) { return Object.prototype.hasOwnProperty.call(of, key); }
-  function put(topic, value) {
-    var text = JSON.stringify(value);
-    if (has(texts, topic) && texts[topic] === text) { return; }
-    texts[topic] = text;
-    values[topic] = value;
-    (listeners[topic] || []).slice().forEach(function(listener) { listener(); });
+  function same(a, b) { return a === b || JSON.stringify(a) === JSON.stringify(b); }
+  // A row that did not change is the object it was, so a memoised row stays put.
+  function keeping(was, now) {
+    if (!Array.isArray(was) || !Array.isArray(now)) { return same(was, now) ? was : now; }
+    var out = now.slice(), head = 0, tail = 0, least = Math.min(was.length, now.length);
+    while (head < least && same(was[head], now[head])) { out[head] = was[head]; head++; }
+    while (tail < least - head && same(was[was.length - 1 - tail], now[now.length - 1 - tail])) {
+      out[out.length - 1 - tail] = was[was.length - 1 - tail]; tail++;
+    }
+    return head === was.length && head === now.length ? was : out;
+  }
+  function put(topic, value, v) {
+    var was = held[topic], changed = !was || was.value !== value;
+    held[topic] = { value: value, v: v };
+    if (changed) { (listeners[topic] || []).slice().forEach(function(listener) { listener(); }); }
+  }
+  function apply(topic, message) {
+    var was = held[topic];
+    if (!message || typeof message.v !== 'number') { return; }
+    if (has(message, 'all')) {
+      if (!was || message.v >= was.v) { put(topic, was ? keeping(was.value, message.all) : message.all, message.v); }
+    } else if (was && message.from === was.v && Array.isArray(was.value)) {
+      var next = was.value;
+      if (message.del || message.rows.length) {
+        next = was.value.slice();
+        next.splice.apply(next, [message.at, message.del].concat(message.rows));
+      }
+      put(topic, next, message.v);
+    } else if (!was || message.v > was.v) { again(); }
+  }
+  // Something was missed: take the values a fresh page would hold.
+  function again() {
+    if (asking || typeof g.fetch !== 'function' || !g.document) { return; }
+    asking = true;
+    g.setTimeout(function() {
+      g.fetch(g.location.href, { credentials: 'same-origin', cache: 'no-store' }).then(function(answer) {
+        return answer.ok ? answer.text() : '';
+      }).then(function(html) {
+        asking = false;
+        var page = new g.DOMParser().parseFromString(html, 'text/html');
+        [].forEach.call(page.querySelectorAll('script[data-albedo-live]'), function(one) {
+          var data = JSON.parse(one.textContent);
+          Object.keys(data.shared).forEach(function(topic) {
+            apply(topic, { v: data.shared[topic].v, all: data.shared[topic].value });
+          });
+        });
+      }, function() { asking = false; });
+    }, 250);
   }
   g.__albedo_live = {
     // Returns this seed's values, by topic: what the island's markup holds.
@@ -5124,23 +5349,28 @@ pub(crate) const REACT_LIVE_STORE: &str = r#"
       var seeded = table();
       Object.keys(data.topics).forEach(function(read) { topics[read] = data.topics[read]; });
       Object.keys(data.shared).forEach(function(topic) {
-        var one = data.shared[topic];
+        var one = data.shared[topic], waiting = early[one.slot] || [];
         slots[one.slot] = topic;
-        // What the lane brought before this island woke is newer.
-        if (has(early, one.slot)) { put(topic, early[one.slot]); delete early[one.slot]; }
-        else if (!has(values, topic)) { put(topic, one.value); }
-        seeded[topic] = JSON.stringify(one.value) === texts[topic] ? values[topic] : one.value;
+        delete early[one.slot];
+        apply(topic, { v: one.v, all: one.value });
+        seeded[topic] = held[topic].v === one.v ? held[topic].value : one.value;
+        // What the lane brought before this island woke.
+        waiting.forEach(function(message) { apply(topic, message); });
       });
       return seeded;
     },
     set: function(slot, text) {
-      var value = null;
-      try { value = text === '' ? null : JSON.parse(text); } catch (_e) { value = null; }
-      if (has(slots, slot)) { put(slots[slot], value); } else { early[slot] = value; }
+      var message = null;
+      try { message = JSON.parse(text); } catch (_e) { return; }
+      if (has(slots, slot)) { apply(slots[slot], message); }
+      else if (message && typeof message.v === 'number') {
+        if (has(message, 'all')) { early[slot] = []; }
+        (early[slot] = early[slot] || []).push(message);
+      }
     },
     topic: function(read) { return has(topics, read) ? topics[read] : null; },
-    knows: function(topic) { return has(values, topic); },
-    read: function(topic) { return has(values, topic) ? values[topic] : null; },
+    knows: function(topic) { return has(held, topic); },
+    read: function(topic) { return has(held, topic) ? held[topic].value : null; },
     subscribe: function(topic) {
       if (!subscribers[topic]) {
         subscribers[topic] = function(listener) {
@@ -5265,7 +5495,13 @@ fn esm_to_commonjs_with(
 ///
 /// TypeScript is stripped and JSX becomes `react/jsx-runtime` calls; from there
 /// it is an ES module like any other in the bundle.
-pub(crate) fn lower_react_app_module(specifier: &str, source: &str) -> RuntimeResult<String> {
+///
+/// `provides`: a layout draws its components as providers.
+pub(crate) fn lower_react_app_module(
+    specifier: &str,
+    source: &str,
+    provides: bool,
+) -> RuntimeResult<String> {
     use swc_ecma_transforms_base::fixer::fixer;
     use swc_ecma_transforms_base::hygiene::hygiene;
 
@@ -5274,6 +5510,9 @@ pub(crate) fn lower_react_app_module(specifier: &str, source: &str) -> RuntimeRe
     GLOBALS.set(&globals, || {
         let (mut module, source_map) =
             parse_module_with_fallback(specifier, source, syntax_for_specifier(specifier))?;
+        if provides {
+            crate::transforms::layout_providers::share_provider_state(&mut module);
+        }
         let unresolved_mark = Mark::new();
         let top_level_mark = Mark::new();
         module.visit_mut_with(&mut resolver(unresolved_mark, top_level_mark, true));
@@ -5344,31 +5583,14 @@ impl VisitMut for ServerActionBodies {
     }
 }
 
-/// One record an engine can register, kept once however many islands use it.
-#[derive(Debug, Clone)]
-pub struct ReactRecord(Arc<crate::runtime::confinement::LedgerEntry>);
-
-impl ReactRecord {
-    /// `script` registers the factory for `key`.
-    #[must_use]
-    pub fn new(key: &str, script: &str) -> Self {
-        Self(Arc::new(crate::runtime::confinement::LedgerEntry {
-            specifier: key.to_string(),
-            script: script.to_string(),
-            hash: stable_source_hash(script),
-            origin: crate::runtime::confinement::Origin::ThirdParty,
-            script_hash: stable_source_hash(script),
-        }))
-    }
-}
-
 /// The live data of an island that reads none.
 pub const NO_LIVE_DATA: &str = r#"{"topics":{},"shared":{}}"#;
 
 /// Everything an engine needs to server-render one React island.
 #[derive(Debug, Clone)]
 pub struct ReactIslandSsr {
-    pub records: Arc<Vec<ReactRecord>>,
+    /// Every record of the app's React server halves.
+    pub records: Arc<RecordLibrary>,
     /// The island's own module.
     pub entry_key: String,
     pub react_key: String,
@@ -5377,6 +5599,8 @@ pub struct ReactIslandSsr {
     pub id_prefix: String,
     /// The providers it is rendered inside, outermost first.
     pub around: Vec<String>,
+    /// The route pattern, which a layout — and so its providers — is given.
+    pub route: String,
 }
 
 /// How many tasks a React render may leave queued and still see run.
@@ -5418,6 +5642,9 @@ fn render_react_in(
     bytecode: &mut BytecodeCache,
 ) -> RuntimeResult<String> {
     install_console(ctx)?;
+    let records = Rc::new(std::cell::RefCell::new(RecordSource::of(&island.records)));
+    crate::runtime::confinement::install_record_loader(ctx, &records, bytecode)
+        .map_err(|err| RuntimeError::init(format!("failed to install the record loader: {err}")))?;
     for fragment in react_realm_fragments().iter() {
         crate::runtime::confinement::eval_prelude_fragment(ctx, fragment, bytecode).map_err(
             |err| {
@@ -5429,32 +5656,23 @@ fn render_react_in(
             },
         )?;
     }
-    for ReactRecord(entry) in island.records.iter() {
-        crate::runtime::confinement::replay_entry(ctx, entry, bytecode).map_err(|err| {
-            RuntimeError::load(
-                LoadErrorKind::EngineFailure,
-                format!(
-                    "'{}' did not register: {}",
-                    entry.specifier,
-                    describe_js_error(ctx, &err)
-                ),
-            )
-        })?;
-    }
+    crate::runtime::confinement::seal_record_loader(ctx)
+        .map_err(|err| RuntimeError::init(format!("failed to seal the record loader: {err}")))?;
+    let spec = serde_json::json!({
+        "entry": island.entry_key,
+        "prefix": island.id_prefix,
+        "react": island.react_key,
+        "renderer": island.renderer_key,
+        "around": island.around,
+        "route": island.route,
+    })
+    .to_string();
     let render: Function = ctx
         .globals()
         .get("__albedo_react_render")
         .map_err(|err| RuntimeError::init(format!("the React renderer is missing: {err}")))?;
     render
-        .call::<_, String>((
-            island.entry_key.as_str(),
-            props_json,
-            island.id_prefix.as_str(),
-            island.react_key.as_str(),
-            island.renderer_key.as_str(),
-            island.around.clone(),
-            live_json,
-        ))
+        .call::<_, String>((spec, props_json, live_json))
         .map_err(|err| {
             RuntimeError::render(format!(
                 "the React render did not finish: {}",
@@ -5581,21 +5799,22 @@ const REACT_SSR_GLOBALS: &str = r#"
     var record = g.__albedo_require_record(key);
     return record && record.__albedo_cjs === true ? record.__albedo_cjs_value : record;
   }
-  g.__albedo_react_render = function(entry, propsJson, prefix, reactKey, serverKey, around, liveJson) {
+  g.__albedo_react_render = function(specJson, propsJson, liveJson) {
     try {
-      var React = value(reactKey);
-      var server = value(serverKey);
-      var Island = g.__albedo_require_record(entry)['default'];
+      var spec = decode(specJson);
+      var React = value(spec.react);
+      var server = value(spec.renderer);
+      var Island = g.__albedo_require_record(spec.entry)['default'];
       if (Island === undefined) { throw new Error('the island has no default export'); }
       var element = React.createElement(Island, decode(propsJson));
       var seeded = g.__albedo_live.seed(decode(liveJson));
-      for (var i = around.length - 1; i >= 0; i--) {
-        element = React.createElement(g.__albedo_require_record(around[i])['default'], null, element);
+      for (var i = spec.around.length - 1; i >= 0; i--) {
+        element = React.createElement(g.__albedo_require_record(spec.around[i])['default'], { route: spec.route }, element);
       }
-      if (g.__albedo_is_npm_module('react-app:albedo')) {
+      if (g.__ALBEDO_MODULES['react-app:albedo']) {
         element = g.__albedo_require_record('react-app:albedo').__albedo_seeded(seeded, element);
       }
-      var html = server.renderToString(element, { identifierPrefix: prefix });
+      var html = server.renderToString(element, { identifierPrefix: spec.prefix });
       return '{"ok":true,"value":' + encode(text(html)) + '}';
     } catch (err) {
       return '{"ok":false,"error":' + encode(text((err && err.message) || err)) + '}';

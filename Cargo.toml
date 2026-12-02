@@ -70,7 +70,7 @@ argon2           = { version = "0.5" }
 
 # Serialization
 # SWC 0.37.x still relies on serde::__private, which changed in newer serde releases.
-serde            = { version = "=1.0.217", features = ["derive"] }
+serde            = { version = "=1.0.217", features = ["derive", "rc"] }
 serde_json       = { version = "1" }
 bincode          = { version = "2", features = ["serde"] }
 toml             = { version = "0.8" }

@@ -197,11 +197,14 @@ pub fn live_data_html(live_json: &str) -> String {
 /// [`island_plan_key`] for a React island inside its layouts' providers: one
 /// island may sit under different layouts on different routes.
 #[must_use]
-pub fn react_plan_key(component_name: &str, providers: &[String]) -> String {
+pub fn react_plan_key(component_name: &str, providers: &[String], route: &str) -> String {
     let mut key = island_plan_key(component_name);
-    for provider in providers {
-        key.push('|');
-        key.push_str(provider);
+    if !providers.is_empty() {
+        // Providers are given the route they wrap.
+        for part in providers.iter().map(String::as_str).chain([route]) {
+            key.push('|');
+            key.push_str(part);
+        }
     }
     key
 }
@@ -497,6 +500,17 @@ impl RendererRuntime {
         &self.manifest
     }
 
+    /// The npm records the renderer's own engine loads as islands need them.
+    ///
+    /// # Errors
+    /// When the engine cannot take them.
+    pub fn set_records(
+        &mut self,
+        records: &std::sync::Arc<dom_render_compiler::runtime::confinement::RecordLibrary>,
+    ) -> dom_render_compiler::runtime::engine::RuntimeResult<()> {
+        self.renderer.engine_mut().set_records(records)
+    }
+
     /// Register the project's npm bundles on the renderer's own engine, so a
     /// Tier-C island that imports a package can be **server-rendered** — which
     /// is what puts real markup in the placeholder before any JS runs.
@@ -790,8 +804,9 @@ impl RendererRuntime {
                     &island.module_path,
                     island.component_id,
                     &providers,
+                    &path,
                 );
-                let plan_key = react_plan_key(&island.component_name, &providers);
+                let plan_key = react_plan_key(&island.component_name, &providers, &path);
                 request_islands.insert(
                     island.placeholder_id.clone(),
                     RequestIsland {
@@ -817,7 +832,7 @@ impl RendererRuntime {
                     // draws it.
                     let ssr = self
                         .client_npm
-                        .react_ssr(&island.module_path, island.component_id, &providers)
+                        .react_ssr(&island.module_path, island.component_id, &providers, &path)
                         .filter(|_| reads.is_none());
                     let html = self.render_react_island_html(
                         &island.module_path,
@@ -1093,7 +1108,7 @@ impl RendererRuntime {
         let island_modules = self.island_client_reference_map(&index);
 
         let mut plan = crate::render::tier_b::TierBRenderPlan::new();
-        for route in self.manifest.routes.values() {
+        for (path, route) in &self.manifest.routes {
             for node in &route.tier_b {
                 self.add_component_to_plan(
                     &mut plan,
@@ -1166,6 +1181,7 @@ impl RendererRuntime {
                             node.component_key,
                         ),
                         &providers,
+                        path,
                     ))
                     .or_insert_with(|| {
                         crate::render::tier_b::TierBEntryPlan::for_react(
@@ -1174,6 +1190,7 @@ impl RendererRuntime {
                                 &component.module_path,
                                 component.id,
                                 &providers,
+                                path,
                             ),
                         )
                     });

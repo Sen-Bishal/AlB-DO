@@ -209,6 +209,7 @@ async fn a_failed_template_does_not_receive_another_templates_markup() {
                 topic: "items".to_string(),
                 columns: Some(Arc::new(["name".to_string()].into_iter().collect())),
                 readers: Some(vec![Arc::<str>::from(reader)].into()),
+                delivery: dom_render_compiler::runtime::ValueDelivery::Markup,
             }],
         );
         rx

@@ -36,7 +36,7 @@ fn install_react(root: &Path) {
     write(
         root,
         "react/cjs/react.production.js",
-        "exports.Fragment = 'fragment'; exports.createElement = function(type, props) { var p = Object.assign({}, props); if (arguments.length > 2) { p.children = [].slice.call(arguments, 2); } return { type: type, props: p }; }; exports.useState = function(v) { return [v, function() {}]; }; exports.useReducer = function(r, v) { return [v, function() {}]; }; exports.useSyncExternalStore = function(s, get, server) { return server(); }; exports.forwardRef = function(f) { return function(p) { return f(p, null); }; }; exports.createContext = function(v) { var c = { value: v }; c.Provider = { context: c }; return c; }; exports.useContext = function(c) { return c.value; }; exports.version = '18.3.1';",
+        "exports.Fragment = 'fragment'; exports.createElement = function(type, props) { var p = Object.assign({}, props); if (arguments.length > 2) { p.children = [].slice.call(arguments, 2); } return { type: type, props: p }; }; exports.useState = function(v) { return [typeof v === 'function' ? v() : v, function() {}]; }; exports.useReducer = function(r, v) { return [v, function() {}]; }; exports.useSyncExternalStore = function(s, get, server) { return server(); }; exports.forwardRef = function(f) { return function(p) { return f(p, null); }; }; exports.createContext = function(v) { var c = { value: v }; c.Provider = { context: c }; return c; }; exports.useContext = function(c) { return c.value; }; exports.version = '18.3.1';",
     );
     write(
         root,
@@ -136,7 +136,9 @@ fn engine() -> QuickJsEngine {
 }
 
 fn render(graph: &ClientNpmGraph, island: &str, props: &str) -> Result<String, String> {
-    let ssr = graph.react_ssr(island, 7, &[]).expect("has a server half");
+    let ssr = graph
+        .react_ssr(island, 7, &[], "/")
+        .expect("has a server half");
     engine()
         .render_react_island(&ssr, props, NO_LIVE_DATA)
         .map(|out| out.html)
@@ -261,7 +263,7 @@ fn endless_recursion_is_an_error_not_the_end_of_the_process() {
         &["src/Panel.tsx"],
         &[("src/Panel.tsx", "import { useReducer } from 'react'; function Loop() { return <i><Loop /></i>; } export default function Panel() { useReducer((s) => s, 0); return <Loop />; }")],
     );
-    let ssr = graph.react_ssr("src/Panel.tsx", 7, &[]).unwrap();
+    let ssr = graph.react_ssr("src/Panel.tsx", 7, &[], "/").unwrap();
     let mut engine = engine();
     for _ in 0..2 {
         let err = engine
@@ -287,7 +289,7 @@ fn what_one_render_leaves_behind_is_not_there_for_the_next() {
         &["src/Panel.tsx"],
         &[("src/Panel.tsx", "import { useReducer } from 'react'; let seen = []; export default function Panel({ name }) { useReducer((s) => s, 0); seen.push(name); const before = globalThis.leak || 'none'; globalThis.leak = name; Array.prototype.leak = name; Promise.resolve().then(() => { globalThis.later = name; }); return <p>{seen.join()}:{before}:{typeof globalThis.later}</p>; }")],
     );
-    let ssr = graph.react_ssr("src/Panel.tsx", 7, &[]).unwrap();
+    let ssr = graph.react_ssr("src/Panel.tsx", 7, &[], "/").unwrap();
     let mut engine = engine();
     let before = engine.ledger_len();
     for name in ["ann", "ben"] {
@@ -753,6 +755,30 @@ fn a_namespace_used_by_name_is_a_demand_for_those_names() {
     assert!(!script.contains("WHY") && !script.contains("DEEP"));
 }
 
+/// Entered by the barrel, `b` runs after the `a` it extends; entered at `a`,
+/// before. A name bound past the barrel must not change where a cycle is entered.
+#[test]
+fn a_cycle_is_entered_where_its_barrel_enters_it() {
+    for declared in ["", PURE] {
+        let dir = app();
+        es_package(
+            dir.path(),
+            "kit",
+            declared,
+            &[
+                ("index.js", "export { B } from './b.js'; export { A } from './a.js'; export { user } from './user.js';"),
+                ("a.js", "import { B } from './b.js'; export class A { make() { return new B().name(); } }"),
+                ("b.js", "import { A } from './a.js'; export class B extends A { name() { return 'B'; } }"),
+                ("user.js", "import { A } from './index.js'; export const user = () => new A().make();"),
+            ],
+        );
+        let (_, html) = built(dir.path(), "import { A } from 'kit';", "new A().make()");
+        assert_eq!(html, "<p>B</p>", "{declared}");
+        let (_, html) = built(dir.path(), "import { user } from 'kit/user.js';", "user()");
+        assert_eq!(html, "<p>B</p>", "{declared}");
+    }
+}
+
 #[test]
 fn a_commonjs_file_reads_the_same_through_a_barrel() {
     let dir = app();
@@ -954,7 +980,9 @@ fn an_island_reads_the_context_a_layout_provides() {
     let outer = "src/routes/layout.providers.tsx".to_string();
     let inner = "src/routes/admin/layout.providers.tsx".to_string();
     let drawn = |providers: &[String]| {
-        let ssr = graph.react_ssr("src/Themed.tsx", 7, providers).unwrap();
+        let ssr = graph
+            .react_ssr("src/Themed.tsx", 7, providers, "/here")
+            .unwrap();
         engine()
             .render_react_island(&ssr, "{}", NO_LIVE_DATA)
             .unwrap()
@@ -966,7 +994,7 @@ fn an_island_reads_the_context_a_layout_provides() {
 
     // The page is told which providers, and loads them.
     let registration = graph
-        .react_registration("src/Themed.tsx", 7, std::slice::from_ref(&outer))
+        .react_registration("src/Themed.tsx", 7, std::slice::from_ref(&outer), "/here")
         .unwrap();
     assert!(registration.contains("layout.providers."), "{registration}");
     assert!(script_of(&graph, &outer).contains("DARK"));
@@ -975,8 +1003,57 @@ fn an_island_reads_the_context_a_layout_provides() {
         "the layout's markup stays on the server"
     );
     assert!(graph
-        .react_registration("src/Themed.tsx", 7, &["src/routes/none.tsx".to_string()])
+        .react_registration(
+            "src/Themed.tsx",
+            7,
+            &["src/routes/none.tsx".to_string()],
+            "/here"
+        )
         .is_none());
+}
+
+/// Two islands, two roots, one provider: what one sets the other reads. The
+/// same provider drawn anywhere but in the layout keeps its own.
+#[test]
+fn a_layouts_provider_keeps_its_state_once_for_the_page() {
+    let dir = app();
+    let box_tsx = "import React, { createContext, useContext, useState, useReducer } from 'react'; const C = createContext(null); export function Box({ start, children }) { const [n, set] = useState(() => start); const [m, send] = React.useReducer((m, by) => m + by, 10); const twice = [1].map(() => { return n; }); return <C.Provider value={{ n, set, m, send, twice }}>{children}</C.Provider>; } export const useBox = () => useContext(C); export function Other() { const [x] = useState(1); return x; }";
+    let read = read_app(
+        dir.path(),
+        &[
+            ("src/box.tsx", box_tsx),
+            ("src/Uses.tsx", "import { useBox, Box } from './box'; let turn = 0; function Show() { const b = useBox(); if (turn++ === 0) { b.set((n) => n + 1); b.send(5); } return <i>{b.n}:{b.m}</i>; } export default function Uses() { return <p><Show /><Box start={50}><Show /></Box></p>; }"),
+            ("src/routes/layout.tsx", "import { Box } from '../box'; export default function Layout() { return <Box start={1}><children /></Box>; }"),
+        ],
+    );
+    let modules: Vec<(&str, &str)> = read
+        .iter()
+        .map(|(key, source)| (key.as_str(), source.as_str()))
+        .collect();
+    let graph = graph_of(dir.path(), &["src/Uses.tsx"], &modules);
+    assert!(graph.failures().is_empty(), "{:?}", graph.failures());
+    let outer = "src/routes/layout.providers.tsx".to_string();
+    let script = script_of(&graph, &outer);
+    assert!(
+        script.contains("\"Box.0\"") && script.contains("\"Box.1\""),
+        "{script}"
+    );
+    assert!(
+        !script.contains("\"Other.0\""),
+        "only what draws its children"
+    );
+    assert!(script.contains("layout.tsx#0") && !script.contains("src/routes"));
+    // The server draws what the state began as, whatever a render did to it.
+    let ssr = graph
+        .react_ssr("src/Uses.tsx", 7, std::slice::from_ref(&outer), "/")
+        .unwrap();
+    for _ in 0..2 {
+        let html = engine()
+            .render_react_island(&ssr, "{}", NO_LIVE_DATA)
+            .unwrap()
+            .html;
+        assert_eq!(html, "<p><i>1:10</i><i>50:10</i></p>");
+    }
 }
 
 const LIVE: &str = "import { useSharedSlot } from 'albedo'; import { messages } from 'albedo/forge'; import { useStore } from 'store'; export default function Live({ params }) { const all = useSharedSlot(messages); const room = useSharedSlot(messages.where({ room: params.id })); useStore(); return <p>{JSON.stringify(all)}|{JSON.stringify(room)}</p>; }";
@@ -986,8 +1063,8 @@ fn a_react_island_draws_live_data_and_follows_it() {
     let dir = app();
     let graph = graph_of(dir.path(), &["src/Live.tsx"], &[("src/Live.tsx", LIVE)]);
     assert!(graph.failures().is_empty(), "{:?}", graph.failures());
-    let ssr = graph.react_ssr("src/Live.tsx", 7, &[]).unwrap();
-    let live = r#"{"topics":{"messages.room=params.id":"messages:r1"},"shared":{"messages":{"slot":11,"value":[1]},"messages:r1":{"slot":12,"value":null}}}"#;
+    let ssr = graph.react_ssr("src/Live.tsx", 7, &[], "/").unwrap();
+    let live = r#"{"topics":{"messages.room=params.id":"messages:r1"},"shared":{"messages":{"slot":11,"v":5,"value":[1]},"messages:r1":{"slot":12,"v":5,"value":null}}}"#;
     let props = r#"{"params":{"id":"r1"}}"#;
     let html = engine()
         .render_react_island(&ssr, props, live)
@@ -1005,7 +1082,7 @@ fn a_react_island_draws_live_data_and_follows_it() {
         .to_string();
     assert!(err.contains("nothing on this page reads"), "{err}");
     // A read the request could not resolve (a signed-out visitor) is null.
-    let unresolved = r#"{"topics":{},"shared":{"messages":{"slot":11,"value":[]}}}"#;
+    let unresolved = r#"{"topics":{},"shared":{"messages":{"slot":11,"v":5,"value":[]}}}"#;
     let html = engine()
         .render_react_island(&ssr, props, unresolved)
         .unwrap()
@@ -1013,35 +1090,76 @@ fn a_react_island_draws_live_data_and_follows_it() {
     assert_eq!(html, "<p>[]|null</p>");
 }
 
-#[test]
-fn the_live_store_takes_the_newest_value_and_tells_only_who_it_changed_for() {
+/// Runs `steps` against the live store; what they leave in `log`, joined.
+fn store_log(steps: &str) -> String {
     let mut engine = engine();
     engine
         .load_module(
             "store.js",
             &format!(
-                "{}\nexport default function Store() {{
-  var live = globalThis.__albedo_live, log = [];
-  live.set(12, '[9]');
-  var first = live.seed({{ topics: {{ 'a.b=params.c': 'a:x' }}, shared: {{ 'a:x': {{ slot: 12, value: [1] }}, b: {{ slot: 13, value: null }} }} }});
-  live.subscribe('b')(function() {{ log.push('b'); }});
-  var off = live.subscribe('a:x')(function() {{ log.push('a'); }});
-  var held = live.read('a:x');
-  live.set(12, '[9]');
-  live.set(12, '[9,10]');
-  live.set(13, '');
-  live.set(13, 'not json');
-  live.set(99, '[1]');
-  off();
-  live.set(12, '[]');
-  return [JSON.stringify(first['a:x']), JSON.stringify(held), live.topic('a.b=params.c'), String(live.topic('toString')), String(live.knows('c')), JSON.stringify(live.read('a:x')), log.join('')].join('/');
-}}",
+                "{}\nexport default function Store() {{ var live = globalThis.__albedo_live, log = []; {steps}; return log.map(String).join('/'); }}",
                 live_store()
             ),
         )
         .unwrap();
-    let html = engine.render_component("store.js", "{}").unwrap().html;
-    assert!(html.contains("[1]/[9]/a:x/null/false/[]/a"), "{html}");
+    engine.render_component("store.js", "{}").unwrap().html
+}
+
+const SEED: &str = "live.seed({ topics: { 'a.b=params.c': 'a:x' }, shared: { 'a:x': { slot: 12, v: 10, value: [{id:1},{id:2}] }, b: { slot: 13, v: 11, value: null } } })";
+
+#[test]
+fn the_live_store_applies_changes_and_tells_only_who_they_are_for() {
+    let html = store_log(&format!(
+        "var first = {SEED}['a:x']; var told = [];
+         live.subscribe('b')(function() {{ told.push('b'); }});
+         var off = live.subscribe('a:x')(function() {{ told.push('a'); }});
+         var one = live.read('a:x')[0];
+         log.push(first === live.read('a:x'));
+         live.set(12, '{{\"v\":20,\"from\":10,\"at\":2,\"del\":0,\"rows\":[{{\"id\":3}}]}}');
+         log.push(live.read('a:x').length, live.read('a:x')[0] === one, first.length);
+         live.set(12, '{{\"v\":21,\"from\":20,\"at\":1,\"del\":1,\"rows\":[{{\"id\":9}}]}}');
+         log.push(JSON.stringify(live.read('a:x')), live.read('a:x')[0] === one);
+         live.set(12, '{{\"v\":22,\"all\":[{{\"id\":1}},{{\"id\":7}},{{\"id\":3}}]}}');
+         log.push(live.read('a:x')[0] === one);
+         var before = live.read('a:x');
+         live.set(12, '{{\"v\":23,\"all\":[{{\"id\":1}},{{\"id\":7}},{{\"id\":3}}]}}');
+         log.push(live.read('a:x') === before, told.join(''));
+         off(); live.set(12, '{{\"v\":24,\"all\":[]}}'); live.set(13, 'not json'); live.set(99, '[1]');
+         log.push(told.join(''), live.topic('a.b=params.c'), live.topic('toString'), live.knows('c'))"
+    ));
+    assert_eq!(
+        html,
+        "true/3/true/2/[{\"id\":1},{\"id\":9},{\"id\":3}]/true/true/true/aaa/aaa/a:x/null/false"
+    );
+}
+
+/// What does not follow what is held is not applied, and the page is read again.
+#[test]
+fn a_change_that_missed_one_before_it_is_not_applied() {
+    let html = store_log(&format!(
+        "{SEED}; globalThis.document = {{}}; globalThis.location = {{ href: '/p' }}; var asked = 0;
+         globalThis.setTimeout = function(f) {{ f(); }};
+         globalThis.fetch = function() {{ asked++; return {{ then: function() {{ return {{ then: function() {{}} }}; }} }}; }};
+         live.set(12, '{{\"v\":9,\"from\":8,\"at\":0,\"del\":2,\"rows\":[]}}');
+         log.push(asked, live.read('a:x').length);
+         live.set(12, '{{\"v\":30,\"from\":29,\"at\":0,\"del\":2,\"rows\":[]}}');
+         live.set(12, '{{\"v\":31,\"from\":30,\"at\":0,\"del\":2,\"rows\":[]}}');
+         log.push(asked, live.read('a:x').length)"
+    ));
+    assert_eq!(html, "0/2/1/2");
+}
+
+/// An island that wakes late starts from what its page holds and what came since.
+#[test]
+fn what_came_before_an_island_woke_is_not_lost() {
+    let html = store_log(&format!(
+        "live.set(12, '{{\"v\":12,\"all\":[{{\"id\":5}}]}}');
+         live.set(12, '{{\"v\":13,\"from\":12,\"at\":1,\"del\":0,\"rows\":[{{\"id\":6}}]}}');
+         var first = {SEED}['a:x'];
+         log.push(JSON.stringify(first), JSON.stringify(live.read('a:x')));
+         live.set(13, '{{\"v\":5,\"all\":[1]}}'); log.push(live.read('b'))"
+    ));
+    assert_eq!(html, "[{\"id\":1},{\"id\":2}]/[{\"id\":5},{\"id\":6}]/null");
 }
 
 /// The store out of the script a page loads.

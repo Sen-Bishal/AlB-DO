@@ -77,18 +77,19 @@
 // a render on its own stack has no limit without it.
 #![allow(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use super::engine::stable_source_hash;
 
-/// Above this, the shared store is emptied wholesale and refills lazily.
+/// Above this, the shared store drops what it took in first.
 ///
-/// A cap rather than an eviction policy on purpose: entries are keyed by
-/// content hash, so the only way the store grows without bound is a long dev
-/// session editing modules, where nearly everything in it is stale anyway. An
-/// LRU would be machinery for a case a `clear()` handles.
-const BYTECODE_STORE_CAP_BYTES: usize = 64 * 1024 * 1024;
+/// Emptying it wholesale was right for a dev session, whose old entries are
+/// stale, and wrong for an app whose packages compile to more than the cap: every
+/// engine kept compiling what another had just thrown away.
+const BYTECODE_STORE_CAP_BYTES: usize = 32 * 1024 * 1024;
 
 /// 📏 **One store for the whole process, not one per engine.**
 ///
@@ -113,20 +114,38 @@ struct BytecodeStore {
     /// bump; cloning the 413 KB of bytes per request would have been worse than
     /// the problem.
     compiled: HashMap<u64, Arc<Vec<u8>>>,
+    /// Keys of `compiled`, oldest first.
+    order: VecDeque<u64>,
     refused: HashSet<u64>,
     resident: usize,
 }
 
 impl BytecodeStore {
     fn insert(&mut self, key: u64, bytes: Vec<u8>) -> Arc<Vec<u8>> {
-        if self.resident + bytes.len() > BYTECODE_STORE_CAP_BYTES {
-            self.compiled.clear();
-            self.resident = 0;
+        while self.resident + bytes.len() > BYTECODE_STORE_CAP_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(gone) = self.compiled.remove(&oldest) {
+                self.resident -= gone.len();
+            }
         }
         self.resident += bytes.len();
         let bytes = Arc::new(bytes);
-        self.compiled.insert(key, Arc::clone(&bytes));
+        // Two engines may compile one script at once; it is held once.
+        if let Some(held) = self.compiled.insert(key, Arc::clone(&bytes)) {
+            self.resident -= held.len();
+        } else {
+            self.order.push_back(key);
+        }
         bytes
+    }
+
+    fn forget(&mut self, key: u64) {
+        if let Some(gone) = self.compiled.remove(&key) {
+            self.resident -= gone.len();
+            self.order.retain(|held| *held != key);
+        }
     }
 
     /// The bytes for `key`, if compiled. Returns an owned handle so the caller
@@ -134,6 +153,58 @@ impl BytecodeStore {
     fn get(&self, key: u64) -> Option<Arc<Vec<u8>>> {
         self.compiled.get(&key).map(Arc::clone)
     }
+}
+
+/// What the app's own modules compile to, process-wide: an engine grown under
+/// load registers them, and does not compile them again.
+static SCRIPT_STORE: LazyLock<Mutex<ScriptStore>> =
+    LazyLock::new(|| Mutex::new(ScriptStore::default()));
+
+/// As [`BYTECODE_STORE_CAP_BYTES`], for [`SCRIPT_STORE`].
+const SCRIPT_STORE_CAP_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+struct ScriptStore {
+    scripts: HashMap<(String, u64), Arc<str>>,
+    order: VecDeque<(String, u64)>,
+    resident: usize,
+}
+
+/// The script of `specifier` at `hash`: the one held, or the one `compile` makes.
+///
+/// # Errors
+/// `compile`'s.
+pub(crate) fn compiled_script<E>(
+    specifier: &str,
+    hash: u64,
+    compile: impl FnOnce() -> Result<String, E>,
+) -> Result<Arc<str>, E> {
+    let lock = || {
+        SCRIPT_STORE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let key = (specifier.to_string(), hash);
+    if let Some(script) = lock().scripts.get(&key) {
+        return Ok(Arc::clone(script));
+    }
+    let script: Arc<str> = compile()?.into();
+    let mut store = lock();
+    while store.resident + script.len() > SCRIPT_STORE_CAP_BYTES {
+        let Some(oldest) = store.order.pop_front() else {
+            break;
+        };
+        if let Some(gone) = store.scripts.remove(&oldest) {
+            store.resident -= gone.len();
+        }
+    }
+    store.resident += script.len();
+    if let Some(held) = store.scripts.insert(key.clone(), Arc::clone(&script)) {
+        store.resident -= held.len();
+    } else {
+        store.order.push_back(key);
+    }
+    Ok(script)
 }
 
 fn store() -> MutexGuard<'static, BytecodeStore> {
@@ -174,7 +245,7 @@ pub struct LedgerEntry {
     pub specifier: String,
     /// The literal string that was evaluated. Replaying this reproduces the
     /// registration without re-entering the compiler.
-    pub script: String,
+    pub script: Arc<str>,
     /// The engine's idempotency key for `(specifier, source)`, restored into
     /// `loaded_module_hashes` after a replay so memoisation still holds.
     pub hash: u64,
@@ -273,7 +344,7 @@ impl BytecodeCache {
 /// in the dependency graph.
 #[derive(Debug, Default)]
 pub struct ModuleLedger {
-    entries: Vec<LedgerEntry>,
+    entries: Vec<Arc<LedgerEntry>>,
     index: HashMap<String, usize>,
     third_party_registered: bool,
     stats: ConfinementStats,
@@ -287,37 +358,46 @@ impl ModuleLedger {
     }
 
     /// Record a registration, or update the one already held for `specifier`.
-    pub fn record(&mut self, specifier: &str, script: &str, hash: u64, origin: Origin) {
+    pub fn record(
+        &mut self,
+        specifier: &str,
+        script: impl Into<Arc<str>>,
+        hash: u64,
+        origin: Origin,
+    ) {
+        let script = script.into();
         if origin.is_third_party() {
             self.third_party_registered = true;
         }
-        let script_hash = stable_source_hash(script);
+        let made = Arc::new(LedgerEntry {
+            specifier: specifier.to_string(),
+            script_hash: stable_source_hash(&script),
+            script,
+            hash,
+            origin,
+        });
         if let Some(entry) = self
             .index
             .get(specifier)
             .and_then(|&position| self.entries.get_mut(position))
         {
-            entry.script.clear();
-            entry.script.push_str(script);
-            entry.hash = hash;
-            entry.origin = origin;
-            entry.script_hash = script_hash;
+            *entry = made;
             return;
         }
         self.index.insert(specifier.to_string(), self.entries.len());
-        self.entries.push(LedgerEntry {
-            specifier: specifier.to_string(),
-            script: script.to_string(),
-            hash,
-            origin,
-            script_hash,
-        });
+        self.entries.push(made);
     }
 
     /// Registrations in replay order.
     #[must_use]
-    pub fn entries(&self) -> &[LedgerEntry] {
+    pub fn entries(&self) -> &[Arc<LedgerEntry>] {
         &self.entries
+    }
+
+    /// The registration of `specifier`.
+    #[must_use]
+    pub fn get(&self, specifier: &str) -> Option<&Arc<LedgerEntry>> {
+        self.entries.get(*self.index.get(specifier)?)
     }
 
     /// How many registrations the ledger holds.
@@ -505,6 +585,371 @@ const fn eligible_for_bytecode(entry: &LedgerEntry) -> bool {
     entry.origin.is_third_party()
 }
 
+/// Records an engine registers when something first asks for them.
+///
+/// A realm is rebuilt after every request a package ran in. Registering every
+/// record the app has, in every realm of every engine, made each request pay for
+/// every package; a realm now holds what its request used. One library is shared
+/// by every engine.
+#[derive(Debug, Default)]
+pub struct RecordLibrary(HashMap<String, Arc<LedgerEntry>>);
+
+impl RecordLibrary {
+    /// `(key, registration script)` each. An alias is a record under the
+    /// specifier it stands for.
+    pub fn new<'a>(records: impl IntoIterator<Item = (&'a str, Arc<str>)>) -> Self {
+        Self(
+            records
+                .into_iter()
+                .map(|(key, script)| {
+                    let hash = stable_source_hash(&script);
+                    (
+                        key.to_string(),
+                        Arc::new(LedgerEntry {
+                            specifier: key.to_string(),
+                            script,
+                            hash,
+                            origin: Origin::ThirdParty,
+                            script_hash: hash,
+                        }),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// True when it holds nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// How many records it holds.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&Arc<LedgerEntry>> {
+        self.0.get(key)
+    }
+
+    pub(crate) fn entries(&self) -> impl Iterator<Item = &Arc<LedgerEntry>> {
+        self.0.values()
+    }
+}
+
+/// The library a realm loads from, and what it has loaded.
+#[derive(Debug, Default)]
+pub(crate) struct RecordSource {
+    pub library: Option<Arc<RecordLibrary>>,
+    loaded: HashSet<String>,
+    /// The app's own modules this realm does not hold, by how an import names
+    /// them: forward slashes throughout.
+    dormant: HashMap<String, Arc<LedgerEntry>>,
+    /// Those of them that something here imported, and so are held after all.
+    woken: HashSet<String>,
+}
+
+impl RecordSource {
+    pub fn of(library: &Arc<RecordLibrary>) -> Self {
+        Self {
+            library: Some(Arc::clone(library)),
+            ..Self::default()
+        }
+    }
+
+    /// Load from `library` from now on. `true` when what was loaded came from
+    /// another one, and the realm still holds it.
+    pub fn replace(&mut self, library: &Arc<RecordLibrary>) -> bool {
+        let same = self
+            .library
+            .as_ref()
+            .is_some_and(|held| Arc::ptr_eq(held, library));
+        if !same {
+            self.library = Some(Arc::clone(library));
+        }
+        !same && !self.loaded.is_empty()
+    }
+
+    /// A new realm has loaded nothing, and leaves nothing out.
+    pub fn forget(&mut self) {
+        self.loaded.clear();
+        self.woken.clear();
+        self.dormant.clear();
+    }
+
+    /// Leave `entry` out of the realm until something asks for it.
+    pub fn leave_out(&mut self, entry: &Arc<LedgerEntry>) {
+        self.dormant
+            .insert(slashed(&entry.specifier), Arc::clone(entry));
+    }
+
+    /// Take `specifier` out of what is left out: it is being registered now.
+    pub fn take(&mut self, specifier: &str) -> Option<Arc<LedgerEntry>> {
+        let name = slashed(specifier);
+        if self.dormant.get(&name)?.specifier != specifier {
+            return None;
+        }
+        self.dormant.remove(&name)
+    }
+
+    /// What is here, leaving nothing.
+    pub fn set_aside(&mut self) -> Self {
+        let library = self.library.clone();
+        std::mem::replace(
+            self,
+            Self {
+                library,
+                ..Self::default()
+            },
+        )
+    }
+
+    /// The modules an import woke.
+    pub const fn woken(&self) -> &HashSet<String> {
+        &self.woken
+    }
+
+    /// The module an import's extensionless `base` names, as the linker's own
+    /// probe would find it in the module table.
+    fn find(&self, base: &str) -> Option<&Arc<LedgerEntry>> {
+        const ENDS: [&str; 9] = [
+            "",
+            ".tsx",
+            ".jsx",
+            ".js",
+            ".ts",
+            "/index.tsx",
+            "/index.jsx",
+            "/index.js",
+            "/index.ts",
+        ];
+        let base = slashed(base);
+        ENDS.iter()
+            .find_map(|end| self.dormant.get(&format!("{base}{end}")))
+            .or_else(|| {
+                self.dormant
+                    .iter()
+                    .filter(|(name, _)| {
+                        ENDS.iter().any(|end| {
+                            name.strip_suffix(&format!("{base}{end}"))
+                                .is_some_and(|before| before.ends_with('/'))
+                        })
+                    })
+                    .min_by(|a, b| a.0.cmp(b.0))
+                    .map(|(_, entry)| entry)
+            })
+    }
+}
+
+fn slashed(specifier: &str) -> String {
+    specifier.replace('\\', "/")
+}
+
+/// Gives a realm the functions its linker loads through, which are deleted once
+/// it has them ([`seal_record_loader`]).
+///
+/// `__albedo_load_record(key)` is `true` when that npm record has just been
+/// registered; with `true` as its second argument it only says whether it could
+/// be. `__albedo_wake_module(base)` registers the app module an import names and
+/// answers the name it is registered under.
+///
+/// # Errors
+/// When the realm cannot take a function.
+pub(crate) fn install_record_loader(
+    ctx: &rquickjs::Ctx<'_>,
+    source: &Rc<RefCell<RecordSource>>,
+    cache: &BytecodeCache,
+) -> Result<(), rquickjs::Error> {
+    let modules = Rc::clone(source);
+    let module_cache = cache.clone();
+    let wake = rquickjs::Function::new(
+        ctx.clone(),
+        move |ctx: rquickjs::Ctx<'_>, base: String| -> rquickjs::Result<Option<String>> {
+            let entry = {
+                let mut source = modules.borrow_mut();
+                let Some(entry) = source.find(&base).cloned() else {
+                    return Ok(None);
+                };
+                // Before it runs: a module that imports it back finds it begun,
+                // not waiting to begin again.
+                let _ = source.take(&entry.specifier);
+                entry
+            };
+            register(&ctx, &entry, &module_cache)?;
+            modules.borrow_mut().woken.insert(entry.specifier.clone());
+            Ok(Some(entry.specifier.clone()))
+        },
+    )?;
+    ctx.globals().set("__albedo_wake_module", wake)?;
+    let source = Rc::clone(source);
+    let cache = cache.clone();
+    let load = rquickjs::Function::new(
+        ctx.clone(),
+        move |ctx: rquickjs::Ctx<'_>, key: String, only_ask: rquickjs::function::Opt<bool>| {
+            let entry = {
+                let mut source = source.borrow_mut();
+                let Some(entry) = source
+                    .library
+                    .as_ref()
+                    .and_then(|library| library.get(&key))
+                    .cloned()
+                else {
+                    return Ok(false);
+                };
+                if only_ask.0 == Some(true) {
+                    return Ok(true);
+                }
+                if !source.loaded.insert(key) {
+                    return Ok(false);
+                }
+                entry
+            };
+            // Nothing is borrowed here: what follows runs JS, which may load.
+            register(&ctx, &entry, &cache).map(|_| true)
+        },
+    )?;
+    ctx.globals().set("__albedo_load_record", load)
+}
+
+/// Takes the loaders off the globals, once the linker holds them.
+///
+/// # Errors
+/// When the realm refuses.
+pub(crate) fn seal_record_loader(ctx: &rquickjs::Ctx<'_>) -> Result<(), rquickjs::Error> {
+    ctx.globals().remove("__albedo_load_record")?;
+    ctx.globals().remove("__albedo_wake_module")
+}
+
+/// The keys of the records that do not compile, so a broken one is known before
+/// a request needs it. Nothing is kept: most records are never asked for.
+pub(crate) fn broken_records(ctx: &rquickjs::Ctx<'_>, library: &RecordLibrary) -> Vec<String> {
+    let mut broken: Vec<String> = library
+        .entries()
+        .filter(|entry| {
+            if store().compiled.contains_key(&entry.script_hash) {
+                return false;
+            }
+            let module =
+                rquickjs::Module::declare(ctx.clone(), entry.specifier.as_str(), &*entry.script)
+                    .is_ok();
+            let _ = ctx.catch();
+            !module && !compiles_as_source(ctx, entry)
+        })
+        .map(|entry| entry.specifier.clone())
+        .collect();
+    broken.sort();
+    broken
+}
+
+/// A script that is not module code may still be a script.
+fn compiles_as_source(ctx: &rquickjs::Ctx<'_>, entry: &LedgerEntry) -> bool {
+    let wrapped = format!(
+        "(function() {{
+{}
+}})",
+        entry.script
+    );
+    let compiles = ctx
+        .eval::<rquickjs::Function<'_>, _>(wrapped.as_str())
+        .is_ok();
+    let _ = ctx.catch();
+    compiles
+}
+
+/// `entry` as bytecode, out of the store or into it. `None` for what will not
+/// compile as a module, which is remembered.
+fn compiled(
+    ctx: &rquickjs::Ctx<'_>,
+    entry: &LedgerEntry,
+    cache: &BytecodeCache,
+) -> Option<Arc<Vec<u8>>> {
+    if !cache.enabled || !eligible_for_bytecode(entry) {
+        return None;
+    }
+    {
+        let store = store();
+        if let Some(bytes) = store.get(entry.script_hash) {
+            return Some(bytes);
+        }
+        if store.refused.contains(&entry.script_hash) {
+            return None;
+        }
+    }
+    match rquickjs::Module::declare(ctx.clone(), entry.specifier.as_str(), &*entry.script)
+        .and_then(|module| module.write(rquickjs::WriteOptions::default()))
+    {
+        Ok(bytes) => Some(store().insert(entry.script_hash, bytes)),
+        Err(err) => {
+            let _ = ctx.catch();
+            // Not fatal, and not silent: the engine keeps working at the
+            // slower speed and says which artifact opted out.
+            tracing::debug!(
+                target: "albedo.sandgate",
+                specifier = %entry.specifier,
+                error = %err,
+                "registration script does not compile to bytecode; replaying as source"
+            );
+            store().refused.insert(entry.script_hash);
+            None
+        }
+    }
+}
+
+/// [`replay_entry`] from inside a running script. A registration is synchronous,
+/// so its promise is settled when it is handed back; draining the job queue here,
+/// as `replay_entry` may, would run the request's own queued work early.
+fn register(
+    ctx: &rquickjs::Ctx<'_>,
+    entry: &LedgerEntry,
+    cache: &BytecodeCache,
+) -> Result<bool, rquickjs::Error> {
+    let Some(bytes) = compiled(ctx, entry, cache) else {
+        ctx.eval::<(), _>(&*entry.script)?;
+        return Ok(false);
+    };
+    let Some(module) = load_bytecode(ctx, entry, &bytes) else {
+        ctx.eval::<(), _>(&*entry.script)?;
+        return Ok(false);
+    };
+    let (_evaluated, promise) = module.eval()?;
+    match promise.result::<()>() {
+        Some(settled) => settled.map(|()| true),
+        None => Err(rquickjs::Error::WouldBlock),
+    }
+}
+
+/// `bytes` as a module, or `None` when they do not load: an engine at its memory
+/// limit can write or read less than the whole of them. One engine's shortage
+/// must not be every engine's, so they are dropped from the store.
+fn load_bytecode<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    entry: &LedgerEntry,
+    bytes: &[u8],
+) -> Option<rquickjs::Module<'js, rquickjs::module::Declared>> {
+    // SAFETY: `bytes` was produced by `Module::write` on this same process's
+    // `Runtime` (just now, or on an earlier replay of this identical script),
+    // has never left this process's heap, and is keyed by the content hash of
+    // the script it was compiled from. There is no path by which a request, a
+    // file, or a package can substitute these bytes. See the module-level audit
+    // note.
+    match unsafe { rquickjs::Module::load(ctx.clone(), bytes) } {
+        Ok(module) => Some(module),
+        Err(err) => {
+            let _ = ctx.catch();
+            store().forget(entry.script_hash);
+            tracing::debug!(
+                target: "albedo.sandgate",
+                specifier = %entry.specifier,
+                error = %err,
+                "cached bytecode did not load; registering from source"
+            );
+            None
+        }
+    }
+}
+
 /// Evaluate one registration into `ctx`, preferring cached bytecode.
 ///
 /// Returns `true` when the bytecode path served it.
@@ -517,53 +962,18 @@ pub(crate) fn replay_entry(
     entry: &LedgerEntry,
     cache: &mut BytecodeCache,
 ) -> Result<bool, rquickjs::Error> {
-    if !cache.enabled
-        || !eligible_for_bytecode(entry)
-        || store().refused.contains(&entry.script_hash)
-    {
-        ctx.eval::<(), _>(entry.script.as_str())?;
+    let Some(bytes) = compiled(ctx, entry, cache) else {
+        ctx.eval::<(), _>(&*entry.script)?;
         return Ok(false);
-    }
-
-    let cached = store().get(entry.script_hash);
-    let bytes = match cached {
-        Some(bytes) => bytes,
-        None => {
-            match rquickjs::Module::declare(
-                ctx.clone(),
-                entry.specifier.as_str(),
-                entry.script.as_str(),
-            )
-            .and_then(|module| module.write(rquickjs::WriteOptions::default()))
-            {
-                Ok(bytes) => store().insert(entry.script_hash, bytes),
-                Err(err) => {
-                    // Not fatal, and not silent: the engine keeps working at the
-                    // slower speed and says which artifact opted out.
-                    tracing::debug!(
-                        target: "albedo.sandgate",
-                        specifier = %entry.specifier,
-                        error = %err,
-                        "registration script does not compile to bytecode; replaying as source"
-                    );
-                    store().refused.insert(entry.script_hash);
-                    ctx.eval::<(), _>(entry.script.as_str())?;
-                    return Ok(false);
-                }
-            }
-        }
     };
 
     // The lock is already released — `bytes` owns its storage. Nothing below
     // may hold it, because everything below runs JS.
 
-    // SAFETY: `bytes` was produced by `Module::write` on this same process's
-    // `Runtime` (immediately above, or on an earlier replay of this identical
-    // script), has never left this process's heap, and is keyed by the content
-    // hash of the script it was compiled from. There is no path by which a
-    // request, a file, or a package can substitute these bytes. See the
-    // module-level audit note.
-    let module = unsafe { rquickjs::Module::load(ctx.clone(), bytes.as_slice()) }?;
+    let Some(module) = load_bytecode(ctx, entry, &bytes) else {
+        ctx.eval::<(), _>(&*entry.script)?;
+        return Ok(false);
+    };
 
     // 🔴 **`Module::eval` reports a throwing module body as a REJECTED PROMISE,
     // not as an `Err`.** `module.eval()?` alone therefore returns `Ok` for a
@@ -613,7 +1023,7 @@ mod tests {
             vec!["a", "b"],
             "a re-registration must not move a module behind something that imports it"
         );
-        assert_eq!(ledger.entries()[0].script, "SCRIPT_A2");
+        assert_eq!(&*ledger.entries()[0].script, "SCRIPT_A2");
         assert_eq!(ledger.entries()[0].hash, 3);
     }
 

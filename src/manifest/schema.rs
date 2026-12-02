@@ -415,6 +415,12 @@ pub struct ReactRoute {
     /// The layouts whose providers wrap them, by component id, outermost first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_layouts: Vec<u64>,
+    /// Everything below, by [`crate::transforms::column_reads::column_key`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<String>,
+    /// Which of `read` something outside the islands reads too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drawn_too: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub topics: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

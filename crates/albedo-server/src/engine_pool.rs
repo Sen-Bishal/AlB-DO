@@ -55,9 +55,11 @@
 //! See `project_a1_bridge` (remaining slice #1) and `TODO.md` Gate 1 · A1.
 
 use dom_render_compiler::ir::opcode::SlotId;
+use dom_render_compiler::runtime::confinement::RecordLibrary;
 use dom_render_compiler::runtime::quickjs_engine::QuickJsEngine;
 use dom_render_compiler::runtime::HandlerInvocation;
 use serde_json::Map;
+use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -123,11 +125,6 @@ impl PoolBounds {
 /// the first real checkout is already in request-scoped mode.
 const POOL_WARMUP_RENDERS: u32 = 10;
 
-/// Number of warm-up renders per component in [`warm_render_targets`]. The first
-/// render interns the component's `QuickJS` shapes/atoms into the persistent region;
-/// the rest are cheap confirmation that the now-warm path is stable.
-const RENDER_WARMUP_REPS: u32 = 2;
-
 /// Recovery executes app registrations too; it must not strand a worker when
 /// no request deadline is configured, or when a job has a much longer budget.
 const ENGINE_MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -152,13 +149,16 @@ const SPIN_WHILE_HOT: Duration = Duration::from_micros(200);
 /// only under load, where the core is spent on this pool's work anyway.
 const HOT_GAP: Duration = Duration::from_millis(2);
 
-/// A component to warm every pool engine's *render* path with. Owns its full
+/// A component to warm the pool's *render* path with. Owns its full
 /// dependency-ordered module graph and an entry spec so a pool worker can load and
 /// render it off the boot thread. Built from the renderer's Tier-B plan.
 #[derive(Clone)]
 pub struct WarmupComponent {
     /// `(specifier, code)` pairs in dependency-first load order.
     pub modules: Vec<(String, String)>,
+    /// How a request stamps each of them, so that what warm-up compiles is what
+    /// a request loads.
+    pub stamp_specs: HashMap<String, String>,
     /// Module spec passed to the render entry (the component's `module_path`).
     pub entry: String,
     /// Props JSON to render with during warm-up (values are irrelevant; only the
@@ -460,17 +460,13 @@ impl Shared {
 }
 
 /// The pool-wide installs a replacement engine needs to be interchangeable with
-/// the rest: the latest npm, CSS and render warm-up sets. Each is
-/// replaced wholesale, because every build hands the pool the complete list.
+/// the rest: the latest npm and CSS sets. Each is replaced wholesale, because
+/// every build hands the pool the complete list.
 #[derive(Default)]
 struct Provision {
-    npm: Vec<NpmArtifactRegistration>,
-    /// How many of `npm` failed to register when the pool installed them. Boot
-    /// tolerates those (it counts and logs them), so a replacement or grown
-    /// engine must tolerate exactly as many, not demand zero.
-    npm_tolerated: usize,
+    /// Every npm record, which each engine loads from as it needs one.
+    npm: Option<Arc<RecordLibrary>>,
     css: Vec<NpmArtifactRegistration>,
-    warm: Vec<WarmupComponent>,
     /// Test-only: make the next replacement panic, which nothing in production
     /// can be relied on to do on demand.
     #[cfg(test)]
@@ -854,6 +850,7 @@ impl QuickJsEnginePool {
                     return JobOutcome::Replace;
                 }
             }
+            engine.settle();
             JobOutcome::Reuse
         });
 
@@ -932,51 +929,36 @@ impl QuickJsEnginePool {
         }
     }
 
-    /// Warm the *render* path of **every** engine in the pool with `components`.
+    /// Compile what the app's components run, by rendering each on an engine of
+    /// its own, beside the boot that asked.
     ///
-    /// Unlike [`Self::with_engine`] (which runs on a single arbitrary engine), this
-    /// reaches each engine exactly once. It is a **synchronous, blocking** boot-time
-    /// call: it pops every worker, ships the render warm-up job to all of them
-    /// concurrently (each on its own thread), and blocks until all finish before
-    /// returning the workers to the idle set. With an empty `components` slice it is
-    /// a no-op.
+    /// Scripts and package bytecode are kept for the whole process, so the pool's
+    /// engines load what this one compiled, and it and everything it ran go with
+    /// its thread. Doing it on each of them made an engine grown under load cost
+    /// 420 ms and 100 MB before its first request, in an app with 72 packages.
     ///
-    /// Must be called at boot, after construction and before the pool serves any
-    /// request: it pops the idle set without acquiring permits, which is sound only
-    /// while nothing else is checking engines out. The semaphore's permit count is
-    /// untouched, so normal checkouts resume correctly afterwards.
-    pub fn warm_render_path(&self, components: &[WarmupComponent]) {
+    /// Call it once the npm records and CSS modules are installed. Nothing waits
+    /// for it: a request that comes first compiles what it needs. `None` when
+    /// there is nothing to do, or no thread to do it on.
+    #[must_use]
+    pub fn compile_ahead(
+        &self,
+        components: Vec<WarmupComponent>,
+    ) -> Option<std::thread::JoinHandle<()>> {
         if components.is_empty() {
-            return;
+            return None;
         }
-        // Recorded BEFORE any engine is touched, so an engine grown from here on
-        // is provisioned with it. An elastic pool has only its floor engines at
-        // boot; every later one comes from `Provision`.
-        lock_provision(&self.shared.provision).warm = components.to_vec();
-
-        let workers: Vec<Worker> = std::mem::take(&mut *self.shared.lock_idle());
-
-        // Ship the warm-up job to every worker, then block on all of them so every
-        // engine is hot before we return. A blocking std channel is fine — boot.
-        let mut dones = Vec::with_capacity(workers.len());
-        for worker in &workers {
-            let (done_tx, done_rx) = mpsc::channel::<()>();
-            let components = components.to_vec();
-            let job: Job = Box::new(move |engine: &mut QuickJsEngine| {
-                warm_render_targets(engine, &components);
-                let _ = done_tx.send(());
-                JobOutcome::Reuse
-            });
-            // If a worker is gone its result never arrives; skip it.
-            if worker.job_tx.send(job).is_ok() {
-                dones.push(done_rx);
-            }
-        }
-        for done_rx in dones {
-            let _ = done_rx.recv();
-        }
-
-        *self.shared.lock_idle() = workers;
+        let shared = Arc::clone(&self.shared);
+        std::thread::Builder::new()
+            .name("albedo-compile-ahead".to_string())
+            .spawn(move || {
+                // What a component throws is its request's to report.
+                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    let mut engine = provisioned_engine(&shared.provision);
+                    render_ahead(&mut engine, &components);
+                }));
+            })
+            .ok()
     }
 
     /// A2 · register the project's npm bundles on **every** engine in the pool.
@@ -986,8 +968,8 @@ impl QuickJsEnginePool {
     /// 🔴 **Because four separate callers had the same bug and a fifth would
     /// have inherited it.** Every consumer of these engines loads a
     /// boot-precomputed list of *project* modules and renders — the Tier-B
-    /// registry's `call`, its `call_metadata`, the row projector, and
-    /// [`Self::warm_render_path`] itself — and **not one of them registered an
+    /// registry's `call`, its `call_metadata`, the row projector, and the
+    /// render warm-up — and **not one of them registered an
     /// npm bundle**. The action path escaped only because it routes through
     /// `CompiledProject::invoke_action_quickjs_pass`, which preloads them
     /// itself. The result was that `import clsx from "clsx"` in any per-request
@@ -1000,17 +982,13 @@ impl QuickJsEnginePool {
     ///
     /// # Ordering
     ///
-    /// Call this **before** [`Self::warm_render_path`]. Warm-up renders real
-    /// components, and a component module links its imports *eagerly at load*,
-    /// so a warm that runs first would fail on exactly the components this
-    /// exists to support.
+    /// Call this **before** [`Self::compile_ahead`], which renders real
+    /// components: a component module links its imports *eagerly at load*, so one
+    /// that ran first would fail on exactly the components this exists to support.
     ///
-    /// Registration is lazy on the JS side — each artifact installs a *factory*
-    /// and nothing executes until a module is actually imported — and
-    /// `load_precompiled_module` is memoised by `(specifier, source_hash)`, so
-    /// calling this again after a dev reload re-registers only what changed.
+    /// Nothing is registered until a module is imported ([`RecordLibrary`]).
     ///
-    /// Returns the number of artifacts that failed to register. A failure is not
+    /// Returns the number of artifacts that do not compile. A failure is not
     /// fatal — a project can legitimately carry a package only a Tier-A path
     /// uses — but it is never silent, because the component that imports it
     /// would otherwise fail at render with the missing-module error this whole
@@ -1019,11 +997,48 @@ impl QuickJsEnginePool {
         if artifacts.is_empty() {
             return 0;
         }
-        lock_provision(&self.shared.provision).npm = artifacts.to_vec();
-        let failed = self.install_module_records(artifacts);
-        // What boot tolerated, a replacement or grown engine tolerates too.
-        lock_provision(&self.shared.provision).npm_tolerated = failed;
-        failed
+        let library =
+            Arc::new(RecordLibrary::new(artifacts.iter().map(
+                |(key, script, _)| (key.as_str(), Arc::from(script.as_str())),
+            )));
+        self.install_records(&library);
+        let broken = QuickJsEngine::broken_records(&library).unwrap_or_default();
+        for artifact in &broken {
+            tracing::warn!(
+                target: "albedo.renderer",
+                artifact = %artifact,
+                "npm artifact does not compile; components importing it will not render"
+            );
+        }
+        broken.len()
+    }
+
+    /// Give every engine, and every engine to come, the records of `library`.
+    /// Nothing is registered until a request needs it; `albedo build` has said
+    /// which do not compile.
+    pub fn install_records(&self, library: &Arc<RecordLibrary>) {
+        lock_provision(&self.shared.provision).npm = Some(Arc::clone(library));
+        let workers: Vec<Worker> = std::mem::take(&mut *self.shared.lock_idle());
+        let mut dones = Vec::with_capacity(workers.len());
+        for worker in &workers {
+            let (done_tx, done_rx) = mpsc::channel::<()>();
+            let library = Arc::clone(library);
+            let job: Job = Box::new(move |engine: &mut QuickJsEngine| {
+                let taken = engine.set_records(&library);
+                let _ = done_tx.send(());
+                match taken {
+                    Ok(()) => JobOutcome::Reuse,
+                    Err(_) => JobOutcome::Replace,
+                }
+            });
+            if worker.job_tx.send(job).is_ok() {
+                dones.push(done_rx);
+            }
+        }
+        for done in dones {
+            let _ = done.recv();
+        }
+        *self.shared.lock_idle() = workers;
     }
 
     /// Install the registry's CSS records before render warm-up, retaining them
@@ -1138,42 +1153,31 @@ fn lock_provision(provision: &Mutex<Provision>) -> std::sync::MutexGuard<'_, Pro
 }
 
 /// A new engine given everything the pool has given its others: warmed, with
-/// the npm bundles registered, then the render path warmed — the order
-/// [`QuickJsEnginePool::install_npm_bundles`] documents.
+/// and with the npm records and CSS modules to load from.
 fn provisioned_engine(provision: &Mutex<Provision>) -> QuickJsEngine {
-    let (npm, npm_tolerated, css, warm) = {
+    let (npm, css) = {
         let provision = lock_provision(provision);
         #[cfg(test)]
         assert!(
             !provision.fail_replacement,
             "test: replacement provisioning fails"
         );
-        (
-            provision.npm.clone(),
-            provision.npm_tolerated,
-            provision.css.clone(),
-            provision.warm.clone(),
-        )
+        (provision.npm.clone(), provision.css.clone())
     };
     let mut engine = QuickJsEngine::new();
     engine.set_deadline(Some(Instant::now() + ENGINE_MAINTENANCE_TIMEOUT));
     warm_engine(&mut engine);
-    // A fresh but incompletely provisioned engine is not a valid replacement —
-    // but "complete" means what boot accepted. 🔴 This asserted zero failures,
-    // so a project booting with one tolerated broken artifact could never
-    // replace an engine (and an elastic pool could never grow).
-    let npm_failed = register_npm_artifacts(&mut engine, &npm);
-    assert!(
-        npm_failed <= npm_tolerated,
-        "replacement engine could not register the pool's npm bundles \
-         ({npm_failed} failed, boot tolerated {npm_tolerated})"
-    );
+    if let Some(npm) = &npm {
+        assert!(
+            engine.set_records(npm).is_ok(),
+            "replacement engine could not take the pool's npm records"
+        );
+    }
     assert_eq!(
         register_npm_artifacts(&mut engine, &css),
         0,
         "replacement engine could not register the pool's CSS modules"
     );
-    warm_render_targets(&mut engine, &warm);
     assert!(
         !engine.take_interrupted(),
         "replacement engine provisioning timed out"
@@ -1202,7 +1206,7 @@ fn engine_worker_loop(shared: &Shared, id: usize, job_rx: &Receiver<Job>, ready_
 }
 
 /// Body of an engine grown after construction: provision it exactly as a
-/// replacement is provisioned (warm, npm, CSS, render warm-up), register it,
+/// replacement is provisioned (warm, npm, CSS), register it,
 /// then service jobs. Provisioning runs here, on the new thread, so the
 /// checkout that asked for growth only waits for whichever engine frees first.
 fn grown_worker(shared: &Shared, id: usize, job_tx: Sender<Job>, job_rx: &Receiver<Job>) {
@@ -1336,10 +1340,8 @@ fn serve_jobs(shared: &Shared, id: usize, job_rx: &Receiver<Job>, mut engine: Qu
 ///    the persistent region during these renders rather than on a real request. The evals are pure
 ///    (no `SlotStore`/`BroadcastRegistry`); the collected effects are discarded.
 ///
-/// The *render* path is warmed separately and on demand via
-/// [`QuickJsEnginePool::warm_render_path`], because it needs the actual component
-/// modules (known only once the manifest is loaded). An engine that is only ever
-/// used for actions never pays for render warm-up.
+/// What the app's components run is compiled apart from this, once for the
+/// process: [`QuickJsEnginePool::compile_ahead`].
 fn warm_engine(engine: &mut QuickJsEngine) {
     engine.prewarm();
 
@@ -1374,32 +1376,21 @@ fn warm_engine(engine: &mut QuickJsEngine) {
     }
 }
 
-/// Warm one engine's *render* path with a known component set, in persistent
-/// arena mode. Each component's module graph is loaded and the component rendered
-/// a few times inside an explicit [`QuickJsEngine::begin_warmup`] /
-/// [`QuickJsEngine::end_warmup`] bracket, so its stable lazily-interned `QuickJS`
-/// state (element/attribute atoms, hidden-class shapes, the render-entry closure)
-/// lands in the persistent region instead of being re-interned through the system
-/// allocator on every request. This is now a *performance* optimization, not a
-/// correctness requirement: request-time memory is QuickJS-managed and freed
-/// per-block (see [`crate::runtime`]'s arena docs), so an un-warmed component still
-/// renders correctly — it just pays system-allocator churn for its shapes/atoms
-/// until they settle. Mirrors the boot renderer's "prime every route" pass, but
-/// per pool engine. Soft-fails per step.
-fn warm_render_targets(engine: &mut QuickJsEngine, components: &[WarmupComponent]) {
+/// Load and render each component on `engine`. Soft-fails per step.
+fn render_ahead(engine: &mut QuickJsEngine, components: &[WarmupComponent]) {
     use dom_render_compiler::runtime::engine::RuntimeEngine;
 
-    engine.begin_warmup();
     for component in components {
+        engine.set_deadline(Some(Instant::now() + ENGINE_MAINTENANCE_TIMEOUT));
         for (specifier, code) in &component.modules {
-            let _ = engine.load_module(specifier, code);
+            let _ = engine.load_module_with_spec(
+                specifier,
+                code,
+                component.stamp_specs.get(specifier).map(String::as_str),
+            );
         }
-        for _ in 0..RENDER_WARMUP_REPS {
-            let _ =
-                engine.render_component_with_host(&component.entry, &component.props_json, "{}");
-        }
+        let _ = engine.render_component_with_host(&component.entry, &component.props_json, "{}");
     }
-    engine.end_warmup();
 }
 
 #[cfg(test)]
@@ -1581,18 +1572,17 @@ mod tests {
         ]
     }
 
-    /// Throws unless the alias table knows `testpkg` — the exact lookup a
-    /// compiled component's `import` performs, so a pass here means an import
-    /// would resolve.
+    /// Throws unless `testpkg` resolves — the call a compiled component's
+    /// `import` makes, so a pass here means an import would resolve.
     ///
     /// 🪤 Shaped as a **module with an export and a single expression**, not as
     /// an `if`/`throw` block: `load_module` lowers a body through the component
     /// module compiler, which puts it in expression position, and a statement
     /// there fails to parse for reasons that have nothing to do with what this
-    /// is testing. Indexing a missing table throws a `TypeError` on its own,
-    /// which is the assertion.
+    /// is testing. Requiring an unknown package throws on its own, which is the
+    /// assertion.
     const ALIAS_PROBE: &str =
-        r#"export const alias = globalThis.__ALBEDO_NPM_ALIASES["testpkg"].length;"#;
+        r#"export const value = globalThis.__albedo_require_record("testpkg").default;"#;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn installed_npm_bundles_reach_every_pooled_engine() {
@@ -1668,8 +1658,9 @@ globalThis.__ALBEDO_NPM_FACTORIES['npm:poison@1.0.0/index.js'] = function (expor
   globalThis.__poison_marker = (globalThis.__poison_marker || 0) + 1;
   exports.tag = 'poison';
 };
-globalThis.__ALBEDO_NPM_ALIASES['poison'] = 'npm:poison@1.0.0/index.js';
 "#;
+    const POISON_ALIAS: &str =
+        "globalThis.__ALBEDO_NPM_ALIASES['poison'] = 'npm:poison@1.0.0/index.js';";
 
     /// 🔑 **The property SANDGATE-A ships**, and the one every earlier gate
     /// stopped short of: state left on a pooled engine by one checkout is gone
@@ -1687,11 +1678,14 @@ globalThis.__ALBEDO_NPM_ALIASES['poison'] = 'npm:poison@1.0.0/index.js';
             "confinement is off by default — the rest of this test is vacuous"
         );
         assert_eq!(
-            pool.install_npm_bundles(&[(
-                "npm:poison@1.0.0/index.js".to_string(),
-                POISON_ARTIFACT.to_string(),
-                7,
-            )]),
+            pool.install_npm_bundles(&[
+                (
+                    "npm:poison@1.0.0/index.js".to_string(),
+                    POISON_ARTIFACT.to_string(),
+                    7,
+                ),
+                ("poison".to_string(), POISON_ALIAS.to_string(), 8),
+            ]),
             0
         );
 
@@ -1923,8 +1917,8 @@ export default function A() { return <b data-tag={tag}>{String(globalThis.__pois
     async fn a_failed_confinement_with_broken_provisioning_retires_the_slot() {
         let pool = QuickJsEnginePool::with_size(1);
         // Recovery must not accept an engine missing the pool's registrations.
-        lock_provision(&pool.shared.provision).npm = vec![(
-            "npm:broken-replacement".into(),
+        lock_provision(&pool.shared.provision).css = vec![(
+            "css:broken-replacement".into(),
             "throw new Error('replacement registration failed');".into(),
             998125,
         )];

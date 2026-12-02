@@ -96,6 +96,10 @@ const UNSAFE_EXCEPTIONS: &[(&str, &str)] = &[
          travels as a thread-local raw pointer rather than a borrow",
     ),
     (
+        "src/bin/albedo.rs",
+        "the binary owns the process allocator, and mimalloc's mi_collect is the only way to          hand back what boot rendered and freed: one FFI call that takes no pointer",
+    ),
+    (
         "tests/adversarial_input.rs",
         "GlobalAlloc is an unsafe trait; the counting allocator is this suite's instrument \
          and governs the test binary only",

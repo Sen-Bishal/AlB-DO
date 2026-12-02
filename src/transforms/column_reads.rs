@@ -116,6 +116,19 @@ pub fn columns_for_topic<'a>(
     columns.get(collection).map(Vec::as_slice)
 }
 
+/// Does the read filed under `key` ([`column_key`]) resolve to `topic`?
+fn names_topic(key: &str, topic: &str) -> bool {
+    if key == topic {
+        return true;
+    }
+    if key.starts_with("aperture:") {
+        return topic
+            .strip_prefix(key)
+            .is_some_and(|args| args.starts_with(':'));
+    }
+    crate::runtime::split_partition_topic(topic).is_some_and(|(collection, _)| collection == key)
+}
+
 /// A route's resolved `topics` as subscription grants, each carrying the
 /// columns the route reads from it (`None` — all — where the walk could not
 /// bound them). Equal column sets share nothing but their contents, which is
@@ -132,6 +145,7 @@ pub fn route_grants(
             columns: columns_for_topic(columns, topic)
                 .map(|fields| std::sync::Arc::new(fields.iter().cloned().collect())),
             readers: None,
+            delivery: crate::runtime::ValueDelivery::Markup,
         })
         .collect()
 }
@@ -147,6 +161,14 @@ pub fn route_grants_with_readers(
     topics: &[String],
 ) -> Vec<crate::runtime::TopicGrant> {
     let mut grants = route_grants(&route.shared_slot_columns, topics);
+    for grant in &mut grants {
+        let read = |keys: &[String]| keys.iter().any(|key| names_topic(key, &grant.topic));
+        grant.delivery = match (read(&route.react.read), read(&route.react.drawn_too)) {
+            (false, _) => crate::runtime::ValueDelivery::Markup,
+            (true, true) => crate::runtime::ValueDelivery::MarkupAndData,
+            (true, false) => crate::runtime::ValueDelivery::Data,
+        };
+    }
     if route.tier_b.is_empty() {
         return grants;
     }

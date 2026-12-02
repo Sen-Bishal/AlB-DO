@@ -48,10 +48,11 @@ use crate::bundler::npm::{
 };
 use crate::bundler::react_islands::{build_react_islands, ReactIsland};
 use crate::bundler::react_use::{is_react_specifier, react_modules, ModuleImports};
+use crate::runtime::confinement::RecordLibrary;
 use crate::runtime::engine::stable_source_hash;
 use crate::runtime::quickjs_engine::{
     island_record_helpers, npm_record_linker_script, ClientNpmBinding, ClientNpmBindings,
-    ReactIslandSsr, ReactRecord,
+    ReactIslandSsr,
 };
 use crate::runtime::react_host::{
     build_host_module_records_script, host_provides, HOST_MODULES, REFUSED_MODULES,
@@ -60,7 +61,7 @@ use crate::transforms::layout_providers::{carried, providers_path};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use swc_common::{sync::Lrc, FileName, SourceMap};
 use swc_ecma_ast::{ImportSpecifier, Module, ModuleDecl, ModuleExportName, ModuleItem};
 use swc_ecma_parser::{Parser, StringInput, Syntax, TsSyntax};
@@ -236,9 +237,9 @@ pub struct ClientNpmGraph {
     /// Islands that run on the real React, by module path.
     react: BTreeMap<String, ReactIsland>,
     /// The records their server renders register, by key.
-    server_files: BTreeMap<String, String>,
+    server_files: BTreeMap<String, Arc<str>>,
     #[serde(skip)]
-    server_records: OnceLock<BTreeMap<String, ReactRecord>>,
+    server_records: OnceLock<Arc<RecordLibrary>>,
 }
 
 /// Filename of a stored [`ClientNpmGraph`] inside the build output.
@@ -390,12 +391,13 @@ impl ClientNpmGraph {
         module_path: &str,
         component_id: u64,
         providers: &[String],
+        route: &str,
     ) -> Option<String> {
         let providers = self.providers(providers)?;
         Some(
             self.react
                 .get(module_path)?
-                .registration(component_id, &providers),
+                .registration(component_id, &providers, route),
         )
     }
 
@@ -406,17 +408,19 @@ impl ClientNpmGraph {
         module_path: &str,
         component_id: u64,
         providers: &[String],
+        route: &str,
     ) -> Option<ReactIslandSsr> {
         let providers = self.providers(providers)?;
         let records = self.server_records.get_or_init(|| {
-            self.server_files
-                .iter()
-                .map(|(key, script)| (key.clone(), ReactRecord::new(key, script)))
-                .collect()
+            Arc::new(RecordLibrary::new(
+                self.server_files
+                    .iter()
+                    .map(|(key, script)| (key.as_str(), Arc::clone(script))),
+            ))
         });
         self.react
             .get(module_path)?
-            .ssr(component_id, &providers, records)
+            .ssr(component_id, &providers, route, records)
     }
 
     /// Does any of these islands run on the small runtime?
@@ -472,7 +476,8 @@ pub fn build_island_graph(
     islands: &[ClientIsland<'_>],
     modules: &HashMap<String, String>,
 ) -> ClientNpmGraph {
-    let needs_react = react_modules(project_root, modules).needs_react;
+    let found = react_modules(project_root, modules);
+    let needs_react = found.needs_react;
 
     let mut on_react: BTreeSet<String> = BTreeSet::new();
     let mut per_island: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
@@ -511,7 +516,7 @@ pub fn build_island_graph(
         with_providers = modules.clone().into_iter().chain(provided).collect();
         &with_providers
     };
-    let built = build_react_islands(project_root, &on_react, modules);
+    let built = build_react_islands(project_root, &on_react, modules, &found.providers);
     graph.chunks.extend(built.chunks);
     graph.failures.extend(built.failures);
     graph.server_files = built.server_files;

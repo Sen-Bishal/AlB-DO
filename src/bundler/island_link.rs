@@ -59,6 +59,10 @@ pub(super) enum AppAnswer {
 pub(super) trait AppModules: Sync {
     /// The record key and source of one module.
     fn module(&self, path: &str) -> Option<(String, String)>;
+    /// Does a layout draw this module's components as providers?
+    fn provides(&self, _path: &str) -> bool {
+        false
+    }
     /// What `specifier` means inside `module`.
     fn resolve(&self, module: &str, specifier: &str) -> AppAnswer;
 }
@@ -121,6 +125,8 @@ struct File {
     bound: BTreeMap<String, Binding>,
     /// Files run for effect, in order.
     effects: Vec<FileId>,
+    /// Request → the files to enter a cycle at, before binding into it.
+    entries: BTreeMap<String, Vec<FileId>>,
     /// `import("…")` → where it lands.
     dynamic: BTreeMap<String, Target>,
     styles: Vec<PathBuf>,
@@ -170,7 +176,7 @@ pub fn joined<'r>(records: impl IntoIterator<Item = &'r Record>) -> String {
     let mut out = String::new();
     for text in legal
         .into_iter()
-        .chain(records.iter().map(|record| record.artifact.script.as_str()))
+        .chain(records.iter().map(|record| &*record.artifact.script))
     {
         out.push_str(text);
         if !out.ends_with('\n') {
@@ -482,8 +488,33 @@ impl<'a> Linker<'a> {
                 .to_string();
             bind(name, &key, &found);
         }
-        self.package_roots.extend(&root.files);
         self.run();
+        // Bound past the entry, into a cycle the entry enters elsewhere: the
+        // island must load the entry after all.
+        let outs: Vec<Vec<(String, Target)>> =
+            self.files.iter().map(|file| self.out_of(file)).collect();
+        let cycles = self.cycles(&outs);
+        for (at, name) in names.iter().enumerate() {
+            let Some(file) = root.files.get(at).copied() else {
+                continue;
+            };
+            if file == entry || self.enters_at(entry, file, &cycles).is_none() {
+                continue;
+            }
+            self.work.push(Work::Own(entry, name.clone()));
+            if let Some(file) = root.files.get_mut(at) {
+                *file = entry;
+            }
+            root.bindings.insert(
+                name.clone(),
+                ResolvedExport {
+                    record_key: entry_key.clone(),
+                    export_name: name.clone(),
+                },
+            );
+        }
+        self.run();
+        self.package_roots.extend(&root.files);
         Ok(root)
     }
 
@@ -516,6 +547,7 @@ impl<'a> Linker<'a> {
             stars: BTreeSet::new(),
             bound: BTreeMap::new(),
             effects: Vec::new(),
+            entries: BTreeMap::new(),
             dynamic: BTreeMap::new(),
             styles: Vec::new(),
             error: None,
@@ -540,10 +572,11 @@ impl<'a> Linker<'a> {
             return Some(*id);
         }
         let (key, source) = self.app.module(path)?;
+        let provides = self.app.provides(path);
         let id = self.add(key, path.to_string(), Origin::App(path.to_string()), true);
         self.by_module.insert(path.to_string(), id);
         if let Some(file) = self.files.get_mut(id) {
-            match lower_react_app_module(path, &source) {
+            match lower_react_app_module(path, &source, provides) {
                 Ok(source) => file.source = Arc::from(source),
                 Err(err) => {
                     file.error = Some((path.to_string(), err.to_string()));
@@ -1207,6 +1240,7 @@ impl<'a> Linker<'a> {
         }
         let outs: Vec<Vec<(String, Target)>> =
             self.files.iter().map(|file| self.out_of(file)).collect();
+        self.settle_entries(&outs);
 
         // Only what a root reaches: a file dropped above may have asked for more.
         let mut reached = vec![false; self.files.len()];
@@ -1281,6 +1315,138 @@ impl<'a> Linker<'a> {
                     error: file.error,
                 })
                 .collect(),
+        }
+    }
+
+    /// Which cycle each file is in: files that lead to each other share a
+    /// number. `None` for a file in no cycle.
+    fn cycles(&self, outs: &[Vec<(String, Target)>]) -> Vec<Option<usize>> {
+        let next = |id: FileId| {
+            outs.get(id)
+                .into_iter()
+                .flatten()
+                .filter_map(|(_, target)| match target {
+                    Target::File(to) => Some(*to),
+                    _ => None,
+                })
+        };
+        let count = self.files.len();
+        let mut users: Vec<Vec<FileId>> = vec![Vec::new(); count];
+        for id in 0..count {
+            for to in next(id) {
+                if let Some(users) = users.get_mut(to) {
+                    users.push(id);
+                }
+            }
+        }
+        // Kosaraju: finish order forward, then flood backward.
+        let mut seen = vec![false; count];
+        let mut order = Vec::with_capacity(count);
+        for start in 0..count {
+            let mut stack = vec![(start, false)];
+            while let Some((id, done)) = stack.pop() {
+                if done {
+                    order.push(id);
+                    continue;
+                }
+                if seen.get(id).copied().unwrap_or(true) {
+                    continue;
+                }
+                if let Some(seen) = seen.get_mut(id) {
+                    *seen = true;
+                }
+                stack.push((id, true));
+                stack.extend(next(id).map(|to| (to, false)));
+            }
+        }
+        let mut cycle: Vec<Option<usize>> = vec![None; count];
+        let mut taken = vec![false; count];
+        for start in order.into_iter().rev() {
+            let mut members = Vec::new();
+            let mut stack = vec![start];
+            while let Some(id) = stack.pop() {
+                if taken.get(id).copied().unwrap_or(true) {
+                    continue;
+                }
+                if let Some(taken) = taken.get_mut(id) {
+                    *taken = true;
+                }
+                members.push(id);
+                stack.extend(users.get(id).into_iter().flatten().copied());
+            }
+            if members.len() > 1 {
+                for id in members {
+                    if let Some(cycle) = cycle.get_mut(id) {
+                        *cycle = Some(start);
+                    }
+                }
+            }
+        }
+        cycle
+    }
+
+    /// Where the package itself enters the cycle `target` is in, when asked for
+    /// it through `from`: the first of its files met on the way. Binding past
+    /// the files in between must not enter it anywhere else.
+    fn enters_at(
+        &mut self,
+        from: FileId,
+        target: FileId,
+        cycles: &[Option<usize>],
+    ) -> Option<FileId> {
+        let cycle = cycles.get(target).copied().flatten()?;
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![from];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if cycles.get(id).copied().flatten() == Some(cycle) {
+                return (id != target).then_some(id);
+            }
+            // A file nobody read is in no cycle that runs.
+            let requests = match self.files.get(id).map(|file| &file.body) {
+                Some(Body::Es(shape)) => shape.requests.clone(),
+                _ => continue,
+            };
+            // Depth first, in the order they are written.
+            for request in requests.iter().rev() {
+                if let Target::File(to) = self.edge(id, request, None) {
+                    stack.push(to);
+                }
+            }
+        }
+        None
+    }
+
+    /// Give each file the entries of the cycles it binds into.
+    fn settle_entries(&mut self, outs: &[Vec<(String, Target)>]) {
+        let cycles = self.cycles(outs);
+        let mut asked: Vec<(FileId, String, FileId, FileId)> = Vec::new();
+        for (id, file) in self.files.iter().enumerate() {
+            for binding in file.bound.values().chain(file.forwarded.values()) {
+                let (Target::File(to), Some(Target::File(from))) =
+                    (&binding.target, file.edges.get(&binding.request))
+                else {
+                    continue;
+                };
+                // Inside its own cycle a file is already entered.
+                let into = cycles.get(*to).copied().flatten();
+                if from != to && into.is_some() && cycles.get(id).copied().flatten() != into {
+                    asked.push((id, binding.request.clone(), *from, *to));
+                }
+            }
+        }
+        for (id, request, from, to) in asked {
+            let Some(entry) = self.enters_at(from, to, &cycles) else {
+                continue;
+            };
+            if let Some(file) = self.files.get_mut(id) {
+                let at = file.entries.entry(request).or_default();
+                if !at.contains(&entry) {
+                    at.push(entry);
+                }
+            }
         }
     }
 
@@ -1369,7 +1535,7 @@ impl<'a> Linker<'a> {
             artifact: Arc::new(NpmArtifact {
                 key: file.key.clone(),
                 source_hash: stable_source_hash(&script),
-                script,
+                script: script.into(),
             }),
             package: match &file.origin {
                 Origin::Package(package, _) => Some(package.name.clone()),
@@ -1397,6 +1563,11 @@ impl<'a> Linker<'a> {
                         keep.header.push_str(&format!("import {};\n", quoted(key)));
                     }
                     next_effect = effects.next();
+                }
+            }
+            for entry in file.entries.get(request).into_iter().flatten() {
+                if let Some(key) = self.key_of(&Target::File(*entry)) {
+                    keep.header.push_str(&format!("import {};\n", quoted(key)));
                 }
             }
             // One line per file, so a chunk does not repeat its key.

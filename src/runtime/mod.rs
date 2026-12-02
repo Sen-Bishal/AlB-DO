@@ -28,6 +28,7 @@ pub mod session;
 pub mod slot_store;
 pub mod static_slice;
 pub mod topics;
+pub mod value_splice;
 pub mod webtransport;
 
 pub use bridge::{HandlerEffect, HandlerInvocation, HandlerOutcome, HandlerRun, PendingRequest};
@@ -35,7 +36,7 @@ pub use broadcast::{
     broadcast_slot_id, check_topic_slot_ids, is_valid_partition_key, partition_topic_name,
     project_value, BroadcastDelivery, BroadcastError, BroadcastRegistry, BroadcastSender,
     BroadcastTopic, Columns, ExternalWarm, GrantedSeed, ListVariant, LiveExternalTopic, RowReaders,
-    TopicGrant, TopicIdentity, DEFAULT_TOPIC_VALUE_BUDGET,
+    TopicGrant, TopicIdentity, ValueDelivery, DEFAULT_TOPIC_VALUE_BUDGET,
 };
 pub use compiled::{
     allocate_proxy_id, allocate_slot_id, render_entry_with_bindings, render_entry_with_broadcast,

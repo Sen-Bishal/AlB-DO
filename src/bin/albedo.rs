@@ -56,6 +56,26 @@ mod tui;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Give what boot used and freed back to the system.
+///
+/// 📏 Boot renders every static page and drops the engine that did. The memory it
+/// used stayed with the process until later traffic happened to reclaim it: about
+/// 100 MB of 255 in an app with 72 packages, for a few ms here.
+// AUDITED EXCEPTION to the workspace's `unsafe_code = "deny"`: the binary owns the
+// process allocator, and `mi_collect` is the only way to hand back what boot freed.
+// One FFI call that takes no pointer. Listed in `tests/module_fences.rs`.
+#[allow(unsafe_code)]
+fn release_boot_memory() {
+    // Declared rather than depended on: the allocator is already linked, and its
+    // sys crate would be a second thing to pin.
+    extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: `mi_collect` takes no pointer, may be called at any time on any
+    // thread, and only returns pages nothing holds.
+    unsafe { mi_collect(true) };
+}
+
 const PORT_AUTO_INCREMENT_LIMIT: u16 = 10;
 
 // Palette — "Halation". ALBEDO is the fraction of light a surface reflects, and
@@ -1420,7 +1440,7 @@ fn measure_client_bytes(
             continue;
         };
         if let Some(registration) =
-            npm_graph.react_registration(&component.module_path, component.id, &[])
+            npm_graph.react_registration(&component.module_path, component.id, &[], "")
         {
             let bytes = registration.len() as u64;
             tier_c_island_bytes = tier_c_island_bytes.saturating_add(bytes);
@@ -4064,6 +4084,19 @@ fn run_prod_build_with_budget(
                 // A failure here is reported and not fatal: the file is an
                 // optimisation, and boot falls back to bundling from
                 // `node_modules` exactly as before.
+                // Said here, where somebody reads it: an engine registers a record
+                // when a request first needs it, and would say so then.
+                for key in
+                    dom_render_compiler::runtime::quickjs_engine::QuickJsEngine::broken_records(
+                        compiled.records(),
+                    )
+                    .map_err(|err| format!("could not check the npm records: {err}"))?
+                {
+                    print_warn(format!(
+                        "{key} does not compile on the server; a component that imports it \
+                         will not render there"
+                    ));
+                }
                 let prebuilt = dom_render_compiler::bundler::npm_prebuilt::PrebuiltNpmBundles::new(
                     compiled.npm_bundles().to_vec(),
                 );
@@ -6649,6 +6682,7 @@ fn print_warn(message: impl std::fmt::Display) {
 /// Printed with `!` rather than `✓` on purpose. It is not a step that succeeded,
 /// it is a thing that happened, and the author should look at it once.
 fn print_boot_report(report: &albedo_server::BootReport) {
+    release_boot_memory();
     for line in report.lines() {
         print_warn(line);
     }

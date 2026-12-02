@@ -167,6 +167,95 @@ pub struct TopicGrant {
     /// for a subscription that is not a route's (a test, a raw topic): it is
     /// sent only what every subscriber is sent.
     pub readers: Option<RowReaders>,
+    /// Whether the route's React islands read the topic, as data.
+    pub delivery: ValueDelivery,
+}
+
+/// How a subscription takes a topic's value.
+///
+/// A React island holds the value itself. It is sent on a slot of its own
+/// ([`values_slot_id`]) as what changed ([`crate::runtime::value_splice`]), so a
+/// write costs the rows it changed and no page is sent markup it does not draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ValueDelivery {
+    /// Rows and snapshots, for what the server drew.
+    #[default]
+    Markup,
+    /// Both: the server and an island of one route read the topic.
+    MarkupAndData,
+    /// Only the data: nothing the server drew on the route reads it.
+    Data,
+}
+
+impl ValueDelivery {
+    const fn markup(self) -> bool {
+        matches!(self, Self::Markup | Self::MarkupAndData)
+    }
+
+    const fn data(self) -> bool {
+        matches!(self, Self::MarkupAndData | Self::Data)
+    }
+}
+
+/// The slot a topic's value travels on to React islands.
+#[must_use]
+pub fn values_slot_id(topic: &str) -> SlotId {
+    SlotId(fnv1a_32(format!("broadcast-values::{topic}").as_bytes()))
+}
+
+/// A topic's whole value, for [`values_slot_id`].
+#[must_use]
+pub fn whole_value(stamp: u64, value: &[u8], columns: Option<&Columns>) -> Vec<u8> {
+    let value = match columns {
+        Some(columns) => project_value(value, columns),
+        None => value.to_vec(),
+    };
+    let value: &[u8] = if value.is_empty() { b"null" } else { &value };
+    let mut out = format!("{{\"v\":{stamp},\"all\":").into_bytes();
+    out.extend_from_slice(value);
+    out.push(b'}');
+    out
+}
+
+/// One write's change to a topic's value.
+struct ValueChange<'a> {
+    from: u64,
+    stamp: u64,
+    value: &'a [u8],
+    splice: Option<crate::runtime::value_splice::Splice>,
+}
+
+impl ValueChange<'_> {
+    /// What changed, or the whole value where that is no bigger.
+    fn payload(&self, columns: Option<&Columns>) -> Vec<u8> {
+        let Some(splice) = self
+            .splice
+            .as_ref()
+            .filter(|splice| splice.bytes() < self.value.len() / 2)
+        else {
+            return whole_value(self.stamp, self.value, columns);
+        };
+        let mut rows = vec![b'['];
+        for (index, row) in splice.rows.iter().enumerate() {
+            if index > 0 {
+                rows.push(b',');
+            }
+            rows.extend_from_slice(row);
+        }
+        rows.push(b']');
+        let rows = match columns {
+            Some(columns) => project_value(&rows, columns),
+            None => rows,
+        };
+        let mut out = format!(
+            "{{\"v\":{},\"from\":{},\"at\":{},\"del\":{},\"rows\":",
+            self.stamp, self.from, splice.at, splice.removed
+        )
+        .into_bytes();
+        out.extend_from_slice(&rows);
+        out.push(b'}');
+        out
+    }
 }
 
 impl TopicGrant {
@@ -178,6 +267,7 @@ impl TopicGrant {
             topic: topic.into(),
             columns: None,
             readers: None,
+            delivery: ValueDelivery::Markup,
         }
     }
 }
@@ -348,6 +438,13 @@ pub struct BroadcastTopic {
     /// that subscriber's [`ListVariant`]. Kept beside `projections` for the same
     /// reason, and written under the same lock.
     readers: DashMap<SessionId, RowReaders>,
+    /// The subscribers that take the value as data, and whether they take
+    /// markup too. Written under the value lock.
+    deliveries: DashMap<SessionId, ValueDelivery>,
+    /// Which value this is, as a holder of it names it. Unlike `version` it
+    /// never repeats, across topics re-registered or a server restarted: a
+    /// change is applied only to the value it was computed from.
+    stamp: AtomicU64,
     /// PRISM · monotonic version of `value`, bumped on every write **under the
     /// same lock that publishes it**, so a version and the bytes it names cannot
     /// disagree.
@@ -394,6 +491,12 @@ impl BroadcastTopic {
     /// next write.
     pub fn current_value(&self) -> Vec<u8> {
         self.lock_value().clone()
+    }
+
+    /// The current value and the stamp that names it.
+    pub fn stamped_value(&self) -> (Vec<u8>, u64) {
+        let guard = self.lock_value();
+        (guard.clone(), self.stamp.load(Ordering::Relaxed))
     }
 
     /// Read the current value in place, without copying it.
@@ -1061,6 +1164,8 @@ impl BroadcastRegistry {
                 subscribers: DashMap::new(),
                 projections: DashMap::new(),
                 readers: DashMap::new(),
+                deliveries: DashMap::new(),
+                stamp: AtomicU64::new(next_stamp()),
                 version: AtomicU64::new(0),
                 identity,
                 touched: AtomicU64::new(self.tick.fetch_add(1, Ordering::Relaxed)),
@@ -1459,6 +1564,7 @@ impl BroadcastRegistry {
             // earlier grant on this session must not outlive it.
             topic_entry.projections.remove(&session);
             topic_entry.readers.remove(&session);
+            topic_entry.deliveries.remove(&session);
             guard.clone()
         };
         topic_entry
@@ -1481,6 +1587,7 @@ impl BroadcastRegistry {
             topic_entry.subscribers.remove(&session);
             topic_entry.projections.remove(&session);
             topic_entry.readers.remove(&session);
+            topic_entry.deliveries.remove(&session);
         }
         if let Some(mut topics) = self.by_session.get_mut(&session) {
             topics.remove(topic);
@@ -1499,6 +1606,7 @@ impl BroadcastRegistry {
                 topic_entry.subscribers.remove(&session);
                 topic_entry.projections.remove(&session);
                 topic_entry.readers.remove(&session);
+                topic_entry.deliveries.remove(&session);
             }
         }
     }
@@ -1600,6 +1708,12 @@ impl BroadcastRegistry {
             state.withheld = false;
         }
         let (TopicTransition { value, update }, variants) = compute(guard.as_slice());
+        let data = !topic_entry.deliveries.is_empty();
+        let splice = data
+            .then(|| crate::runtime::value_splice::splice(&guard, &value))
+            .flatten();
+        let stamp = next_stamp();
+        let from = topic_entry.stamp.swap(stamp, Ordering::Relaxed);
 
         // One instruction, chosen — see "the S5 rule" in the module docs. The
         // list opcode is built first precisely so the snapshot can be skipped
@@ -1650,7 +1764,13 @@ impl BroadcastRegistry {
             })
             .collect();
 
-        let report = self.fan_out(topic, &topic_entry, &frame, &encoded, &variants);
+        let change = ValueChange {
+            from,
+            stamp,
+            value: guard.as_slice(),
+            splice,
+        };
+        let report = self.fan_out(topic, &topic_entry, &frame, &encoded, &variants, &change);
         drop(guard);
         topic_entry
             .touched
@@ -1723,6 +1843,7 @@ impl BroadcastRegistry {
         frame: &OpcodeFrame,
         encoded: &bytes::Bytes,
         variants: &[(RowReaders, Instruction)],
+        change: &ValueChange<'_>,
     ) -> BroadcastDelivery {
         let mut report = BroadcastDelivery::default();
         let mut to_remove: Vec<SessionId> = Vec::new();
@@ -1745,8 +1866,68 @@ impl BroadcastRegistry {
             Option<bytes::Bytes>,
         > = std::collections::HashMap::new();
 
+        let mut data_frames: std::collections::HashMap<
+            (Option<usize>, Option<Columns>, ValueDelivery),
+            Option<bytes::Bytes>,
+        > = std::collections::HashMap::new();
+
         for entry in &topic_entry.subscribers {
             let session = *entry.key();
+            let delivery = topic_entry.deliveries.get(&session).map(|one| *one);
+            if let Some(delivery) = delivery {
+                let columns = topic_entry
+                    .projections
+                    .get(&session)
+                    .map(|columns| columns.value().clone());
+                let variant = variant_for(topic_entry, session, variants);
+                let bytes = data_frames
+                    .entry((variant, columns.clone(), delivery))
+                    .or_insert_with(|| {
+                        let cut = |value: &[u8]| match &columns {
+                            Some(columns) => project_value(value, columns),
+                            None => value.to_vec(),
+                        };
+                        let mut instructions = Vec::new();
+                        if delivery.markup() {
+                            if let Some((_, rows)) = variant.and_then(|at| variants.get(at)) {
+                                instructions.push(rows.clone());
+                            }
+                            match frame.instructions.as_slice() {
+                                [Instruction::SlotSet { slot_id, value }] => {
+                                    instructions.push(Instruction::SlotSet {
+                                        slot_id: *slot_id,
+                                        value: cut(value),
+                                    });
+                                }
+                                rows => instructions.extend(rows.iter().cloned()),
+                            }
+                        }
+                        instructions.push(Instruction::SlotSet {
+                            slot_id: values_slot_id(topic),
+                            value: change.payload(columns.as_ref()),
+                        });
+                        encode_frame(&OpcodeFrame {
+                            frame_id: frame.frame_id,
+                            component_id: None,
+                            instructions,
+                        })
+                        .ok()
+                        .map(bytes::Bytes::from)
+                    })
+                    .clone();
+                match bytes.map(|bytes| entry.value().try_send(bytes)) {
+                    Some(Ok(())) => report.delivered += 1,
+                    Some(Err(mpsc::error::TrySendError::Full(_))) => {
+                        report.dropped_full.push(session);
+                        to_remove.push(session);
+                    }
+                    Some(Err(mpsc::error::TrySendError::Closed(_))) | None => {
+                        report.dropped_closed.push(session);
+                        to_remove.push(session);
+                    }
+                }
+                continue;
+            }
             if let Some(index) = variant_for(topic_entry, session, variants) {
                 let columns = topic_entry
                     .projections
@@ -1840,6 +2021,7 @@ impl BroadcastRegistry {
             topic_entry.subscribers.remove(&session);
             topic_entry.projections.remove(&session);
             topic_entry.readers.remove(&session);
+            topic_entry.deliveries.remove(&session);
             if let Some(mut topics) = self.by_session.get_mut(&session) {
                 topics.remove(topic);
             }
@@ -1898,6 +2080,7 @@ impl BroadcastRegistry {
             // Same atomic register-then-snapshot as `subscribe`; the
             // projection is registered under the same lock, so no write can
             // fan out to this sink between the two and reach it whole.
+            let stamp;
             let value = {
                 let guard = topic_arc.lock_value();
                 topic_arc.subscribers.insert(session, sender.clone());
@@ -1917,6 +2100,12 @@ impl BroadcastRegistry {
                         topic_arc.readers.remove(&session);
                     }
                 }
+                if grant.delivery.data() {
+                    topic_arc.deliveries.insert(session, grant.delivery);
+                } else {
+                    topic_arc.deliveries.remove(&session);
+                }
+                stamp = topic_arc.stamp.load(Ordering::Relaxed);
                 guard.clone()
             };
             self.by_session
@@ -1927,14 +2116,22 @@ impl BroadcastRegistry {
             if self.is_withheld(&grant.topic) {
                 continue;
             }
-            let sent = match &grant.columns {
-                Some(columns) => project_value(&value, columns),
-                None => value.clone(),
-            };
-            seed.instructions.push(Instruction::SlotSet {
-                slot_id: topic_arc.slot_id,
-                value: sent,
-            });
+            if grant.delivery.markup() {
+                let sent = match &grant.columns {
+                    Some(columns) => project_value(&value, columns),
+                    None => value.clone(),
+                };
+                seed.instructions.push(Instruction::SlotSet {
+                    slot_id: topic_arc.slot_id,
+                    value: sent,
+                });
+            }
+            if grant.delivery.data() {
+                seed.instructions.push(Instruction::SlotSet {
+                    slot_id: values_slot_id(&grant.topic),
+                    value: whole_value(stamp, &value, grant.columns.as_ref()),
+                });
+            }
             seed.values.push((grant.topic.clone(), value));
         }
         seed
@@ -1943,6 +2140,23 @@ impl BroadcastRegistry {
     /// Diagnostic — number of registered topics.
     pub fn topic_count(&self) -> usize {
         self.topics.len()
+    }
+}
+
+/// A stamp no value has had: past every one given before, by this process or
+/// one before it. Below 2^53, so a browser holds it exactly.
+fn next_stamp() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| u64::try_from(since.as_micros()).unwrap_or(0));
+    let mut last = LAST.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(last.saturating_add(1));
+        match LAST.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(seen) => last = seen,
+        }
     }
 }
 
@@ -3436,6 +3650,7 @@ mod tests {
                 topic: "waitlist".to_string(),
                 columns: Some(cols(&["id"])),
                 readers: None,
+                delivery: ValueDelivery::Markup,
             }],
         );
         match seed.instructions.as_slice() {
@@ -3467,6 +3682,7 @@ mod tests {
                 topic: "waitlist".to_string(),
                 columns,
                 readers: None,
+                delivery: ValueDelivery::Markup,
             }]
         };
         let (count_tx, mut count_rx) = mpsc::channel::<bytes::Bytes>(8);
@@ -3508,6 +3724,7 @@ mod tests {
                 topic: "waitlist".to_string(),
                 columns: Some(cols(&["id"])),
                 readers: None,
+                delivery: ValueDelivery::Markup,
             }],
         );
         registry
@@ -3539,6 +3756,7 @@ mod tests {
                 topic: "waitlist".to_string(),
                 columns: Some(cols(&["id"])),
                 readers: None,
+                delivery: ValueDelivery::Markup,
             }],
         );
         registry.subscribe(session, "waitlist", tx).unwrap();
@@ -3597,6 +3815,105 @@ mod tests {
         assert!(registry.publish_turns.is_empty());
     }
 
+    /// An island is sent what changed, cut to its columns, on a slot of its own;
+    /// a page whose server markup reads the topic too is sent both.
+    #[test]
+    fn an_island_is_sent_the_rows_that_changed() {
+        let registry = BroadcastRegistry::new();
+        let row = |id: u32, name: &str| {
+            format!(
+                r#"{{"id":{id},"name":"{name}","secret":"S","pad":"{}"}}"#,
+                "x".repeat(80)
+            )
+        };
+        let value = |rows: &[String]| format!("[{}]", rows.join(",")).into_bytes();
+        let mut rows: Vec<String> = (1..6).map(|id| row(id, "n")).collect();
+        registry.topic("items", value(&rows));
+        let join = |delivery| {
+            let (tx, rx) = mpsc::channel::<bytes::Bytes>(8);
+            let seed = registry.subscribe_granted(
+                SessionId::random(),
+                tx,
+                &[TopicGrant {
+                    topic: "items".to_string(),
+                    columns: Some(Arc::new(["id".to_string(), "name".to_string()].into())),
+                    readers: None,
+                    delivery,
+                }],
+            );
+            (rx, seed)
+        };
+        let (mut data, seed) = join(ValueDelivery::Data);
+        let (mut both, both_seed) = join(ValueDelivery::MarkupAndData);
+        let (mut markup, markup_seed) = join(ValueDelivery::Markup);
+        let slots = |instructions: &[Instruction]| -> Vec<(u32, serde_json::Value)> {
+            instructions
+                .iter()
+                .filter_map(|one| match one {
+                    Instruction::SlotSet { slot_id, value } => {
+                        Some((slot_id.0, serde_json::from_slice(value).unwrap()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let (own, shared) = (values_slot_id("items").0, broadcast_slot_id("items").0);
+        let seeded = slots(&seed.instructions);
+        assert_eq!(seeded.len(), 1);
+        assert_eq!(seeded[0].0, own);
+        assert_eq!(
+            seeded[0].1["all"][0],
+            serde_json::json!({"id":1,"name":"n"})
+        );
+        let at = seeded[0].1["v"].clone();
+        assert_eq!(slots(&both_seed.instructions).len(), 2);
+        assert_eq!(slots(&markup_seed.instructions)[0].0, shared);
+
+        rows[2] = row(3, "edited");
+        registry.write_topic("items", value(&rows)).unwrap();
+        let sent = slots(&instructions_of(&drain_into_vec(&mut data)[0]));
+        assert_eq!(sent.len(), 1, "no markup for a page that draws none");
+        let change = &sent[0].1;
+        assert_eq!(change["from"], at);
+        assert_eq!((&change["at"], &change["del"]), (&2.into(), &1.into()));
+        assert_eq!(
+            change["rows"],
+            serde_json::json!([{"id":3,"name":"edited"}])
+        );
+        assert!(!sent[0].1.to_string().contains("secret"));
+        let sent = slots(&instructions_of(&drain_into_vec(&mut both)[0]));
+        assert_eq!(
+            sent.iter().map(|one| one.0).collect::<Vec<_>>(),
+            [shared, own]
+        );
+        let sent = slots(&instructions_of(&drain_into_vec(&mut markup)[0]));
+        assert_eq!(sent.iter().map(|one| one.0).collect::<Vec<_>>(), [shared]);
+
+        // Rows for the server's list do not displace the island's change.
+        rows.push(row(6, "six"));
+        registry
+            .write_topic_delta("items", |_| TopicTransition {
+                value: value(&rows),
+                update: ListUpdate::Delta(vec![change_of("6")]),
+            })
+            .unwrap();
+        let sent = slots(&instructions_of(&drain_into_vec(&mut data)[0]));
+        assert_eq!(sent[0].1["rows"][0]["name"], "six");
+        assert_eq!(sent[0].1["from"], change["v"], "each from the one before");
+        let frame = instructions_of(&drain_into_vec(&mut both)[0]);
+        assert!(matches!(frame[0], Instruction::SlotDelta { .. }));
+        assert_eq!(slots(&frame)[0].0, own);
+
+        // A change as big as the value is the value.
+        registry.write_topic("items", b"[1]".to_vec()).unwrap();
+        let sent = slots(&instructions_of(&drain_into_vec(&mut data)[0]));
+        assert_eq!(sent[0].1["all"], serde_json::json!([1]));
+    }
+
+    fn change_of(key: &str) -> SlotChange {
+        change(1, key, "<li>x</li>")
+    }
+
     /// T-0089 · each subscriber is sent the variant of the template its own
     /// route renders; one with no readers, none matching, or two matching is
     /// sent the common frame.
@@ -3615,6 +3932,7 @@ mod tests {
                     topic: "items".to_string(),
                     columns: None,
                     readers: keys.map(readers),
+                    delivery: ValueDelivery::Markup,
                 }],
             );
             rx

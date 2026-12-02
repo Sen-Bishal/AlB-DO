@@ -246,8 +246,8 @@ pub struct NpmArtifact {
     /// Record key (`npm:<pkg>@<version>/<relpath>`) or, for alias artifacts,
     /// the bare specifier the alias is for.
     pub key: String,
-    /// Ready-to-eval registration script.
-    pub script: String,
+    /// Ready-to-eval registration script. Every engine of an app shares it.
+    pub script: std::sync::Arc<str>,
     /// Stable hash of the originating source (alias artifacts hash the alias
     /// script itself).
     pub source_hash: u64,
@@ -2354,7 +2354,7 @@ pub fn bundle_npm_dependency(
         let source_hash = stable_source_hash(&source);
         artifacts.push(NpmArtifact {
             key,
-            script,
+            script: script.into(),
             source_hash,
         });
     }
@@ -2372,7 +2372,7 @@ pub fn bundle_npm_dependency(
     let alias_hash = stable_source_hash(&alias_script);
     artifacts.push(NpmArtifact {
         key: specifier.to_string(),
-        script: alias_script,
+        script: alias_script.into(),
         source_hash: alias_hash,
     });
 

@@ -29,6 +29,7 @@ fn subscriber_between_repair_store_and_completion_receives_current_value() {
             topic: "items".into(),
             columns: None,
             readers: None,
+            delivery: dom_render_compiler::runtime::ValueDelivery::Markup,
         }],
     );
     repair.finish_read(mark);
