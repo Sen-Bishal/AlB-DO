@@ -33,15 +33,19 @@ jobs:
       - name: cargo fmt check
         run: cargo fmt --all -- --check
 
+  # Stable, like the release: lints a nightly adds are not the ones we ship
+  # under, and a floating nightly can fail this job with no commit.
   clippy:
     name: clippy (advisory until lint debt is cleared)
     runs-on: ubuntu-latest
     continue-on-error: true
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
 
@@ -50,9 +54,16 @@ jobs:
       - name: cargo clippy
         run: cargo clippy -p dom-render-compiler -p albedo-server -p albedo-node --all-targets -- -D warnings
 
+  # On stable, the compiler every release is built with (release.yml). They ran
+  # on a floating nightly until 6 Dec 2026 (P-deployable D1): the suite tested a
+  # compiler we never ship with, and a new nightly could turn main red with no
+  # commit. `rust-toolchain.toml` still says nightly, for rustfmt's options;
+  # RUSTUP_TOOLCHAIN overrides it here.
   test:
     name: Test · ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    env:
+      RUSTUP_TOOLCHAIN: stable
     strategy:
       fail-fast: false
       matrix:
@@ -62,7 +73,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
 
@@ -81,23 +92,62 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test -p albedo-server --no-fail-fast
 
-  # Releases are built by the stable compiler (see release.yml). This catches a
-  # change that only nightly accepts before a tag does.
+  # The Linux binary exactly as release.yml builds it: stable, --locked, inside
+  # Debian 12. Debian 12 is not a detail: `ship --target docker` runs this
+  # binary inside `debian:bookworm-slim`, and one built on the runner's own
+  # newer glibc refuses to start there.
   release-build:
     name: Release build · stable
     runs-on: ubuntu-latest
+    container: rust:1-bookworm
     env:
       RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      # `ring` and some swc crates want a C/C++ toolchain and cmake.
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake clang
+          rustup toolchain install stable --profile minimal
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x64-bookworm
 
       - name: Build the albedo binary
         run: cargo build --release --locked -p albedo-server --bin albedo
 
       - name: Smoke test
         run: ./target/release/albedo --version
+
+      - name: Keep the binary for the deploy smoke
+        uses: actions/upload-artifact@v4
+        with:
+          name: albedo-linux-x64-ci
+          path: target/release/albedo
+          if-no-files-found: error
+          retention-days: 3
+
+  # Deploy a fresh app the ways a customer does — `ship --target binary` and
+  # `ship --target docker` — and use it over HTTP: a page, a write, a restart,
+  # the row still there. No job served a request from a shipped app before
+  # (P-deployable D2); the docker path once could not build an image in any
+  # version and nobody knew.
+  deploy-smoke:
+    name: Deploy smoke · binary + docker
+    needs: release-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: albedo-linux-x64-ci
+          path: dist
+
+      - name: Ship, serve, write, restart, read
+        run: |
+          chmod +x dist/albedo
+          bash scripts/ci/deploy-smoke.sh dist/albedo
