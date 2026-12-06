@@ -1954,43 +1954,63 @@ fn is_linux_elf(path: &Path) -> bool {
 /// Dockerfile that cannot build is worse than writing none: the user finds out
 /// several minutes into `docker build`, after an npm install, with a Rust error
 /// that points at nothing they own.
+///
+/// Since the release publishes a runtime image, this is reached only when a
+/// developer staged a binary on purpose ([`docker_runtime_for`]): it checks
+/// that the staged file really is one.
 fn resolve_linux_runtime(project_dir: &Path) -> Result<PathBuf, String> {
     let supplied = project_dir.join(LINUX_RUNTIME_FILENAME);
-    if supplied.exists() {
-        return if is_linux_elf(&supplied) {
-            Ok(supplied)
-        } else {
-            Err(format!(
-                "'{}' is not a linux/amd64 executable (no ELF header). The image runs Linux, \
-                 so a Windows or macOS `albedo` cannot be the runtime inside it.",
-                supplied.display()
-            ))
-        };
+    if is_linux_elf(&supplied) {
+        Ok(supplied)
+    } else {
+        Err(format!(
+            "'{}' is not a linux/amd64 executable (no ELF header). The image runs Linux, \
+             so a Windows or macOS `albedo` cannot be the runtime inside it. Remove it to \
+             build on the released runtime image instead.",
+            supplied.display()
+        ))
     }
+}
 
-    // Shipping *from* Linux: the running executable is already the right thing.
-    let exe = std::env::current_exe()
-        .map_err(|err| format!("failed to locate the albedo runtime: {err}"))?;
-    if is_linux_elf(&exe) {
-        std::fs::copy(&exe, &supplied)
-            .map_err(|err| format!("failed to stage '{}': {err}", supplied.display()))?;
-        return Ok(supplied);
+/// Where the albedo inside an app's image comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DockerRuntime {
+    /// A linux/amd64 `albedo` the developer put beside the app: an unreleased
+    /// albedo, which has no image.
+    Staged(PathBuf),
+    /// A runtime image: by default the released one of this albedo's version.
+    Image(String),
+}
+
+/// Where the release publishes the runtime image, one tag per version.
+const RUNTIME_IMAGE_REPOSITORY: &str = "ghcr.io/sen-bishal/albedo";
+
+/// Pick the albedo the image builds with. `image_override` is
+/// `ALBEDO_RUNTIME_IMAGE`: named, it wins. Otherwise a staged
+/// `albedo-linux-amd64` wins (an unreleased albedo has no image), and with
+/// neither the image is the released runtime of this albedo's own version, so
+/// the container runs the albedo the app was built and tested with, from any
+/// host.
+///
+/// The staged binary used to be the only way, and off Linux nothing could
+/// produce one without albedo's own source.
+fn docker_runtime_for(
+    project_dir: &Path,
+    image_override: Option<&str>,
+) -> Result<DockerRuntime, String> {
+    if let Some(image) = image_override
+        .map(str::trim)
+        .filter(|image| !image.is_empty())
+    {
+        return Ok(DockerRuntime::Image(image.to_string()));
     }
-
-    Err(format!(
-        "`ship --target docker` needs a linux/amd64 `albedo` to put inside the image, and this \
-         one is not Linux.\n\n    \
-         `ship --target binary` appends your app to the *running* executable, so a Windows or \
-         macOS build cannot produce a Linux container runtime — and the image itself does not \
-         build one, because your project has no Rust source in it.\n\n    \
-         Put a linux/amd64 `albedo` at `{}` and run this again. Any of these produce one:\n      \
-         · in the albedo repo: `docker build -f Dockerfile.linux --target export \
---output type=local,dest=./dist-linux .`\n      \
-         · `cargo build --release -p albedo-server --bin albedo` on a Linux box or in WSL\n      \
-         · a published linux/amd64 release binary, once one exists\n\n    \
-         Until then `ship --target binary` on a Linux host is the working path.",
-        supplied.display()
-    ))
+    if project_dir.join(LINUX_RUNTIME_FILENAME).exists() {
+        return resolve_linux_runtime(project_dir).map(DockerRuntime::Staged);
+    }
+    Ok(DockerRuntime::Image(format!(
+        "{RUNTIME_IMAGE_REPOSITORY}:{}",
+        env!("CARGO_PKG_VERSION")
+    )))
 }
 
 /// Warn when the staged Linux runtime is a different albedo than this one.
@@ -2029,9 +2049,12 @@ fn warn_if_staged_runtime_is_a_different_version(runtime: &Path) {
 fn configure_ship_docker(contract: &ResolvedDevContract) -> Result<(), String> {
     // Refuse BEFORE writing anything. A Dockerfile on disk that cannot build is
     // a worse outcome than no Dockerfile.
-    let runtime = resolve_linux_runtime(&contract.project_dir)?;
-    warn_if_staged_runtime_is_a_different_version(&runtime);
-    let dockerfile = build_docker_template();
+    let image_override = std::env::var("ALBEDO_RUNTIME_IMAGE").ok();
+    let runtime = docker_runtime_for(&contract.project_dir, image_override.as_deref())?;
+    if let DockerRuntime::Staged(staged) = &runtime {
+        warn_if_staged_runtime_is_a_different_version(staged);
+    }
+    let dockerfile = build_docker_template_for(&runtime);
     let dockerignore = build_dockerignore_template();
     let dockerfile_path = contract.project_dir.join("Dockerfile");
     let dockerignore_path = contract.project_dir.join(".dockerignore");
@@ -2043,7 +2066,10 @@ fn configure_ship_docker(contract: &ResolvedDevContract) -> Result<(), String> {
     print_ok("Dockerfile + .dockerignore written");
     print_kv("dockerfile", dockerfile_path.display());
     print_kv("ignore", dockerignore_path.display());
-    print_kv("runtime", runtime.display());
+    match &runtime {
+        DockerRuntime::Staged(staged) => print_kv("runtime", staged.display()),
+        DockerRuntime::Image(image) => print_kv("runtime", image),
+    }
     print_kv(
         "build",
         style_256("docker build -t albedo-app .", ACCENT_SOFT, true),
@@ -2108,7 +2134,62 @@ fn configure_ship_fly(contract: &ResolvedDevContract) -> Result<(), String> {
 /// docker` (and reused by `--target fly`). Kept as a function so the
 /// ship-target tests can assert key lines without depending on file
 /// I/O.
+/// The Dockerfile for a staged runtime. Tests read it; `ship` calls
+/// [`build_docker_template_for`].
+#[cfg(test)]
 fn build_docker_template() -> String {
+    build_docker_template_for(&DockerRuntime::Staged(PathBuf::from(
+        LINUX_RUNTIME_FILENAME,
+    )))
+}
+
+/// The Dockerfile `ship --target docker` writes. The two runtimes differ only
+/// in where the builder's albedo comes from and what the runtime stage starts
+/// from; everything after the stages is the same text.
+fn build_docker_template_for(runtime: &DockerRuntime) -> String {
+    let staged = docker_template_staged();
+    let DockerRuntime::Image(image) = runtime else {
+        return staged;
+    };
+    let swaps = [
+        (
+            "# Rust: `albedo-linux-amd64`, written beside this file by `albedo ship`, is the\n\
+             # albedo the builder runs.\n",
+            "# Rust: the builder runs the albedo in the runtime image below, the release of\n\
+             # the albedo this file was written by, for linux/amd64 or linux/arm64.\n"
+                .to_string(),
+        ),
+        (
+            "# linux/amd64 wherever `albedo ship` was typed.\n",
+            "# Linux wherever `albedo ship` was typed.\n".to_string(),
+        ),
+        (
+            "FROM debian:bookworm-slim AS builder\n\
+             WORKDIR /workspace\n\
+             COPY albedo-linux-amd64 /usr/local/bin/albedo\n\
+             RUN chmod +x /usr/local/bin/albedo\n",
+            format!("FROM {image} AS builder\nWORKDIR /workspace\n"),
+        ),
+        (
+            "FROM debian:bookworm-slim AS runtime\n\
+             # ca-certificates for outbound TLS (fetches to declared sources, ACME); wget for\n\
+             # the healthcheck below. Nothing else: no Node, no source tree, no toolchain.\n\
+             RUN apt-get update \\\n    \
+             && apt-get install -y --no-install-recommends ca-certificates wget \\\n    \
+             && rm -rf /var/lib/apt/lists/*\n",
+            format!(
+                "FROM {image} AS runtime\n\
+                 # The same image: Debian 12 slim with ca-certificates for outbound TLS and\n\
+                 # wget for the healthcheck below. Its albedo is not used from here on.\n"
+            ),
+        ),
+    ];
+    swaps
+        .into_iter()
+        .fold(staged, |text, (from, to)| text.replacen(from, &to, 1))
+}
+
+fn docker_template_staged() -> String {
     r#"# Written by `albedo ship --target docker`.
 #
 # Three stages: `deps` installs your npm dependencies, `builder` turns the app
@@ -6857,6 +6938,12 @@ REF=${OTHER}
             ("scaffold .gitignore", SCAFFOLD_GITIGNORE.to_string()),
             ("scaffold tier budget", SCAFFOLD_TIER_BUDGET.to_string()),
             ("Dockerfile", build_docker_template()),
+            (
+                "Dockerfile (runtime image)",
+                build_docker_template_for(&DockerRuntime::Image(format!(
+                    "{RUNTIME_IMAGE_REPOSITORY}:1.2.3"
+                ))),
+            ),
             (".dockerignore", build_dockerignore_template()),
             ("fly.toml", build_fly_toml_template("demo-app")),
         ];
@@ -7639,6 +7726,64 @@ REF=${OTHER}
     /// tree may be built for another platform — so the image has to install it.
     /// Without that, `albedo build` in the builder cannot resolve a single bare
     /// specifier and every app with an npm dependency fails.
+    /// A project with no staged Linux runtime builds on the released runtime
+    /// image of this albedo's version, from any host. `ship --target docker`
+    /// used to refuse here on Windows and macOS: the image needed a Linux
+    /// albedo, and the only ways to get one needed albedo's own source.
+    #[test]
+    fn a_project_without_a_staged_runtime_builds_on_the_versioned_image() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let runtime = docker_runtime_for(temp.path(), None).expect("no refusal on any host");
+        let image = format!("{RUNTIME_IMAGE_REPOSITORY}:{}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(runtime, DockerRuntime::Image(image.clone()));
+        let dockerfile = build_docker_template_for(&runtime);
+        assert!(
+            dockerfile.contains(&format!("FROM {image} AS builder")),
+            "{dockerfile}"
+        );
+        assert!(
+            dockerfile.contains(&format!("FROM {image} AS runtime")),
+            "{dockerfile}"
+        );
+        assert!(
+            !dockerfile.contains(LINUX_RUNTIME_FILENAME),
+            "an image build names no staged binary: {dockerfile}"
+        );
+        assert!(!dockerfile.contains("debian:bookworm-slim"), "{dockerfile}");
+        // Everything after the stages is the same either way.
+        for line in [
+            "RUN albedo ship --target binary",
+            "COPY --from=builder /out/albedo-app /app/albedo-app",
+            "ENV ALBEDO_FORGE_DB=/data/forge.db",
+            "HEALTHCHECK",
+        ] {
+            assert!(dockerfile.contains(line), "missing `{line}`: {dockerfile}");
+        }
+    }
+
+    /// A staged `albedo-linux-amd64` is how an unreleased albedo gets into the
+    /// image (no image of its version exists); `ALBEDO_RUNTIME_IMAGE` names any
+    /// other image and wins over both.
+    #[test]
+    fn a_staged_runtime_or_a_named_image_is_used_instead() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let staged = temp.path().join(LINUX_RUNTIME_FILENAME);
+        std::fs::write(&staged, [0x7f, b'E', b'L', b'F', 2, 1, 1, 0]).expect("plant");
+        let runtime = docker_runtime_for(temp.path(), None).expect("staged");
+        assert_eq!(runtime, DockerRuntime::Staged(staged));
+        assert!(build_docker_template_for(&runtime).contains(&format!(
+            "COPY {LINUX_RUNTIME_FILENAME} /usr/local/bin/albedo"
+        )));
+        assert_eq!(
+            docker_runtime_for(temp.path(), Some("registry.local/albedo:dev")).expect("named"),
+            DockerRuntime::Image("registry.local/albedo:dev".to_string())
+        );
+        assert_eq!(
+            docker_runtime_for(temp.path(), Some("  ")).expect("blank is unset"),
+            runtime
+        );
+    }
+
     #[test]
     fn the_docker_target_installs_npm_dependencies() {
         assert!(
