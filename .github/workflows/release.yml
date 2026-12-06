@@ -85,6 +85,13 @@ jobs:
           "$BIN" completions fish       > stage/completions/albedo.fish
           "$BIN" completions powershell > stage/completions/_albedo.ps1
 
+      # The binary we ship must serve, not only build: see build-macos.
+      - name: Serve smoke
+        shell: bash
+        run: |
+          apt-get install -y --no-install-recommends python3
+          SKIP_DOCKER=1 bash scripts/ci/deploy-smoke.sh target/release/albedo
+
       - name: Package
         shell: bash
         run: |
@@ -101,6 +108,86 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: albedo-linux-x64
+          path: dist/*
+          if-no-files-found: error
+
+  # macOS, Intel and Apple Silicon, each on its own runner (no cross toolchain
+  # for ring). Same version check, smoke and packaging as Linux. Unsigned and
+  # not notarised: Gatekeeper quarantines a browser download; install.sh
+  # downloads with curl, which sets no quarantine flag.
+  build-macos:
+    name: Build · ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Check the tag matches the crate version
+        shell: bash
+        run: |
+          CRATE=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "${GITHUB_REF_NAME#v}" != "$CRATE" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $CRATE"
+            exit 1
+          fi
+          echo "VERSION=$CRATE" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: cargo build --release --locked -p albedo-server --bin albedo
+
+      - name: Smoke test and generate completions
+        shell: bash
+        run: |
+          BIN="$PWD/target/release/albedo"
+          ACTUAL=$("$BIN" --version)
+          if [ "$ACTUAL" != "albedo $VERSION" ]; then
+            echo "::error::the binary reports '$ACTUAL', expected 'albedo $VERSION'"
+            exit 1
+          fi
+          mkdir -p stage/completions
+          "$BIN" completions bash       > stage/completions/albedo.bash
+          "$BIN" completions zsh        > stage/completions/_albedo
+          "$BIN" completions fish       > stage/completions/albedo.fish
+          "$BIN" completions powershell > stage/completions/_albedo.ps1
+
+      # The binary we ship must serve: a fresh app, shipped as one file, takes a
+      # write over HTTP and still has it after a restart.
+      - name: Serve smoke
+        shell: bash
+        run: SKIP_DOCKER=1 bash scripts/ci/deploy-smoke.sh target/release/albedo
+
+      - name: Package
+        shell: bash
+        run: |
+          NAME="albedo-${VERSION}-${TARGET}"
+          mkdir -p "stage/$NAME" dist
+          cp target/release/albedo "stage/$NAME/albedo"
+          chmod 755 "stage/$NAME/albedo"
+          cp -R stage/completions "stage/$NAME/completions"
+          cp LICENSE.md README.md "stage/$NAME/"
+          tar -C stage -czf "dist/$NAME.tar.gz" "$NAME"
+          (cd dist && shasum -a 256 "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: albedo-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
 
@@ -185,15 +272,26 @@ jobs:
 
   release:
     name: Publish release (draft)
-    needs: [build-linux, build-windows]
+    needs: [build-linux, build-macos, build-windows]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist/
           merge-multiple: true
+
+      # One file the install scripts verify every download against. Each
+      # archive keeps its own .sha256 beside it as well.
+      - name: SHA256SUMS and install scripts
+        shell: bash
+        run: |
+          cp install/install.sh install/install.ps1 dist/
+          (cd dist && sha256sum $(ls | grep -v '\.sha256$' | grep -v '^SHA256SUMS$') > SHA256SUMS)
+          cat dist/SHA256SUMS
 
       - name: Create GitHub release (draft)
         uses: softprops/action-gh-release@v2
@@ -213,10 +311,22 @@ jobs:
             |-------------|----------|
             | Windows x64 | `AlBDO-<version>-x64.msi` (per-user installer, adds `albedo` to `PATH`) or `albedo-<version>-x86_64-pc-windows-msvc.zip` |
             | Linux x64   | `albedo-<version>-x86_64-unknown-linux-gnu.tar.gz` (glibc 2.35+: Ubuntu 22.04, Debian 12 or newer) |
+            | macOS (Apple Silicon) | `albedo-<version>-aarch64-apple-darwin.tar.gz` |
+            | macOS (Intel) | `albedo-<version>-x86_64-apple-darwin.tar.gz` |
 
-            macOS builds are not available yet.
+            Or install with one command, which picks the file for your machine
+            and checks it against `SHA256SUMS`:
 
-            Every file has a `.sha256` beside it. Archives contain the `albedo`
-            binary and shell completions under `completions/`.
+                curl -fsSL https://github.com/Sen-Bishal/AlB-DO/releases/download/${{ github.ref_name }}/install.sh | ALBEDO_VERSION=${{ github.ref_name }} sh
+
+                $env:ALBEDO_VERSION="${{ github.ref_name }}"; irm https://github.com/Sen-Bishal/AlB-DO/releases/download/${{ github.ref_name }}/install.ps1 | iex
+
+            macOS builds are not signed or notarised. The install script is not
+            affected; a file downloaded in a browser needs
+            `xattr -d com.apple.quarantine albedo` before it runs.
+
+            `SHA256SUMS` lists every file, and each has a `.sha256` beside it.
+            Archives contain the `albedo` binary and shell completions under
+            `completions/`.
 
             Run `albedo --version` after installing to verify.
