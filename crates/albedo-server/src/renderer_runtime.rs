@@ -81,14 +81,18 @@ pub fn island_asset_url(code: &str) -> String {
 /// A hash, in a fixed order, of the manifest's `build_id`, the bytes of every
 /// embedded `/_albedo/` script, every island asset's URL (already a hash of its
 /// code), every client npm chunk URL (already content-addressed), and every
-/// route's head (its stylesheet links and module CSS live there). Erring
-/// towards change is deliberate: a false "different" costs one page load, a
-/// false "same" leaves a page running scripts from another build.
+/// route's head (its stylesheet links and module CSS live there), and the bytes
+/// of every local file a head links from the public directories (a stylesheet
+/// edited in `public/` keeps its URL, so the URL alone said "same": T-0148
+/// review, `compatibility_changes_when_linked_css_bytes_change_at_the_same_url`).
+/// Erring towards change is deliberate: a false "different" costs one page
+/// load, a false "same" leaves a page running scripts from another build.
 #[must_use]
 pub fn compatibility_id(
     manifest: &RenderManifestV2,
     island_assets: &IslandAssets,
     client_npm: &ClientNpmGraph,
+    public_dirs: &[std::path::PathBuf],
 ) -> String {
     use std::fmt::Write as _;
     let mut basis = String::new();
@@ -114,13 +118,64 @@ pub fn compatibility_id(
         .map(|(path, route)| (path, route.shell.doctype_and_head.as_str()))
         .collect();
     routes.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let mut linked = std::collections::BTreeSet::new();
     for (path, head) in routes {
         let _ = writeln!(basis, "route {path} {head}");
+        linked.extend(local_links(head));
+    }
+    for url in linked {
+        match public_file(public_dirs, &url).and_then(|file| std::fs::read(file).ok()) {
+            Some(bytes) => {
+                let _ = writeln!(
+                    basis,
+                    "public {url} {:016x}",
+                    xxhash_rust::xxh3::xxh3_64(&bytes)
+                );
+            }
+            None => {
+                let _ = writeln!(basis, "public {url} absent");
+            }
+        }
     }
     format!(
         "{:016x}",
         dom_render_compiler::runtime::engine::stable_source_hash(&basis)
     )
+}
+
+/// Every same-origin path a head names in an `href` or `src` attribute
+/// (`/theme.css`, `/favicon.svg`), without its query or fragment. ALBEDO's own
+/// `/_albedo/` scripts are covered by the embedded-asset fingerprint, and
+/// protocol-relative (`//cdn…`) and absolute URLs are not files of this app.
+fn local_links(head: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for attr in ["href=\"", "src=\"", "href='", "src='"] {
+        let quote = &attr[attr.len() - 1..];
+        let mut rest = head;
+        while let Some(at) = rest.find(attr) {
+            rest = &rest[at + attr.len()..];
+            let Some(end) = rest.find(quote) else { break };
+            let value = &rest[..end];
+            let path = value.split(['?', '#']).next().unwrap_or_default();
+            if path.starts_with('/') && !path.starts_with("//") && !path.starts_with("/_albedo/") {
+                out.push(path.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// The file `url` names in the first public directory that has it, as the
+/// public-asset handler resolves it. A `..` segment names nothing.
+fn public_file(public_dirs: &[std::path::PathBuf], url: &str) -> Option<std::path::PathBuf> {
+    let relative = url.trim_start_matches('/');
+    if relative.is_empty() || relative.split('/').any(|segment| segment == "..") {
+        return None;
+    }
+    public_dirs
+        .iter()
+        .map(|dir| dir.join(relative))
+        .find(|candidate| candidate.is_file())
 }
 
 /// One island that will not appear on the page, and why.
@@ -1778,8 +1833,9 @@ mod tests {
             assets
         };
         let npm = ClientNpmGraph::default();
-        let id =
-            |m: &RenderManifestV2, i: &super::IslandAssets| super::compatibility_id(m, i, &npm);
+        let id = |m: &RenderManifestV2, i: &super::IslandAssets| {
+            super::compatibility_id(m, i, &npm, &[])
+        };
 
         let base = id(&manifest("b1", "<style>a{}</style>"), &islands("x()"));
         assert_eq!(base.len(), 16);
@@ -2010,5 +2066,42 @@ export default function Page() {
         assert_eq!(merged.len(), 2);
         assert_eq!(merged["/only-a3"].closing_scripts, "A3");
         assert_eq!(merged["/only-reactive"].closing_scripts, "RX");
+    }
+
+    /// T-0148 review: a stylesheet edited in `public/` keeps its URL, so its
+    /// bytes must move the id; a file the head does not link must not.
+    #[test]
+    fn the_compatibility_id_follows_the_bytes_of_linked_public_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let public = vec![dir.path().to_path_buf()];
+        std::fs::write(dir.path().join("theme.css"), "a { color: red; }").unwrap();
+        use dom_render_compiler::bundler::client_npm::ClientNpmGraph;
+        use dom_render_compiler::manifest::schema::RenderManifestV2;
+
+        let mut manifest = RenderManifestV2::legacy_defaults();
+        let mut route = identity_route();
+        route.shell.doctype_and_head =
+            "<link rel=\"stylesheet\" href=\"/theme.css?v=1\"><script src=\"/_albedo/runtime.js\"></script><link href=\"//cdn.example/x.css\">".to_string();
+        manifest.routes.insert("/".to_string(), route);
+        let npm = ClientNpmGraph::default();
+        let islands = super::IslandAssets::new();
+        let id = || super::compatibility_id(&manifest, &islands, &npm, &public);
+
+        let first = id();
+        assert_eq!(first, id(), "stable while nothing changes");
+        std::fs::write(dir.path().join("unlinked.css"), "b {}").unwrap();
+        assert_eq!(first, id(), "a file no head links does not count");
+        std::fs::write(dir.path().join("theme.css"), "a { color: blue; }").unwrap();
+        let second = id();
+        assert_ne!(first, second, "linked bytes changed");
+        std::fs::remove_file(dir.path().join("theme.css")).unwrap();
+        assert_ne!(second, id(), "a linked file that disappears changes the id");
+        assert_eq!(
+            super::local_links(
+                "<a href=\"/x.css#f\"><img src='/i.png'><link href=\"/_albedo/a.js\">"
+            ),
+            vec!["/x.css".to_string(), "/i.png".to_string()]
+        );
+        assert!(super::public_file(&public, "/../secret").is_none());
     }
 }

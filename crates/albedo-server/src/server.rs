@@ -2304,6 +2304,7 @@ impl AlbedoServerBuilder {
                 runtime.manifest(),
                 runtime.island_assets(),
                 runtime.client_npm(),
+                &self.public_dirs,
             );
             let state = StreamingAppState::new(
                 Arc::new(runtime.manifest().clone()),

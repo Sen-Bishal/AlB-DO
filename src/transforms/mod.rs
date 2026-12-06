@@ -27,13 +27,13 @@ pub mod events;
 pub mod forge_queries;
 pub mod form;
 pub mod hooks;
+pub mod host_templates;
 pub mod layout_providers;
 pub mod link;
 pub mod shared_slot_lists;
 pub mod shared_slots;
 pub mod stable_ids;
 pub mod thunk_children;
-pub mod host_templates;
 pub mod workflow;
 
 pub use actions::{extract_action_declarations, ActionDeclaration, ActionExtractError};

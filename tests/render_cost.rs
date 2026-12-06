@@ -70,7 +70,10 @@ fn a_stamped_id_costs_far_less_than_hashing_its_whole_key() {
     let parts: Vec<&str> = inner.split('|').collect();
     let (stamped, whole): (u64, u64) = (parts[0].parse().unwrap(), parts[1].parse().unwrap());
     assert_eq!(parts[2], "true", "{html}");
-    assert!(stamped * 2 < whole + 2, "stamped {stamped} ms, whole key {whole} ms");
+    assert!(
+        stamped * 2 < whole + 2,
+        "stamped {stamped} ms, whole key {whole} ms"
+    );
 }
 
 /// Probe, not a gate: what the 1,000-row table costs per render.
@@ -80,7 +83,9 @@ fn a_stamped_id_costs_far_less_than_hashing_its_whole_key() {
 fn probe_table_render_time() {
     for stamp in [true, false] {
         let mut engine = QuickJsEngine::new();
-        engine.load_module_with_spec("t.tsx", TABLE, stamp.then_some("t.tsx")).unwrap();
+        engine
+            .load_module_with_spec("t.tsx", TABLE, stamp.then_some("t.tsx"))
+            .unwrap();
         let _ = engine.render_component("t.tsx", "{}").unwrap();
         let mut samples: Vec<Duration> = (0..30)
             .map(|_| {
@@ -90,6 +95,9 @@ fn probe_table_render_time() {
             })
             .collect();
         samples.sort();
-        println!("table render (ids {stamp}) p50 {:?} min {:?}", samples[15], samples[0]);
+        println!(
+            "table render (ids {stamp}) p50 {:?} min {:?}",
+            samples[15], samples[0]
+        );
     }
 }

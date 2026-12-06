@@ -1013,7 +1013,6 @@ pub(crate) fn stack_starts_here(ctx: &rquickjs::Ctx<'_>) {
 mod tests {
     use super::*;
 
-
     #[test]
     fn oversized_bytecode_is_usable_without_exceeding_the_store_cap() {
         let mut store = BytecodeStore::default();
@@ -1022,7 +1021,10 @@ mod tests {
         assert_eq!(oversized.len(), BYTECODE_STORE_CAP_BYTES + 1);
         assert!(store.resident <= BYTECODE_STORE_CAP_BYTES);
         assert!(store.get(2).is_none());
-        assert!(store.get(1).is_some(), "an uncacheable entry must not evict usable ones");
+        assert!(
+            store.get(1).is_some(),
+            "an uncacheable entry must not evict usable ones"
+        );
     }
 
     #[test]
@@ -1033,7 +1035,10 @@ mod tests {
         store.insert(2, vec![0; half]);
         assert!(store.get(1).is_some());
         store.insert(3, vec![0; half]);
-        assert!(store.get(1).is_none(), "reading an entry must not turn FIFO into LRU");
+        assert!(
+            store.get(1).is_none(),
+            "reading an entry must not turn FIFO into LRU"
+        );
         assert!(store.get(2).is_some());
         assert_eq!(store.resident, BYTECODE_STORE_CAP_BYTES);
         store.forget(2);
@@ -1052,7 +1057,9 @@ mod tests {
         let hash = stable_source_hash(&source);
         let script = compiled_script::<()>(specifier, hash, || Ok(source)).unwrap();
         assert_eq!(script.len(), SCRIPT_STORE_CAP_BYTES + 1);
-        let store = SCRIPT_STORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = SCRIPT_STORE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(store.resident <= SCRIPT_STORE_CAP_BYTES);
         assert!(!store.scripts.contains_key(&(specifier.to_string(), hash)));
     }

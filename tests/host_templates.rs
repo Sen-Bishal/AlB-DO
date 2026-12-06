@@ -77,7 +77,9 @@ export default function C() {{ return H("table", {{ {id} }}, H("tbody", {{ {id} 
     );
     let compiled = render(jsx, Some("c.tsx"));
     let mut engine = QuickJsEngine::new();
-    engine.load_module_with_spec("c.tsx", &lowered, None).unwrap();
+    engine
+        .load_module_with_spec("c.tsx", &lowered, None)
+        .unwrap();
     let through_h = engine.render_component("c.tsx", "{}").unwrap().html;
     assert_eq!(compiled, through_h);
     assert!(compiled.contains("data-albedo-id"), "{compiled}");

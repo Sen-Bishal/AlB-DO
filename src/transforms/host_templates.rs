@@ -42,8 +42,8 @@ use crate::runtime::eval::component::{escape_html, is_void_tag};
 use swc_common::{SyntaxContext, DUMMY_SP};
 use swc_ecma_ast::{
     AssignExpr, AssignOp, AssignTarget, BinExpr, BinaryOp, BindingIdent, CallExpr, Callee, Decl,
-    Expr, ExprOrSpread, Ident, Lit, MemberExpr, MemberProp, Module, ModuleItem, ObjectLit, ParenExpr,
-    Pat, Prop, PropName, PropOrSpread, SeqExpr, SimpleAssignTarget, Stmt, Str, VarDecl,
+    Expr, ExprOrSpread, Ident, Lit, MemberExpr, MemberProp, Module, ModuleItem, ObjectLit,
+    ParenExpr, Pat, Prop, PropName, PropOrSpread, SeqExpr, SimpleAssignTarget, Stmt, Str, VarDecl,
     VarDeclKind, VarDeclarator,
 };
 use swc_ecma_visit::{VisitMut, VisitMutWith};

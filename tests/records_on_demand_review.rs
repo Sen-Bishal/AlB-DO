@@ -81,7 +81,9 @@ fn seventy_two_unused_malformed_records_do_not_poison_a_used_record() {
         .collect();
     records.push(("value".into(), Arc::from(VALUE)));
     let records = Arc::new(RecordLibrary::new(
-        records.iter().map(|(key, script)| (key.as_str(), Arc::clone(script))),
+        records
+            .iter()
+            .map(|(key, script)| (key.as_str(), Arc::clone(script))),
     ));
     let mut engine = QuickJsEngine::new();
     engine.set_records(&records).unwrap();
@@ -169,7 +171,10 @@ fn a_registration_that_mutates_then_throws_marks_the_realm_dirty() {
     let mut engine = QuickJsEngine::new();
     engine.set_records(&records).unwrap();
     assert!(engine.load_module("bad_registration.tsx", "import value from 'bad_registration'; export default function P() { return <p>{value}</p>; }").is_err());
-    assert!(engine.third_party_code_ran(), "a failed registration executed arbitrary package code and must be confined");
+    assert!(
+        engine.third_party_code_ran(),
+        "a failed registration executed arbitrary package code and must be confined"
+    );
     engine.confine().unwrap();
     engine.load_module("observer.tsx", "export default function P() { return <p>{typeof globalThis.registration_secret}</p>; }").unwrap();
     assert!(html(&mut engine, "observer.tsx").contains(">undefined<"));
