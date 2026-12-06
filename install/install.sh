@@ -39,7 +39,6 @@ case "$(uname -m)" in
   *) die "unsupported machine $(uname -m); see $REPO_RELEASES" ;;
 esac
 TARGET="$arch-$os"
-[ "$TARGET" = aarch64-unknown-linux-gnu ] && die "no Linux arm64 build yet; see $REPO_RELEASES"
 
 if command -v curl >/dev/null 2>&1; then
   fetch() { curl -fsSL -o "$2" "$1"; }

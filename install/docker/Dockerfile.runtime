@@ -1,0 +1,25 @@
+# The ALBEDO runtime image: `ghcr.io/sen-bishal/albedo:<version>`.
+#
+# Debian 12 slim and one `albedo` binary — the release's own, unchanged, for
+# linux/amd64 or linux/arm64. Built by `.github/workflows/release.yml` (job
+# `image`) from a context holding `bin/amd64/albedo` and `bin/arm64/albedo`.
+#
+# It is the base `albedo ship --target docker` builds on: the app's builder
+# stage runs this albedo to package the app into one executable, and the
+# runtime stage runs that executable on this same base. So it carries what a
+# running app needs and nothing else: CA certificates for outbound TLS (fetches
+# to declared sources, ACME) and wget for the container healthcheck.
+
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates wget \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG TARGETARCH
+COPY bin/${TARGETARCH}/albedo /usr/local/bin/albedo
+RUN chmod 755 /usr/local/bin/albedo && albedo --version
+
+ENV ALBEDO_NO_TUI=1
+WORKDIR /workspace
+CMD ["albedo", "--help"]

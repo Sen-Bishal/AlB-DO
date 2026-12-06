@@ -28,12 +28,24 @@ jobs:
   # needs at most glibc 2.35 and runs on Ubuntu 22.04+, Debian 12+ and the
   # `debian:bookworm-slim` image `albedo ship --target docker` writes. A binary
   # built on a newer runner refuses to start on all three.
+  #
+  # arm64 on GitHub's arm64 runner (free on public repositories), natively: no
+  # cross toolchain for ring. It feeds the arm64 half of the runtime image
+  # (P-deployable D4) and arm64 Linux hosts (Graviton, Ampere, a Raspberry Pi 5).
   build-linux:
-    name: Build · x86_64-unknown-linux-gnu
-    runs-on: ubuntu-latest
+    name: Build · ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
     container: rust:1-bookworm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
     env:
-      TARGET: x86_64-unknown-linux-gnu
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
 
@@ -46,7 +58,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: linux-x64
+          key: ${{ matrix.target }}
 
       # The binary reports CARGO_PKG_VERSION. A tag that disagrees would ship an
       # artifact named one version that calls itself another. A rehearsal has no
@@ -107,9 +119,88 @@ jobs:
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
-          name: albedo-linux-x64
+          name: albedo-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
+
+  # The runtime image `ghcr.io/sen-bishal/albedo:<version>`, linux/amd64 and
+  # linux/arm64, from the two Linux binaries above, unchanged. It is what
+  # `albedo ship --target docker` builds on (P-deployable D5), so a customer on
+  # Windows or macOS never needs a Linux albedo of their own.
+  #
+  # A tag pushes it; a rehearsal builds both platforms and runs the amd64 one,
+  # and pushes nothing. `:latest` moves only for a full release, never for a
+  # pre-release (a version with a `-`).
+  image:
+    name: Runtime image · linux/amd64 + linux/arm64
+    needs: [build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the Linux archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: albedo-*-unknown-linux-gnu
+          path: archives/
+          merge-multiple: true
+
+      - name: Lay out one binary per platform
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          for pair in amd64:x86_64 arm64:aarch64; do
+            platform=${pair%%:*}; arch=${pair##*:}
+            mkdir -p "image/bin/$platform"
+            tar -xzf "archives/albedo-$VERSION-$arch-unknown-linux-gnu.tar.gz" -C image
+            mv "image/albedo-$VERSION-$arch-unknown-linux-gnu/albedo" "image/bin/$platform/albedo"
+          done
+          cp install/docker/Dockerfile.runtime image/Dockerfile
+          TAGS="ghcr.io/sen-bishal/albedo:$VERSION"
+          case "$VERSION" in *-*) ;; *) TAGS="$TAGS,ghcr.io/sen-bishal/albedo:latest" ;; esac
+          echo "TAGS=$TAGS" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      # Before anything is pushed: the amd64 image starts and is the albedo we
+      # built.
+      - name: Check the amd64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: image
+          platforms: linux/amd64
+          load: true
+          tags: albedo-runtime-check:${{ env.VERSION }}
+      - name: Run it
+        run: |
+          ACTUAL=$(docker run --rm "albedo-runtime-check:$VERSION" albedo --version)
+          [ "$ACTUAL" = "albedo $VERSION" ] || { echo "::error::image says '$ACTUAL'"; exit 1; }
+
+      - name: Log in to GHCR
+        if: github.ref_type == 'tag'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build both platforms (push on a tag)
+        uses: docker/build-push-action@v6
+        with:
+          context: image
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.ref_type == 'tag' }}
+          tags: ${{ env.TAGS }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/Sen-Bishal/AlB-DO
+            org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.licenses=MIT
 
   # macOS, Intel and Apple Silicon, each on its own runner (no cross toolchain
   # for ring). Same version check, smoke and packaging as Linux. Unsigned and
@@ -272,7 +363,7 @@ jobs:
 
   release:
     name: Publish release (draft)
-    needs: [build-linux, build-macos, build-windows]
+    needs: [build-linux, build-macos, build-windows, image]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:
@@ -311,6 +402,7 @@ jobs:
             |-------------|----------|
             | Windows x64 | `AlBDO-<version>-x64.msi` (per-user installer, adds `albedo` to `PATH`) or `albedo-<version>-x86_64-pc-windows-msvc.zip` |
             | Linux x64   | `albedo-<version>-x86_64-unknown-linux-gnu.tar.gz` (glibc 2.35+: Ubuntu 22.04, Debian 12 or newer) |
+            | Linux arm64 | `albedo-<version>-aarch64-unknown-linux-gnu.tar.gz` (same glibc floor) |
             | macOS (Apple Silicon) | `albedo-<version>-aarch64-apple-darwin.tar.gz` |
             | macOS (Intel) | `albedo-<version>-x86_64-apple-darwin.tar.gz` |
 
@@ -320,6 +412,10 @@ jobs:
                 curl -fsSL https://github.com/Sen-Bishal/AlB-DO/releases/download/${{ github.ref_name }}/install.sh | ALBEDO_VERSION=${{ github.ref_name }} sh
 
                 $env:ALBEDO_VERSION="${{ github.ref_name }}"; irm https://github.com/Sen-Bishal/AlB-DO/releases/download/${{ github.ref_name }}/install.ps1 | iex
+
+            Docker: `ghcr.io/sen-bishal/albedo:${{ github.ref_name }}` without
+            the `v` (linux/amd64 and linux/arm64) is the runtime `albedo ship
+            --target docker` builds on.
 
             macOS builds are not signed or notarised. The install script is not
             affected; a file downloaded in a browser needs
