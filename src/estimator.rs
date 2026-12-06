@@ -113,6 +113,7 @@ mod tests {
             import_bindings: Vec::new(),
             export_bindings: Vec::new(),
             star_exports: Vec::new(),
+            wrapped_bindings: Vec::new(),
             references: Vec::new(),
             is_module_only: false,
         }

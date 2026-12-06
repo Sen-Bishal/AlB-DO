@@ -98,6 +98,7 @@ impl ComponentParser {
                 import_bindings: visitor.current_import_bindings.clone(),
                 export_bindings: visitor.current_export_bindings.clone(),
                 star_exports: visitor.current_star_exports.clone(),
+                wrapped_bindings: visitor.current_wrapped_bindings.clone(),
                 references: Vec::new(),
                 estimated_size: 0,
                 is_default_export: false,
@@ -131,6 +132,9 @@ impl ComponentParser {
             component
                 .star_exports
                 .clone_from(&visitor.current_star_exports);
+            component
+                .wrapped_bindings
+                .clone_from(&visitor.current_wrapped_bindings);
         }
 
         Ok(visitor.components)
@@ -210,6 +214,60 @@ impl Visit for UsageCollector {
         if ident.to_id().1 == self.module_scope {
             self.names.insert(ident.sym.to_string());
         }
+    }
+}
+
+/// T-0087 · a module-level `const` that is not itself a component but hands
+/// one on: `const Vote = memo(Liker)`, `forwardRef(Liker)`,
+/// `memo(forwardRef(Liker))`, or the bare alias `const Vote = Liker`.
+/// Rendering `<Vote />` renders `Liker` (QuickJS's React host returns the
+/// component from `memo` and wraps it in `forwardRef`), so the component graph
+/// resolves `Vote` to `components`. Read as a plain value, an import of `Vote`
+/// linked nothing, and the handler `Liker` rendered on a gated page answered a
+/// stranger (measured, 6 Dec: 200 and a row written).
+///
+/// `components` are the module-scope names passed as call arguments, at any
+/// depth of nested calls, that could be components (capitalized). Only call
+/// arguments and the alias: an object or array that merely holds a component
+/// (`const routes = { home: Home }`) is data a page may never render, and an
+/// extra link hands that component the page's gate (loosest wins).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrappedBinding {
+    /// The `const`'s name.
+    pub name: String,
+    /// What it hands on, in source order.
+    pub components: Vec<String>,
+}
+
+/// T-0087 · the module-scope component names `init` hands on (see
+/// [`WrappedBinding`]).
+fn wrapped_component_names(
+    init: &Expr,
+    module_scope: swc_common::SyntaxContext,
+    out: &mut Vec<String>,
+) {
+    match init {
+        Expr::Ident(ident)
+            if ident.to_id().1 == module_scope
+                && ident.sym.chars().next().is_some_and(char::is_uppercase) =>
+        {
+            let name = ident.sym.to_string();
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        Expr::Paren(paren) => wrapped_component_names(&paren.expr, module_scope, out),
+        Expr::TsAs(cast) => wrapped_component_names(&cast.expr, module_scope, out),
+        Expr::TsSatisfies(cast) => wrapped_component_names(&cast.expr, module_scope, out),
+        Expr::TsNonNull(cast) => wrapped_component_names(&cast.expr, module_scope, out),
+        Expr::TsTypeAssertion(cast) => wrapped_component_names(&cast.expr, module_scope, out),
+        Expr::TsConstAssertion(cast) => wrapped_component_names(&cast.expr, module_scope, out),
+        Expr::Call(call) => {
+            for arg in call.args.iter().filter(|arg| arg.spread.is_none()) {
+                wrapped_component_names(&arg.expr, module_scope, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -319,6 +377,9 @@ pub struct ParsedComponent {
     pub export_bindings: Vec<ExportEdge>,
     /// T-0082 · the specifiers of the file's `export * from "…"`.
     pub star_exports: Vec<String>,
+    /// T-0087 · the file's module-level wrapper `const`s (`memo(Liker)`).
+    /// File-level, like the exports.
+    pub wrapped_bindings: Vec<WrappedBinding>,
     /// T-0082 · the capitalized names this component uses, sorted: every
     /// `<Inner />` tag, every `Inner` in value position, and the members
     /// (`ui.Button`) of either form. A superset of what it renders — see
@@ -375,6 +436,8 @@ struct ComponentVisitor {
     /// T-0082 · the export table, and the `export *` specifiers.
     current_export_bindings: Vec<ExportEdge>,
     current_star_exports: Vec<String>,
+    /// T-0087 · the module-level wrapper `const`s.
+    current_wrapped_bindings: Vec<WrappedBinding>,
     /// The file exported at least one binding (named, default, or `export {}`).
     /// Gates synthesis of a module-only node for component-less files.
     has_export: bool,
@@ -398,6 +461,7 @@ impl ComponentVisitor {
             current_import_bindings: Vec::new(),
             current_export_bindings: Vec::new(),
             current_star_exports: Vec::new(),
+            current_wrapped_bindings: Vec::new(),
             has_export: false,
         }
     }
@@ -488,6 +552,7 @@ impl ComponentVisitor {
             import_bindings: self.current_import_bindings.clone(),
             export_bindings: self.current_export_bindings.clone(),
             star_exports: self.current_star_exports.clone(),
+            wrapped_bindings: self.current_wrapped_bindings.clone(),
             references: analysis.references,
             estimated_size,
             is_default_export,
@@ -645,14 +710,36 @@ impl Visit for ComponentVisitor {
     fn visit_var_decl(&mut self, var: &VarDecl) {
         for decl in &var.decls {
             if let Some(name) = decl.name.as_ident().map(|i| i.sym.to_string()) {
-                if name.chars().next().is_some_and(char::is_uppercase) {
-                    if let Some(init) = &decl.init {
-                        let is_component = matches!(&**init, Expr::Arrow(_) | Expr::Fn(_));
-                        if is_component {
-                            let estimated_size = name.len() * 50 + 200;
-                            let analysis = self.analyze_expr(init);
-                            self.push_component(name, estimated_size, false, analysis);
-                        }
+                let Some(init) = &decl.init else {
+                    continue;
+                };
+                let is_component = matches!(&**init, Expr::Arrow(_) | Expr::Fn(_));
+                if is_component {
+                    if name.chars().next().is_some_and(char::is_uppercase) {
+                        let estimated_size = name.len() * 50 + 200;
+                        let analysis = self.analyze_expr(init);
+                        self.push_component(name, estimated_size, false, analysis);
+                    }
+                    continue;
+                }
+                // T-0087 · `const Vote = memo(Liker)`: not a component, and
+                // rendering it renders `Liker`. Module level only: a local of
+                // the same name inside a function is another binding. And
+                // capitalized only: `<seen />` is an HTML tag, so `const seen =
+                // Boolean(Vote)` renders nothing, and recording it would let an
+                // import of `seen` link `Vote` (an ES import links what it
+                // binds wherever the file uses it).
+                let module_level = decl
+                    .name
+                    .as_ident()
+                    .is_some_and(|ident| ident.to_id().1 == self.module_scope);
+                if module_level && name.chars().next().is_some_and(char::is_uppercase) {
+                    let mut components = Vec::new();
+                    wrapped_component_names(init, self.module_scope, &mut components);
+                    components.retain(|component| *component != name);
+                    if !components.is_empty() {
+                        self.current_wrapped_bindings
+                            .push(WrappedBinding { name, components });
                     }
                 }
             }

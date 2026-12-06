@@ -1925,3 +1925,370 @@ async fn cto_missing_export_does_not_link_an_unrendered_private_component() {
 async fn cto_unused_exported_import_does_not_loosen_a_gated_handler() {
     cto_unrendered_import_keeps_private_gate("unused_export", "export { Vote };", &[]).await;
 }
+
+/// T-0081 · a route's `error.tsx` and `loading.tsx` render on that route, so
+/// what they read is granted with the route's reads and what they can be made
+/// to do is gated by the route's `export const auth`. The walk started at the
+/// leaf and the layouts only: an action declared in a gated route's error
+/// boundary, and the boundaries' inline handlers, belonged to no route and ran
+/// for a stranger; the boundary's live read was not granted.
+#[tokio::test]
+async fn cto_route_boundaries_are_gated_and_granted_with_their_route() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("route boundaries.db");
+    let app = review_app(work.path(), home.path(), &db);
+    let notes = app.join("src/routes/notes");
+    fs::create_dir_all(&notes).unwrap();
+    fs::write(
+        notes.join("index.tsx"),
+        "export const auth = 'required';\nexport default function Notes() { return <main>notes_page</main>; }\n",
+    )
+    .unwrap();
+    fs::write(
+        notes.join("error.tsx"),
+        "import { action, useSharedSlot } from 'albedo';\n\
+         export const boundary_note = action(({ form }) => append('guestbook', { author: 'boundary', message: form.message }));\n\
+         export default function NotesError() {\n\
+           const rows = useSharedSlot('guestbook');\n\
+           return <section>\n\
+             <ul>{rows.map((row) => <li key={row.id}>{row.message}</li>)}</ul>\n\
+             <form action=\"action:boundary_note\" method=\"POST\"><input name=\"message\" /><button type=\"submit\">report</button></form>\n\
+             <button onClick={() => append('guestbook', { author: 'boundary', message: 'error_handler_write' })}>retry</button>\n\
+           </section>;\n\
+         }\n",
+    )
+    .unwrap();
+    fs::write(
+        notes.join("loading.tsx"),
+        "export default function NotesLoading() { return <button onClick={() => append('guestbook', { author: 'boundary', message: 'loading_handler_write' })}>cancel</button>; }\n",
+    )
+    .unwrap();
+    run_ok(cli(home.path(), &app, &db).arg("build"));
+
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(app.join(".albedo/dist/render-manifest.v2.json")).unwrap(),
+    )
+    .unwrap();
+    let topics = manifest["routes"]["/notes"]["shared_slot_topics"].clone();
+
+    let error_handler = dom_render_compiler::runtime::allocate_proxy_id(
+        "routes/notes/error.tsx",
+        "NotesError",
+        "click",
+        0,
+    );
+    let loading_handler = dom_render_compiler::runtime::allocate_proxy_id(
+        "routes/notes/loading.tsx",
+        "NotesLoading",
+        "click",
+        0,
+    );
+    let exposure = review_exposure(home.path(), &app, &db);
+
+    let member = session_cookie(&db).await;
+    let (server, base) = start(home.path(), &app, &db).await;
+    let client = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .unwrap();
+    let stranger_action = post_action(
+        &client,
+        &base,
+        "/sign-in",
+        "",
+        "boundary_note",
+        "stranger_boundary",
+    )
+    .await;
+    let stranger_error = click_handler(&client, &base, "/sign-in", "", error_handler).await;
+    let stranger_loading = click_handler(&client, &base, "/sign-in", "", loading_handler).await;
+    let rows = guestbook(&client, &base).await;
+    // `/notes` renders no form when it renders fine, so the member's CSRF
+    // token comes from a page that does; the gate is the action's, not the
+    // page's.
+    let member_action = post_action(
+        &client,
+        &base,
+        "/guestbook",
+        &member,
+        "boundary_note",
+        "member_boundary",
+    )
+    .await;
+    let member_error = click_handler(&client, &base, "/notes", &member, error_handler).await;
+    let member_loading = click_handler(&client, &base, "/notes", &member, loading_handler).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let after = loop {
+        let html = guestbook(&client, &base).await;
+        if (html.contains("member_boundary")
+            && html.contains("error_handler_write")
+            && html.contains("loading_handler_write"))
+            || Instant::now() >= deadline
+        {
+            break html;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    drop(server);
+
+    assert_eq!(
+        (stranger_action, stranger_error, stranger_loading),
+        (
+            StatusCode::UNAUTHORIZED,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::UNAUTHORIZED
+        ),
+        "a gated route's boundaries must refuse a stranger; rows written: {}",
+        rows.split("</style>").last().unwrap_or(&rows)
+    );
+    for marker in [
+        "stranger_boundary",
+        "error_handler_write",
+        "loading_handler_write",
+    ] {
+        assert!(!rows.contains(marker), "a refused call wrote `{marker}`");
+    }
+    assert!(
+        member_action.is_success() || member_action.is_redirection(),
+        "member action control: {member_action}"
+    );
+    assert!(member_error.is_success(), "member control: {member_error}");
+    assert!(
+        member_loading.is_success(),
+        "member control: {member_loading}"
+    );
+    for marker in [
+        "member_boundary",
+        "error_handler_write",
+        "loading_handler_write",
+    ] {
+        assert!(after.contains(marker), "the member's call wrote `{marker}`");
+    }
+    assert_eq!(
+        topics,
+        serde_json::json!(["guestbook"]),
+        "the error boundary's live read is granted with the route"
+    );
+    for name in [
+        "boundary_note",
+        "NotesError (onClick)",
+        "NotesLoading (onClick)",
+    ] {
+        let action = review_action(&exposure, name);
+        assert_eq!(
+            action["declared_on"],
+            serde_json::json!(["/notes"]),
+            "{name}: {action}"
+        );
+        assert_eq!(
+            action["gate"],
+            serde_json::json!([{ "kind": "signed_in" }]),
+            "{name}: {action}"
+        );
+    }
+}
+
+/// T-0087 · a component reached through a module-level wrapper call
+/// (`memo(Liker)`, `memo(function Row() {…})`, `forwardRef(Liker)`) renders
+/// wherever the wrapper renders, so its handler is gated by those pages. The
+/// component graph resolved the wrapper's `const` to a value and linked
+/// nothing, so a page that rendered the button left its handler ungated.
+///
+/// `panel` is `components/Panel.tsx`; `route` is `routes/notes.tsx`, gated.
+/// `function` is the name the handler's proxy id is allocated under; `None`
+/// for a wrapped function expression, whose handler is bound to nothing.
+///
+/// Measured on main `3505909` before the fix (6 Dec): `memo(Liker)` and
+/// `forwardRef(Liker)`, imported or used in the same file, rendered the button
+/// on the gated page and a stranger's click answered 200 and wrote a row;
+/// EXPOSURE said `rendered_on: ["/notes"]`, `declared_on: []`, `gate: []`.
+async fn cto_wrapped_handler_is_gated(
+    label: &str,
+    panel: &str,
+    route: &str,
+    function: Option<&str>,
+) {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join(format!("{label} wrapped.db"));
+    let app = review_app(work.path(), home.path(), &db);
+    let marker = format!("{label}_wrapped_write");
+    fs::write(
+        app.join("src/components/Panel.tsx"),
+        panel.replace("MARKER", &marker),
+    )
+    .unwrap();
+    fs::write(app.join("src/routes/notes.tsx"), route).unwrap();
+    run_ok(cli(home.path(), &app, &db).arg("build"));
+    let exposure = review_exposure(home.path(), &app, &db);
+    let panel_handlers: Vec<serde_json::Value> = exposure["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|action| action["module"] == "components/Panel.tsx")
+        .cloned()
+        .collect();
+
+    let member = session_cookie(&db).await;
+    let (server, base) = start(home.path(), &app, &db).await;
+    let client = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .unwrap();
+    let html = client
+        .get(format!("{base}/notes"))
+        .header("cookie", &member)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let body = html.split("</style>").last().unwrap_or(&html).to_string();
+    assert!(
+        body.contains("wrapped_button"),
+        "{label}: the wrapped component renders on the gated page: {body}"
+    );
+
+    let Some(function) = function else {
+        drop(server);
+        // 🪤 Tripwire. `memo(function Row() {…})` renders its button with no
+        // handler bound (the parser makes no component of a function
+        // expression), so a click does nothing and there is no id to gate.
+        // The day that handler gets bound, this fails: gate it then.
+        let button = body
+            .split("<button")
+            .nth(1)
+            .and_then(|rest| rest.split('>').next())
+            .unwrap_or_default();
+        let attributes: Vec<&str> = button
+            .split_whitespace()
+            .filter(|attribute| !attribute.starts_with("data-albedo-id="))
+            .collect();
+        assert!(
+            attributes.is_empty(),
+            "{label}: the wrapped function expression's button gained a binding {attributes:?}; gate it: {body}"
+        );
+        assert!(
+            panel_handlers.is_empty(),
+            "{label}: EXPOSURE lists a handler of the wrapped function expression; gate it: {panel_handlers:?}"
+        );
+        return;
+    };
+    let proxy = dom_render_compiler::runtime::allocate_proxy_id(
+        "components/Panel.tsx",
+        function,
+        "click",
+        0,
+    );
+    let stranger = click_handler(&client, &base, "/sign-in", "", proxy).await;
+    let rows = guestbook(&client, &base).await;
+    // The gate is the handler's, not the page's: any page hands the member a
+    // CSRF token.
+    let control = click_handler(&client, &base, "/guestbook", &member, proxy).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let after = loop {
+        let html = guestbook(&client, &base).await;
+        if html.contains(&marker) || Instant::now() >= deadline {
+            break html;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    drop(server);
+    assert_eq!(
+        stranger,
+        StatusCode::UNAUTHORIZED,
+        "{label}: a handler rendered only through a wrapper on a gated page must refuse a stranger; row written: {}; exposure: {panel_handlers:?}",
+        rows.contains(&marker)
+    );
+    assert!(!rows.contains(&marker), "{label}: the refused click wrote");
+    assert!(control.is_success(), "{label}: member control: {control}");
+    assert!(after.contains(&marker), "{label}: the member's click wrote");
+    let name = format!("{function} (onClick)");
+    let exposed = panel_handlers
+        .iter()
+        .find(|action| action["name"] == name.as_str())
+        .unwrap_or_else(|| panic!("{label}: EXPOSURE lists {name}: {panel_handlers:?}"));
+    assert_eq!(exposed["declared_on"], serde_json::json!(["/notes"]));
+    assert_eq!(
+        exposed["gate"],
+        serde_json::json!([{ "kind": "signed_in" }])
+    );
+}
+
+const WRAPPED_LIKER: &str = "function Liker(props, ref) { return <button onClick={() => append('guestbook', { author: 'wrapped', message: 'MARKER' })}>wrapped_button</button>; }\n";
+// The pages read `user`, so they render per request on QuickJS, whose React
+// host has `memo` and `forwardRef`. A Tier-A page fails to render the wrapper
+// in the static evaluator (`function 'Vote' missing`): a renderer gap, filed
+// apart from this gate.
+const WRAPPED_IMPORT_ROUTE: &str = "import { Vote } from '../components/Panel';\nexport const auth = 'required';\nexport default function Notes({ user }) { return <main><span>{user ? 'in' : 'out'}</span><Vote /></main>; }\n";
+const WRAPPED_DEFAULT_ROUTE: &str = "import Panel from '../components/Panel';\nexport const auth = 'required';\nexport default function Notes({ user }) { return <main><span>{user ? 'in' : 'out'}</span><Panel /></main>; }\n";
+
+#[tokio::test]
+async fn cto_memo_import_handler_is_gated() {
+    cto_wrapped_handler_is_gated(
+        "memo_import",
+        &format!(
+            "import {{ memo }} from 'react';\n{WRAPPED_LIKER}export const Vote = memo(Liker);\n"
+        ),
+        WRAPPED_IMPORT_ROUTE,
+        Some("Liker"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn cto_memo_same_file_handler_is_gated() {
+    cto_wrapped_handler_is_gated(
+        "memo_same_file",
+        &format!("import {{ memo }} from 'react';\n{WRAPPED_LIKER}const Vote = memo(Liker);\nexport default function Panel() {{ return <section><Vote /></section>; }}\n"),
+        WRAPPED_DEFAULT_ROUTE,
+        Some("Liker"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn cto_memo_function_expression_import_handler_is_inert() {
+    cto_wrapped_handler_is_gated(
+        "memo_fn_import",
+        "import { memo } from 'react';\nexport const Vote = memo(function Row() { return <button onClick={() => append('guestbook', { author: 'wrapped', message: 'MARKER' })}>wrapped_button</button>; });\n",
+        WRAPPED_IMPORT_ROUTE,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn cto_memo_function_expression_same_file_handler_is_inert() {
+    cto_wrapped_handler_is_gated(
+        "memo_fn_same_file",
+        "import { memo } from 'react';\nconst Vote = memo(function Row() { return <button onClick={() => append('guestbook', { author: 'wrapped', message: 'MARKER' })}>wrapped_button</button>; });\nexport default function Panel() { return <section><Vote /></section>; }\n",
+        WRAPPED_DEFAULT_ROUTE,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn cto_forward_ref_import_handler_is_gated() {
+    cto_wrapped_handler_is_gated(
+        "forward_ref_import",
+        &format!("import {{ forwardRef }} from 'react';\n{WRAPPED_LIKER}export const Vote = forwardRef(Liker);\n"),
+        WRAPPED_IMPORT_ROUTE,
+        Some("Liker"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn cto_forward_ref_same_file_handler_is_gated() {
+    cto_wrapped_handler_is_gated(
+        "forward_ref_same_file",
+        &format!("import {{ forwardRef }} from 'react';\n{WRAPPED_LIKER}const Vote = forwardRef(Liker);\nexport default function Panel() {{ return <section><Vote /></section>; }}\n"),
+        WRAPPED_DEFAULT_ROUTE,
+        Some("Liker"),
+    )
+    .await;
+}

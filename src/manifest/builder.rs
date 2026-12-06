@@ -385,7 +385,11 @@ impl<'a> ManifestBuilder<'a> {
             modules: rendered_modules,
             handlers: handler_ids,
             form_actions,
-        } = self.collect_route_reads(root_component, &layout_chain);
+        } = self.collect_route_reads(
+            root_component,
+            &layout_chain,
+            &self.boundary_ids_for_route(route),
+        );
 
         // AUTH § 8.1.3 · T-0075 · the actions this route renders — declared in
         // its route file, its layouts or any component it renders — read off
@@ -537,6 +541,27 @@ impl<'a> ManifestBuilder<'a> {
             .find(|r| r.url_path == route)?;
         let rel = discovered.loading.as_ref()?;
         self.boundary_name(self.component_id_for_rel_path(rel.as_path())?)
+    }
+
+    /// T-0081 · the `error.tsx` and `loading.tsx` components that render on
+    /// `route` — the same nearest-boundary files `error_component_for_route`
+    /// and `loading_component_for_route` name — as walk roots.
+    ///
+    /// They render on this route and nowhere it does not reach, so they are
+    /// part of what it renders: their reads are granted with the route's and
+    /// their actions and handlers are gated by its `export const auth`. Left out
+    /// of the walk, an action declared in a gated route's error boundary
+    /// belonged to no route, so no gate covered it and it ran for a stranger
+    /// (reproduced over HTTP: 303 and a row written).
+    fn boundary_ids_for_route(&self, route: &str) -> Vec<ComponentId> {
+        let Some(discovered) = self.discovered_routes.iter().find(|r| r.url_path == route) else {
+            return Vec::new();
+        };
+        [&discovered.error_boundary, &discovered.loading]
+            .into_iter()
+            .flatten()
+            .filter_map(|rel| self.component_id_for_rel_path(rel.as_path()))
+            .collect()
     }
 
     /// The TS-action names + wire IDs declared in **any module this route
@@ -1018,8 +1043,17 @@ impl<'a> ManifestBuilder<'a> {
     /// which renders on this route all the same — and a live read there was
     /// silently non-live once grants stopped being global.
     ///
+    /// T-0081 · the route's `error.tsx` / `loading.tsx` (`boundaries`) are
+    /// walked from too: they render on this route, so what they read is granted
+    /// and what they can be made to do is gated with it.
+    ///
     /// Sorted and deduplicated so the manifest is byte-stable across builds.
-    fn collect_route_reads(&self, root: ComponentId, layout_chain: &[LayoutRef]) -> RouteReads {
+    fn collect_route_reads(
+        &self,
+        root: ComponentId,
+        layout_chain: &[LayoutRef],
+        boundaries: &[ComponentId],
+    ) -> RouteReads {
         let Some(compiled) = self.compiled_render_project.as_ref() else {
             return RouteReads::default();
         };
@@ -1028,8 +1062,9 @@ impl<'a> ManifestBuilder<'a> {
         for layout in layout_chain {
             stack.push(layout.id);
         }
+        stack.extend(boundaries.iter().copied());
 
-        let in_islands = self.inside_react(root, layout_chain).0;
+        let in_islands = self.inside_react_from(stack.iter().copied()).0;
         let mut visited: HashSet<ComponentId> = HashSet::new();
         let mut topics: BTreeSet<String> = BTreeSet::new();
         let mut partitions: BTreeSet<PartitionTopicSpec> = BTreeSet::new();
@@ -1146,10 +1181,17 @@ impl<'a> ManifestBuilder<'a> {
         root: ComponentId,
         layout_chain: &[LayoutRef],
     ) -> (HashSet<ComponentId>, HashSet<ComponentId>) {
+        self.inside_react_from(std::iter::once(root).chain(layout_chain.iter().map(|l| l.id)))
+    }
+
+    /// [`Self::inside_react`] from any set of walk roots.
+    fn inside_react_from(
+        &self,
+        roots: impl IntoIterator<Item = ComponentId>,
+    ) -> (HashSet<ComponentId>, HashSet<ComponentId>) {
         let mut inside: HashSet<ComponentId> = HashSet::new();
         let mut outside: HashSet<ComponentId> = HashSet::new();
-        let mut stack = vec![(root, false)];
-        stack.extend(layout_chain.iter().map(|layout| (layout.id, false)));
+        let mut stack: Vec<(ComponentId, bool)> = roots.into_iter().map(|id| (id, false)).collect();
         while let Some((id, on_react)) = stack.pop() {
             let on_react = on_react
                 || self
