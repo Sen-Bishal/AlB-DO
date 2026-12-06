@@ -74,6 +74,15 @@ impl ComponentParser {
         let mut visitor = ComponentVisitor::new(filename.to_string(), source_hash, module_scope);
         module.visit_with(&mut visitor);
 
+        let mut usage = UsageCollector {
+            names: BTreeSet::new(),
+            module_scope,
+        };
+        module.visit_with(&mut usage);
+        for binding in &mut visitor.current_import_bindings {
+            binding.used = usage.names.contains(&binding.local);
+        }
+
         // A file that declared no component but exports something is a pure
         // data/util/lib module. Surface it as a module-only node so a component
         // importing it (by a name that matches no component) still links it on
@@ -172,6 +181,36 @@ pub struct ImportEdge {
     pub source: String,
     /// What it binds in the target module.
     pub imported: ImportedName,
+    /// Whether anything in the file names the binding outside its import
+    /// (a tag, a value, a re-export; types excluded). An unused import
+    /// renders nothing, so it links no component: linking it walked the
+    /// component on a page that never renders it, and a public page that
+    /// merely imported a gated page's button took that handler's gate off
+    /// (CTO verify of T-0082, 6 Dec: stranger 200, `gate: []`).
+    pub used: bool,
+}
+
+/// Every module-level binding the file names outside import declarations
+/// and types: what [`ImportEdge::used`] is read from.
+struct UsageCollector {
+    names: BTreeSet<String>,
+    module_scope: swc_common::SyntaxContext,
+}
+
+impl Visit for UsageCollector {
+    fn visit_import_decl(&mut self, _: &ImportDecl) {}
+
+    fn visit_ts_type(&mut self, _: &swc_ecma_ast::TsType) {}
+
+    fn visit_ts_interface_decl(&mut self, _: &swc_ecma_ast::TsInterfaceDecl) {}
+
+    fn visit_ts_type_alias_decl(&mut self, _: &swc_ecma_ast::TsTypeAliasDecl) {}
+
+    fn visit_ident(&mut self, ident: &swc_ecma_ast::Ident) {
+        if ident.to_id().1 == self.module_scope {
+            self.names.insert(ident.sym.to_string());
+        }
+    }
 }
 
 /// T-0082 · what one exported name is bound to.
@@ -501,6 +540,8 @@ impl Visit for ComponentVisitor {
                 local,
                 source: source.clone(),
                 imported,
+                // Set by `parse_source` once the whole file has been read.
+                used: false,
             });
         }
 

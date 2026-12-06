@@ -391,18 +391,62 @@ fn link_import(
             .collect()
     };
     let bound = match &binding.imported {
+        // Nothing in the file names it: it renders nothing, and still loads
+        // (the `load` edge below), as ES evaluates an unused import.
+        _ if !binding.used => Resolved::Missing,
         ImportedName::Default => resolve_export(file, "default", by_file, &mut Memo::new()),
-        ImportedName::Named(name) => match resolve_export(file, name, by_file, &mut Memo::new()) {
-            Resolved::Missing => evaluator_lookup(file, name, by_file),
-            bound => bound,
-        },
+        ImportedName::Named(name) => {
+            let es = resolve_export(file, name, by_file, &mut Memo::new());
+            // The evaluator's lookup reaches a declaration only through a tag
+            // or value the importer renders. Every arm that links what it
+            // finds needs that, not only the shadowing arm: an unrendered
+            // `import { Vote }` of a file whose `Vote` is private (no export,
+            // or an exported helper under that name) linked the private
+            // component to a public page, and its handler took that page's
+            // gate (CTO verify, 6 Dec: stranger 200, `gate: []`).
+            let renders_binding = importer
+                .references
+                .iter()
+                .any(|used| *used == binding.local);
+            match (es, evaluator_lookup(file, name, by_file)) {
+                (es @ (Resolved::Missing | Resolved::Ambiguous), local) => {
+                    if renders_binding {
+                        local
+                    } else {
+                        es
+                    }
+                }
+                // The file declares a component under the imported name and
+                // ES binds the name to a different one (`function Vote` beside
+                // `export * from "./public"`). The evaluator renders the
+                // declaration, ES the export: either may be what the page
+                // serves, so the page walks, and gates, both (Codex, T-0082
+                // verify round 5: the private button rendered on a gated page
+                // and answered a stranger). Only when the importer renders the
+                // binding: an import nothing renders reaches the evaluator
+                // never, and linking the declaration anyway handed it a public
+                // page's looser gate (`review_star_export_does_not_expose_…`).
+                (Resolved::Components(mut ids), Resolved::Components(local)) if renders_binding => {
+                    for id in local {
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                    Resolved::Components(ids)
+                }
+                (Resolved::Value, Resolved::Components(local)) if renders_binding => {
+                    Resolved::Components(local)
+                }
+                (bound, _) => bound,
+            }
+        }
         ImportedName::Namespace => Resolved::Namespace(file.to_string()),
     };
     let rendered = match bound {
         Resolved::Components(ids) => ids,
         // `import { kit }` of `export * as kit from "./kit"`, used as `kit.X`.
         Resolved::Namespace(namespace_file) => members(&namespace_file),
-        Resolved::Value | Resolved::Missing => Vec::new(),
+        Resolved::Value | Resolved::Missing | Resolved::Ambiguous => Vec::new(),
     };
     let nodes = by_file.get(file).map(Vec::as_slice).unwrap_or_default();
     let renders_this_file = rendered
@@ -455,9 +499,14 @@ enum Resolved {
     /// package's export. It renders nothing, and it ends an `export *` search:
     /// the name was found.
     Value,
-    /// Not an export of the file. Also an ambiguous `export *` name, which ES
-    /// binds to nothing either.
+    /// Not an export of the file.
     Missing,
+    /// An `export *` name two sources bind differently. ES binds it to
+    /// nothing, and the ambiguity propagates: an outer barrel that star-exports
+    /// this file must not fall through to its other sources. Folding it into
+    /// `Missing` did exactly that, and an unrendered public import linked the
+    /// gated page's handler (Codex, T-0082 verify round 5).
+    Ambiguous,
 }
 
 /// T-0082 · each `(file, name)` resolved during one lookup: `None` while it is
@@ -566,7 +615,7 @@ fn resolve_export_uncached(
         // forwards to is missing or circular (ES refuses that module; here it
         // still ends an `export *` search).
         return match bound {
-            Resolved::Missing => Resolved::Value,
+            Resolved::Missing | Resolved::Ambiguous => Resolved::Value,
             bound => bound,
         };
     }
@@ -594,9 +643,10 @@ fn resolve_export_uncached(
         };
         match resolve_export(&next, name, by_file, memo) {
             Resolved::Missing => {}
+            Resolved::Ambiguous => return Resolved::Ambiguous,
             hit if found == Resolved::Missing => found = hit,
             hit if hit == found => {}
-            _ => return Resolved::Missing,
+            _ => return Resolved::Ambiguous,
         }
     }
     found
@@ -1156,6 +1206,143 @@ mod tests {
         ]);
         assert!(walked(&compiler, "Clash").is_empty());
         assert_eq!(walked(&compiler, "Diamond"), vec!["Badge"]);
+    }
+
+    /// An ambiguity propagates through an outer barrel: `index` star-exports
+    /// the ambiguous `clash` and `admin`, so ES leaves `index.Panel` ambiguous
+    /// too. Folding the inner ambiguity into "missing" let the outer barrel
+    /// fall through to `admin` and link its `Panel` (Codex, T-0082 verify
+    /// round 5).
+    #[test]
+    fn an_ambiguity_propagates_through_an_outer_barrel() {
+        let compiler = graph_of(&[
+            (
+                "src/components/admin.tsx",
+                "export function Panel() { return <b>admin</b>; }\n",
+            ),
+            (
+                "src/components/open.tsx",
+                "export function Panel() { return <b>open</b>; }\n",
+            ),
+            (
+                "src/components/clash.ts",
+                "export * from './admin';\nexport * from './open';\n",
+            ),
+            (
+                "src/components/index.ts",
+                "export * from './clash';\nexport * from './admin';\n",
+            ),
+            (
+                "src/routes/outer.tsx",
+                "import { Panel } from '../components';\nexport default function Outer() { return <Panel />; }\n",
+            ),
+        ]);
+        assert!(walked(&compiler, "Outer").is_empty());
+    }
+
+    /// A file that declares `Vote` and star-exports another `Vote`: ES binds
+    /// the export, the static evaluator renders the declaration. A page that
+    /// renders the import walks both; a page that only imports it walks the
+    /// ES binding alone (Codex, T-0082 verify round 5).
+    #[test]
+    fn a_declaration_shadowed_by_a_star_export_is_walked_only_where_rendered() {
+        let compiler = graph_of(&[
+            (
+                "src/components/public.tsx",
+                "function PublicVote() { return <b>public</b>; }\nexport { PublicVote as Vote };\n",
+            ),
+            (
+                "src/components/Panel.tsx",
+                "function Vote() { return <button>private</button>; }\nexport * from './public';\n",
+            ),
+            (
+                "src/routes/shown.tsx",
+                "import { Vote } from '../components/Panel';\nexport default function Shown() { return <Vote />; }\n",
+            ),
+            (
+                "src/routes/unused.tsx",
+                "import { Vote } from '../components/Panel';\nexport default function Unused() { return <p>none</p>; }\n",
+            ),
+        ]);
+        let mut shown = walked(&compiler, "Shown");
+        shown.sort();
+        assert_eq!(shown, vec!["PublicVote", "Vote"]);
+        assert!(!walked(&compiler, "Unused").contains(&"Vote".to_string()));
+    }
+
+    /// The evaluator's lookup links a private declaration only where the
+    /// importer renders the binding: missing from ES, or bound by ES to a
+    /// helper. An unrendered import linked it, and a public page loosened the
+    /// private handler's gate (CTO verify, 6 Dec).
+    #[test]
+    fn a_private_declaration_is_linked_only_where_the_import_is_rendered() {
+        for tail in ["", "export * from './helpers';"] {
+            let panel = format!("function Vote() {{ return <button>private</button>; }}\n{tail}\n");
+            let compiler = graph_of(&[
+                (
+                    "src/components/helpers.ts",
+                    "export const Vote = 'not a component';\n",
+                ),
+                ("src/components/Panel.tsx", panel.as_str()),
+                (
+                    "src/routes/shown.tsx",
+                    "import { Vote } from '../components/Panel';\nexport default function Shown() { return <Vote />; }\n",
+                ),
+                (
+                    "src/routes/unused.tsx",
+                    "import { Vote } from '../components/Panel';\nexport default function Unused() { return <p>none</p>; }\n",
+                ),
+                // Used by the file (so the import counts as used), rendered by
+                // no component of it.
+                (
+                    "src/routes/probed.tsx",
+                    "import { Vote } from '../components/Panel';\nexport const seen = Boolean(Vote);\nexport default function Probed() { return <p>none</p>; }\n",
+                ),
+            ]);
+            assert_eq!(walked(&compiler, "Shown"), vec!["Vote"], "tail {tail:?}");
+            assert!(walked(&compiler, "Unused").is_empty(), "tail {tail:?}");
+            assert!(walked(&compiler, "Probed").is_empty(), "tail {tail:?}");
+        }
+    }
+
+    /// An import nothing in the file names links no rendered component, but
+    /// still loads the file. A use anywhere counts: a module-level table, a
+    /// re-export, a call. A type-only use does not.
+    #[test]
+    fn an_unused_import_renders_nothing_but_still_loads() {
+        let compiler = graph_of(&[
+            (
+                "src/components/Panel.tsx",
+                "export function Vote() { return <button>vote</button>; }\n",
+            ),
+            (
+                "src/routes/unused.tsx",
+                "import { Vote } from '../components/Panel';\nexport default function Unused() { return <p>none</p>; }\n",
+            ),
+            (
+                "src/routes/typed.tsx",
+                "import { Vote } from '../components/Panel';\ntype V = typeof Vote;\nexport default function Typed() { return <p>none</p>; }\n",
+            ),
+            (
+                "src/routes/table.tsx",
+                "import { Vote } from '../components/Panel';\nconst ICONS = { vote: Vote };\nexport default function Table() { const C = ICONS.vote; return <C />; }\n",
+            ),
+            (
+                "src/routes/lower.tsx",
+                "import { Vote as vote } from '../components/Panel';\nexport default function Lower() { return <div>{vote()}</div>; }\n",
+            ),
+        ]);
+        assert!(walked(&compiler, "Unused").is_empty());
+        assert!(walked(&compiler, "Typed").is_empty());
+        assert_eq!(walked(&compiler, "Table"), vec!["Vote"]);
+        assert_eq!(walked(&compiler, "Lower"), vec!["Vote"]);
+        let vote = named(&compiler, "Vote").id;
+        let unused = named(&compiler, "Unused");
+        assert!(compiler
+            .graph()
+            .get_dependencies(&unused.id)
+            .contains(&vote));
+        assert!(unused.load_only_dependencies.contains(&vote));
     }
 
     /// A local that shadows a sibling component's name is not that sibling.
