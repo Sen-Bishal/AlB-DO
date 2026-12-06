@@ -4,7 +4,7 @@ use crate::parser::{ComponentParser, ExportTarget, ImportEdge, ImportedName, Par
 use crate::runtime::eval::component::{import_candidates, normalize_specifier};
 use crate::types::*;
 use crate::RenderCompiler;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -260,6 +260,8 @@ impl ProjectScanner {
             // names. No import connects them, so they shared no edge and the
             // walk never reached them; they cannot be a dependency edge either
             // (a module that depends on itself is a cycle to the loader).
+            // T-0087 · `<Vote />` of `const Vote = memo(Inner)` names `Inner`.
+            let names = rendered_names(parsed);
             let same_file_children: Vec<ComponentId> = by_file
                 .get(&own_file)
                 .into_iter()
@@ -267,8 +269,7 @@ impl ProjectScanner {
                 .filter(|(id, sibling)| {
                     *id != from_id
                         && !sibling.is_module_only
-                        && (same_file_imports.contains(id)
-                            || parsed.references.binary_search(&sibling.name).is_ok())
+                        && (same_file_imports.contains(id) || names.contains(&sibling.name))
                 })
                 .map(|(id, _)| *id)
                 .collect();
@@ -361,6 +362,29 @@ fn load_node(nodes: &[(ComponentId, &ParsedComponent)]) -> Option<ComponentId> {
         .map(|(id, _)| *id)
 }
 
+/// T-0087 · the names a component renders: its references, and what each
+/// module-level wrapper it references hands on (`<Vote />` of `const Vote =
+/// memo(Liker)` renders `Liker`), transitively.
+fn rendered_names(parsed: &ParsedComponent) -> BTreeSet<String> {
+    let mut names: BTreeSet<String> = parsed.references.iter().cloned().collect();
+    let mut pending: Vec<String> = names.iter().cloned().collect();
+    while let Some(name) = pending.pop() {
+        let Some(wrapped) = parsed
+            .wrapped_bindings
+            .iter()
+            .find(|wrapped| wrapped.name == name)
+        else {
+            continue;
+        };
+        for component in &wrapped.components {
+            if names.insert(component.clone()) {
+                pending.push(component.clone());
+            }
+        }
+    }
+    names
+}
+
 /// T-0082 · an import links to the exact component it names, through the
 /// export table of the file it names. It used to link to the file, through a
 /// path index that kept the LAST component declared there — so
@@ -404,10 +428,9 @@ fn link_import(
             // or an exported helper under that name) linked the private
             // component to a public page, and its handler took that page's
             // gate (CTO verify, 6 Dec: stranger 200, `gate: []`).
-            let renders_binding = importer
-                .references
-                .iter()
-                .any(|used| *used == binding.local);
+            // T-0087 · through a wrapper too: `const Vote = memo(Liker)` with
+            // `Liker` imported, rendered as `<Vote />`.
+            let renders_binding = rendered_names(importer).contains(&binding.local);
             match (es, evaluator_lookup(file, name, by_file)) {
                 (es @ (Resolved::Missing | Resolved::Ambiguous), local) => {
                     if renders_binding {
@@ -576,18 +599,6 @@ fn resolve_export_uncached(
         .filter(|(_, node)| !node.is_module_only)
         .map(|(id, node)| (*id, *node))
         .collect();
-    // Follows one import or re-export into the file `source` names.
-    let mut follow = |source: &str, imported: &ImportedName| -> Resolved {
-        let Some(next) = resolve_import_to_file(&module.file_path, source, by_file) else {
-            // A package or an unscanned file: some value the walk cannot see.
-            return Resolved::Value;
-        };
-        match imported {
-            ImportedName::Default => resolve_export(&next, "default", by_file, memo),
-            ImportedName::Named(inner) => resolve_export(&next, inner, by_file, memo),
-            ImportedName::Namespace => Resolved::Namespace(next),
-        }
-    };
     if let Some(edge) = module
         .export_bindings
         .iter()
@@ -595,21 +606,11 @@ fn resolve_export_uncached(
     {
         let bound = match &edge.target {
             ExportTarget::Local(local) => {
-                if let Some((id, _)) = renderable.iter().find(|(_, node)| node.name == *local) {
-                    Resolved::Components(vec![*id])
-                } else if let Some(import) = module
-                    .import_bindings
-                    .iter()
-                    .find(|edge| edge.local == *local)
-                {
-                    // `import X from "./x"; export { X as Y }` forwards it.
-                    follow(&import.source, &import.imported)
-                } else {
-                    // A helper, a constant, a hook.
-                    Resolved::Value
-                }
+                resolve_local(module, &renderable, local, by_file, memo, &mut Vec::new())
             }
-            ExportTarget::Imported { source, imported } => follow(source, imported),
+            ExportTarget::Imported { source, imported } => {
+                follow_import(module, source, imported, by_file, memo)
+            }
         };
         // The table names it, so the file exports it, even when what it
         // forwards to is missing or circular (ES refuses that module; here it
@@ -650,6 +651,73 @@ fn resolve_export_uncached(
         }
     }
     found
+}
+
+/// T-0082 · follows one import or re-export of `module`'s file into the file
+/// `source` names.
+fn follow_import(
+    module: &ParsedComponent,
+    source: &str,
+    imported: &ImportedName,
+    by_file: &FileIndex<'_>,
+    memo: &mut Memo,
+) -> Resolved {
+    let Some(next) = resolve_import_to_file(&module.file_path, source, by_file) else {
+        // A package or an unscanned file: some value the walk cannot see.
+        return Resolved::Value;
+    };
+    match imported {
+        ImportedName::Default => resolve_export(&next, "default", by_file, memo),
+        ImportedName::Named(inner) => resolve_export(&next, inner, by_file, memo),
+        ImportedName::Namespace => Resolved::Namespace(next),
+    }
+}
+
+/// T-0082 · what a module-level name of `module`'s file is bound to: a
+/// component it declares, an import it forwards (`import X from "./x"; export
+/// { X as Y }`), or — T-0087 — a wrapper `const` (`memo(Liker)`), which binds
+/// the components it hands on. Anything else is a helper, a constant or a hook.
+fn resolve_local(
+    module: &ParsedComponent,
+    renderable: &[(ComponentId, &ParsedComponent)],
+    local: &str,
+    by_file: &FileIndex<'_>,
+    memo: &mut Memo,
+    seen: &mut Vec<String>,
+) -> Resolved {
+    if let Some((id, _)) = renderable.iter().find(|(_, node)| node.name == local) {
+        return Resolved::Components(vec![*id]);
+    }
+    if let Some(import) = module
+        .import_bindings
+        .iter()
+        .find(|edge| edge.local == local)
+    {
+        return follow_import(module, &import.source, &import.imported, by_file, memo);
+    }
+    let wrapped = module
+        .wrapped_bindings
+        .iter()
+        .find(|wrapped| wrapped.name == local);
+    if let Some(wrapped) = wrapped.filter(|_| !seen.iter().any(|name| name == local)) {
+        seen.push(local.to_string());
+        let mut ids: Vec<ComponentId> = Vec::new();
+        for component in &wrapped.components {
+            if let Resolved::Components(found) =
+                resolve_local(module, renderable, component, by_file, memo, seen)
+            {
+                for id in found {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+        if !ids.is_empty() {
+            return Resolved::Components(ids);
+        }
+    }
+    Resolved::Value
 }
 
 /// T-0082 · the scanned file a relative import names, probing the same
@@ -1303,6 +1371,114 @@ mod tests {
             assert!(walked(&compiler, "Unused").is_empty(), "tail {tail:?}");
             assert!(walked(&compiler, "Probed").is_empty(), "tail {tail:?}");
         }
+    }
+
+    /// T-0087 · a module-level wrapper `const` (`memo(Liker)`, `forwardRef`,
+    /// nested calls, a bare alias) links the component it hands on, through an
+    /// import and inside its own file. It resolved to a value and linked
+    /// nothing, so the walk never reached `Liker` and no page gated it.
+    #[test]
+    fn a_wrapper_const_links_the_component_it_hands_on() {
+        let panel = "import { memo, forwardRef } from 'react';
+            function Liker() { return <button>l</button>; }
+            function Other() { return <i>o</i>; }
+            export const Vote = memo(Liker);
+            export const Ref = forwardRef(Other);
+            export const Deep = memo(forwardRef((Liker)));
+            export const Alias = Other;
+            const Inner = memo(Other);
+            export const Outer = memo(Vote);
+            export default function Panel() { return <Inner />; }
+";
+        let route = |name: &str| {
+            format!(
+                "import {{ {name} }} from '../components/Panel';
+export default function Page{name}() {{ return <{name} />; }}
+"
+            )
+        };
+        let sources: Vec<(String, String)> = ["Vote", "Ref", "Deep", "Alias", "Outer"]
+            .iter()
+            .map(|name| (format!("src/routes/{name}.tsx"), route(name)))
+            .collect();
+        let mut files: Vec<(&str, &str)> = vec![("src/components/Panel.tsx", panel)];
+        files.extend(sources.iter().map(|(f, s)| (f.as_str(), s.as_str())));
+        files.push((
+            "src/routes/unused.tsx",
+            "import { Vote } from '../components/Panel';
+export default function Unused() { return <p>none</p>; }
+",
+        ));
+        let compiler = graph_of(&files);
+        assert_eq!(walked(&compiler, "PageVote"), vec!["Liker"]);
+        assert_eq!(walked(&compiler, "PageRef"), vec!["Other"]);
+        assert_eq!(walked(&compiler, "PageDeep"), vec!["Liker"]);
+        assert_eq!(walked(&compiler, "PageAlias"), vec!["Other"]);
+        assert_eq!(walked(&compiler, "PageOuter"), vec!["Liker"]);
+        assert_eq!(walked(&compiler, "Panel"), vec!["Other"]);
+        assert!(walked(&compiler, "Unused").is_empty());
+        assert_no_self_module_edge(&compiler);
+    }
+
+    /// T-0087 · a wrapper of an imported component, in a file that declares no
+    /// component, forwards the import; a wrapper cycle ends.
+    #[test]
+    fn a_wrapper_forwards_an_import_and_a_wrapper_cycle_ends() {
+        let compiler = graph_of(&[
+            (
+                "src/components/Liker.tsx",
+                "export default function Liker() { return <button>l</button>; }
+",
+            ),
+            (
+                "src/components/wrap.ts",
+                "import { memo } from 'react';
+import Liker from './Liker';
+export const Vote = memo(Liker);
+export const A = memo(B);
+export const B = memo(A);
+",
+            ),
+            (
+                "src/routes/vote.tsx",
+                "import { Vote } from '../components/wrap';
+export default function Page() { return <Vote />; }
+",
+            ),
+            (
+                "src/routes/cycle.tsx",
+                "import { A } from '../components/wrap';
+export default function Cycle() { return <A />; }
+",
+            ),
+        ]);
+        assert_eq!(walked(&compiler, "Page"), vec!["Liker"]);
+        assert!(walked(&compiler, "Cycle").is_empty());
+    }
+
+    /// T-0087 · only a call argument or an alias hands a component on. A table
+    /// that holds one, and a lowercase `const` (never a tag), link nothing: an
+    /// extra link hands the component a page's looser gate.
+    #[test]
+    fn a_value_that_merely_holds_a_component_links_nothing() {
+        let compiler = graph_of(&[
+            (
+                "src/components/Panel.tsx",
+                "import { memo } from 'react';
+                 export function Liker() { return <button>l</button>; }
+                 export const Table = { home: Liker };
+                 export const List = [Liker];
+                 export const seen = memo(Liker);
+",
+            ),
+            (
+                "src/routes/table.tsx",
+                "import { Table, List, seen } from '../components/Panel';
+export default function Page() { return <p>{String(Table)}{String(List)}{String(seen)}</p>; }
+",
+            ),
+        ]);
+        assert!(walked(&compiler, "Page").is_empty());
     }
 
     /// An import nothing in the file names links no rendered component, but
