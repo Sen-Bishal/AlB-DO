@@ -345,15 +345,16 @@ async fn click_handler(
         .join("; ");
     let html = response.text().await.expect("html");
     // A form carries the token as `_csrf`; a page with no form still publishes
-    // it as `globalThis.__ALBEDO_CSRF__`, which is where the runtime reads it.
+    // it in the page's data block, which is where the runtime reads it.
     let csrf = hidden_fields(&html)
         .into_iter()
         .find(|(name, _)| name == "_csrf")
         .map(|(_, value)| value)
         .or_else(|| {
-            let rest = html.split("__ALBEDO_CSRF__=").nth(1)?;
-            let literal = rest.split(';').next()?;
-            serde_json::from_str::<String>(literal).ok()
+            let rest = html.split("id=\"__ALBEDO_PAGE__\">").nth(1)?;
+            let json = rest.split("</script>").next()?;
+            let data: serde_json::Value = serde_json::from_str(json).ok()?;
+            data["csrf"].as_str().map(str::to_string)
         })
         .expect("the page hands out a CSRF token");
     let envelope = ActionEnvelope {
@@ -1500,5 +1501,274 @@ async fn an_ambiguous_star_export_does_not_expose_either_handler() {
         rows.contains("ambiguous_admin_write"),
     );
     assert!(!rows.contains("ambiguous_admin_write"));
+    assert_eq!(action["declared_on"], serde_json::json!(["/notes"]));
+}
+
+async fn review_external_action_form(body: &str) {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("form syntax gate.db");
+    let app = review_app(work.path(), home.path(), &db);
+    fs::write(
+        app.join("src/actions.ts"),
+        "import { action } from 'albedo';\r\nexport const syntax_note = action(({ form }) => append('guestbook', { author: 'syntax', message: form.message }));\r\n",
+    ).unwrap();
+    fs::write(
+        app.join("src/routes/notes.tsx"),
+        format!("import {{ syntax_note }} from '../actions';\r\nexport const auth = 'required';\r\nexport default function Notes() {{ {body} }}\r\n"),
+    ).unwrap();
+    run_ok(cli(home.path(), &app, &db).arg("build"));
+    let member = session_cookie(&db).await;
+    let (server, base) = start(home.path(), &app, &db).await;
+    let client = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .unwrap();
+    let page = client
+        .get(format!("{base}/notes"))
+        .header("cookie", &member)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        page.contains("action=\"/_albedo/action/syntax_note\""),
+        "the gated form must actually render: {page}"
+    );
+    let refused = post_action(
+        &client,
+        &base,
+        "/sign-in",
+        "",
+        "syntax_note",
+        "syntax_anonymous_write",
+    )
+    .await;
+    let rows = guestbook(&client, &base).await;
+    let allowed = post_action(
+        &client,
+        &base,
+        "/notes",
+        &member,
+        "syntax_note",
+        "syntax_member_write",
+    )
+    .await;
+    drop(server);
+    let exposure = review_exposure(home.path(), &app, &db);
+    let action = review_action(&exposure, "syntax_note");
+    assert!(
+        allowed.is_success() || allowed.is_redirection(),
+        "member control: {allowed}"
+    );
+    assert_eq!(
+        refused,
+        StatusCode::UNAUTHORIZED,
+        "rendered form lost its gate; anonymous row persisted: {}; exposure: {action}",
+        rows.contains("syntax_anonymous_write"),
+    );
+    assert!(!rows.contains("syntax_anonymous_write"));
+    assert_eq!(action["declared_on"], serde_json::json!(["/notes"]));
+    assert_eq!(action["gate"], serde_json::json!([{ "kind": "signed_in" }]));
+}
+
+#[tokio::test]
+async fn review_expression_literal_form_retains_external_action_gate() {
+    review_external_action_form("return <form action={'action:syntax_note'} method=\"POST\"><input name=\"message\" /><button>save</button></form>;").await;
+}
+
+#[tokio::test]
+async fn review_conditional_return_form_retains_external_action_gate() {
+    review_external_action_form("if (true) { return <form action=\"action:syntax_note\" method=\"POST\"><input name=\"message\" /><button>save</button></form>; } return <p>fallback</p>;").await;
+}
+
+#[tokio::test]
+async fn review_logical_form_retains_external_action_gate() {
+    review_external_action_form("return <main>{true && <form action=\"action:syntax_note\" method=\"POST\"><input name=\"message\" /><button>save</button></form>}</main>;").await;
+}
+
+#[tokio::test]
+async fn review_constant_bound_form_retains_external_action_gate() {
+    review_external_action_form("const target = 'action:syntax_note'; return <form action={target} method=\"POST\"><input name=\"message\" /><button>save</button></form>;").await;
+}
+
+#[test]
+fn review_constant_bound_shared_action_refuses_mixed_gates() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("constant mixed gates.db");
+    let app = review_app(work.path(), home.path(), &db);
+    fs::write(app.join("src/actions.ts"), "import { action } from 'albedo'; export const syntax_note = action(({ form }) => append('guestbook', { author: 'syntax', message: form.message }));\n").unwrap();
+    for (name, gate) in [("notes", "export const auth = 'required';"), ("open", "")] {
+        fs::write(app.join(format!("src/routes/{name}.tsx")), format!("import {{ syntax_note }} from '../actions'; {gate} export default function Page() {{ const target = 'action:syntax_note'; return <form action={{target}} method=\"POST\"><input name=\"message\" /><button>save</button></form>; }}\n")).unwrap();
+    }
+    let out = run(cli(home.path(), &app, &db).arg("build"));
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "constant-bound forms must not bypass mixed-gate refusal: {said}"
+    );
+    for expected in [
+        "syntax_note",
+        "actions.ts",
+        "/notes",
+        "/open",
+        "same `auth`",
+    ] {
+        assert!(said.contains(expected), "missing {expected}: {said}");
+    }
+}
+
+/// T-0075 review 2 · a target assembled at runtime names an action no literal
+/// spells, so no route can be shown to render it: the build refuses it rather
+/// than serve the action without the page's gate.
+#[test]
+fn cto_assembled_form_target_refuses_build() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("assembled target.db");
+    let app = review_app(work.path(), home.path(), &db);
+    fs::write(app.join("src/actions.ts"), "import { action } from 'albedo'; export const syntax_note = action(({ form }) => append('guestbook', { author: 'syntax', message: form.message }));\n").unwrap();
+    fs::write(app.join("src/routes/notes.tsx"), "import { syntax_note } from '../actions'; export const auth = 'required'; export default function Page() { const which = 'syntax_note'; return <form action={`action:${which}`} method=\"POST\"><input name=\"message\" /><button>save</button></form>; }\n").unwrap();
+    let out = run(cli(home.path(), &app, &db).arg("build"));
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "an assembled action target must not build: {said}"
+    );
+    for expected in ["routes/notes.tsx", "written whole"] {
+        assert!(said.contains(expected), "missing {expected}: {said}");
+    }
+}
+
+#[tokio::test]
+async fn review_large_rendered_module_gates_actions_without_forms() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("many gated actions.db");
+    let app = review_app(work.path(), home.path(), &db);
+    let mut source = String::from("import { action } from 'albedo';\r\nexport default function Many() { return <p>many_actions_rendered</p>; }\r\n");
+    for index in 0..128 {
+        source.push_str(&format!("export const gated_{index} = action(({{ form }}) => append('guestbook', {{ author: 'many', message: form.message }}));\r\n"));
+    }
+    fs::write(app.join("src/components/Many.tsx"), source).unwrap();
+    fs::write(app.join("src/routes/notes.tsx"), "import Many from '../components/Many';\r\nexport const auth = 'required';\r\nexport default function Notes() { return <Many />; }\r\n").unwrap();
+    run_ok(cli(home.path(), &app, &db).arg("build"));
+    let exposure = review_exposure(home.path(), &app, &db);
+    for index in 0..128 {
+        let action = review_action(&exposure, &format!("gated_{index}"));
+        assert_eq!(action["declared_on"], serde_json::json!(["/notes"]));
+        assert_eq!(action["gate"], serde_json::json!([{ "kind": "signed_in" }]));
+    }
+    let member = session_cookie(&db).await;
+    let (server, base) = start(home.path(), &app, &db).await;
+    let client = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .unwrap();
+    for index in [0, 127] {
+        let status = post_action(
+            &client,
+            &base,
+            "/sign-in",
+            "",
+            &format!("gated_{index}"),
+            &format!("large_denied_{}", "x".repeat(4096)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let allowed = post_action(
+        &client,
+        &base,
+        "/sign-in",
+        &member,
+        "gated_127",
+        "many_member_write",
+    )
+    .await;
+    let rows = guestbook(&client, &base).await;
+    drop(server);
+    assert!(
+        allowed.is_success() || allowed.is_redirection(),
+        "member control: {allowed}"
+    );
+    assert!(!rows.contains("large_denied_"));
+    assert!(rows.contains("many_member_write"));
+}
+
+/// A nested ambiguous barrel must remain ambiguous when an outer barrel also
+/// exports one of its sources. Otherwise an unused public import opens a gate.
+#[tokio::test]
+async fn review_nested_star_ambiguity_does_not_publish_a_private_handler() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("nested ambiguity gate.db");
+    let app = review_app(work.path(), home.path(), &db);
+    fs::write(app.join("src/components/admin.tsx"), "export function Vote() { return <button onClick={() => append('guestbook', { author: 'admin', message: 'nested_ambiguity_write' })}>nested_private_button</button>; }\n").unwrap();
+    fs::write(app.join("src/components/other.tsx"), "export function Vote() { return <b>other_vote</b>; }\n").unwrap();
+    fs::write(app.join("src/components/clash.ts"), "export * from './admin'; export * from './other';\n").unwrap();
+    fs::write(app.join("src/components/index.ts"), "export * from './clash'; export * from './admin';\n").unwrap();
+    fs::write(app.join("src/routes/notes.tsx"), "import { Vote } from '../components/admin'; export const auth = 'required'; export default function Notes() { return <Vote />; }\n").unwrap();
+    fs::write(app.join("src/routes/open.tsx"), "import { Vote } from '../components'; export default function Open() { return <p>nested_public_control</p>; }\n").unwrap();
+    run_ok(cli(home.path(), &app, &db).arg("build"));
+    let member = session_cookie(&db).await;
+    let (server, base) = start(home.path(), &app, &db).await;
+    let client = reqwest::Client::builder().redirect(Policy::none()).build().unwrap();
+    let public = client.get(format!("{base}/open")).send().await.unwrap().text().await.unwrap();
+    assert!(public.contains("nested_public_control"));
+    assert!(!public.contains("nested_private_button"));
+    let proxy = dom_render_compiler::runtime::allocate_proxy_id("components/admin.tsx", "Vote", "click", 0);
+    let stranger = click_handler(&client, &base, "/sign-in", "", proxy).await;
+    let rows = guestbook(&client, &base).await;
+    let control = click_handler(&client, &base, "/notes", &member, proxy).await;
+    let exposure = review_exposure(home.path(), &app, &db);
+    let action = review_action(&exposure, "Vote (onClick)");
+    drop(server);
+    assert!(control.is_success(), "member control: {control}");
+    assert_eq!(stranger, StatusCode::UNAUTHORIZED,
+        "nested ambiguity must propagate; anonymous row persisted: {}; exposure: {action}", rows.contains("nested_ambiguity_write"));
+    assert!(!rows.contains("nested_ambiguity_write"));
+    assert_eq!(action["declared_on"], serde_json::json!(["/notes"]));
+}
+
+/// The evaluator's local-name lookup and the graph's ES binding must agree for
+/// the button actually served by a gated page, even beside a re-export.
+#[tokio::test]
+async fn review_reexport_collision_gates_the_handler_that_actually_renders() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("reexport collision gate.db");
+    let app = review_app(work.path(), home.path(), &db);
+    fs::write(app.join("src/components/public.tsx"), "function PublicVote() { return <b>public_vote</b>; } export { PublicVote as Vote };\n").unwrap();
+    fs::write(app.join("src/components/Panel.tsx"), "function Vote() { return <button onClick={() => append('guestbook', { author: 'private', message: 'reexport_collision_write' })}>collision_private_button</button>; } export * from './public';\n").unwrap();
+    fs::write(app.join("src/routes/notes.tsx"), "import { Vote } from '../components/Panel'; export const auth = 'required'; export default function Notes() { return <Vote />; }\n").unwrap();
+    run_ok(cli(home.path(), &app, &db).arg("build"));
+    let member = session_cookie(&db).await;
+    let (server, base) = start(home.path(), &app, &db).await;
+    let client = reqwest::Client::builder().redirect(Policy::none()).build().unwrap();
+    let private = client.get(format!("{base}/notes")).header("cookie", &member).send().await.unwrap().text().await.unwrap();
+    assert!(private.contains("collision_private_button"), "the evaluator renders the private declaration: {private}");
+    let proxy = dom_render_compiler::runtime::allocate_proxy_id("components/Panel.tsx", "Vote", "click", 0);
+    let stranger = click_handler(&client, &base, "/sign-in", "", proxy).await;
+    let rows = guestbook(&client, &base).await;
+    let control = click_handler(&client, &base, "/notes", &member, proxy).await;
+    let exposure = review_exposure(home.path(), &app, &db);
+    let action = review_action(&exposure, "Vote (onClick)");
+    drop(server);
+    assert!(control.is_success(), "member control: {control}");
+    assert_eq!(stranger, StatusCode::UNAUTHORIZED,
+        "the rendered handler must keep its gate; anonymous row persisted: {}; exposure: {action}", rows.contains("reexport_collision_write"));
+    assert!(!rows.contains("reexport_collision_write"));
     assert_eq!(action["declared_on"], serde_json::json!(["/notes"]));
 }

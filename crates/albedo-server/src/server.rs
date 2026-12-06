@@ -1259,6 +1259,9 @@ struct RenderWorld {
     /// Lives on the world (not on the process) so a dev reload that changes an
     /// island's imports swaps the chunk table with everything else it swaps.
     npm_chunks: Arc<dom_render_compiler::bundler::client_npm::ClientNpmGraph>,
+    /// T-0148 · compiled island code by its content-addressed URL. On the world
+    /// for the same reason as `npm_chunks`: a dev reload swaps it.
+    island_assets: Arc<crate::renderer_runtime::IslandAssets>,
     /// MIDDLEWARE · 15.6 — the project's `src/middleware.ts`, when it has one.
     /// On the world rather than the process so a dev reload that edits the file
     /// swaps it with everything else.
@@ -2295,6 +2298,13 @@ impl AlbedoServerBuilder {
 
         let mut pipeline_binding = self.pipeline;
         let streaming_runtime = renderer.as_ref().map(|runtime| {
+            // T-0148 · after `build_hydration_blocks`, which fills the island
+            // assets and package chunks the id covers.
+            let compat = crate::renderer_runtime::compatibility_id(
+                runtime.manifest(),
+                runtime.island_assets(),
+                runtime.client_npm(),
+            );
             let state = StreamingAppState::new(
                 Arc::new(runtime.manifest().clone()),
                 services.clone(),
@@ -2318,6 +2328,7 @@ impl AlbedoServerBuilder {
             })
             .with_dev_mode(dev_mode_enabled)
             .with_hmr(hmr_enabled)
+            .with_compat(compat)
             // R1b · WT bridges bind their session to an identity here.
             .with_live_authority(crate::handlers::streaming::LiveAuthorityWiring {
                 registry: self.live.live_authority.clone(),
@@ -2621,6 +2632,12 @@ impl AlbedoServerBuilder {
                     .map(|runtime| runtime.client_npm().clone())
                     .unwrap_or_default(),
             ),
+            island_assets: Arc::new(
+                renderer
+                    .as_ref()
+                    .map(|runtime| runtime.island_assets().clone())
+                    .unwrap_or_default(),
+            ),
             middleware_plan,
             engine_pool: self.action_engine_pool.clone(),
         };
@@ -2822,6 +2839,16 @@ impl BootReport {
 }
 
 impl AlbedoServer {
+    /// T-0026 · test seam: the live-connection registry this server admits
+    /// SSE, PHOSPHOR and WebTransport opens through, so an in-process test can
+    /// install a [`crate::live_authority::Pause`] on a real HTTP open and count
+    /// what is left registered.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn live_authority(&self) -> Arc<crate::live_authority::LiveRegistry> {
+        self.state.live.live_authority.clone()
+    }
+
     /// The service, without connect info.
     ///
     /// ⚠️ **Serving this directly leaves SHUTTER unable to tell callers apart.**
@@ -4427,6 +4454,11 @@ async fn dispatch_routed(
         let live = state
             .live
             .register_live(crate::live_authority::LiveKind::Sse, request.headers());
+        state
+            .live
+            .live_authority
+            .checkpoint(crate::live_authority::Checkpoint::AfterRegister)
+            .await;
         let identity = state.live.identity(request.headers()).await;
         if let Err(refusal) = ration(
             state,
@@ -4453,6 +4485,11 @@ async fn dispatch_routed(
                     &page_path,
                 )
                 .await;
+                state
+                    .live
+                    .live_authority
+                    .checkpoint(crate::live_authority::Checkpoint::AfterMiddleware)
+                    .await;
                 let grants = page
                     .and_then(|page| {
                         resolve_route_topics(
@@ -4522,6 +4559,11 @@ async fn dispatch_routed(
         let live = state
             .live
             .register_live(crate::live_authority::LiveKind::Phosphor, request.headers());
+        state
+            .live
+            .live_authority
+            .checkpoint(crate::live_authority::Checkpoint::AfterRegister)
+            .await;
         let principal = state.live.identity(request.headers()).await;
 
         // Rationed against the principal when there is one — a trunk is per
@@ -5286,7 +5328,13 @@ async fn dispatch_routed(
         if let Some(response) = crate::handlers::albedo_assets::dispatch_client_npm_chunk(
             world.npm_chunks.as_ref(),
             path.as_str(),
-        ) {
+        )
+        .or_else(|| {
+            crate::handlers::albedo_assets::dispatch_island_asset(
+                world.island_assets.as_ref(),
+                path.as_str(),
+            )
+        }) {
             if let Err(refusal) = ration(
                 state,
                 peer,
@@ -8488,6 +8536,193 @@ mod tests {
         one.insert(axum::http::header::COOKIE, "a=1".parse().unwrap());
         join_cookie_fields(&mut one);
         assert_eq!(one.get(axum::http::header::COOKIE).unwrap(), "a=1");
+    }
+
+    #[test]
+    fn crumbled_cookie_boundary_cases_are_lossless_and_idempotent() {
+        use axum::http::{header::COOKIE, HeaderMap, HeaderValue};
+
+        let mut absent = HeaderMap::new();
+        absent.insert("x-control", HeaderValue::from_static("untouched"));
+        let original = absent.clone();
+        join_cookie_fields(&mut absent);
+        assert_eq!(absent, original);
+
+        let mut single = HeaderMap::new();
+        let mut value = HeaderValue::from_static("  a=1; b=2  ");
+        value.set_sensitive(true);
+        single.insert(COOKIE, value);
+        let original = single.clone();
+        join_cookie_fields(&mut single);
+        assert_eq!(single, original);
+        assert!(single[COOKIE].is_sensitive());
+
+        let mut fields = HeaderMap::new();
+        for value in ["", "  a=first  ", " ", "b=x=y; c=3", "a=last", ""] {
+            fields.append(COOKIE, HeaderValue::from_str(value).unwrap());
+        }
+        fields.insert("x-control", HeaderValue::from_static("untouched"));
+        join_cookie_fields(&mut fields);
+        assert_eq!(fields[COOKIE], "a=first; b=x=y; c=3; a=last");
+        assert_eq!(fields.get_all(COOKIE).iter().count(), 1);
+        assert_eq!(fields["x-control"], "untouched");
+        let once = fields.clone();
+        join_cookie_fields(&mut fields);
+        assert_eq!(fields, once);
+    }
+
+    #[test]
+    fn crumbled_cookie_invalid_fields_leave_every_original_field_intact() {
+        use axum::http::{header::COOKIE, HeaderMap, HeaderValue};
+
+        for bad_position in 0..3 {
+            let mut headers = HeaderMap::new();
+            for index in 0..3 {
+                let mut value = if index == bad_position {
+                    HeaderValue::from_bytes(b"bad=\xff").unwrap()
+                } else {
+                    HeaderValue::from_static("a=1")
+                };
+                value.set_sensitive(true);
+                headers.append(COOKIE, value);
+            }
+            headers.insert("x-control", HeaderValue::from_static("untouched"));
+            let original = headers.clone();
+            join_cookie_fields(&mut headers);
+            assert_eq!(headers, original);
+            assert!(headers.get_all(COOKIE).iter().all(|v| v.is_sensitive()));
+        }
+    }
+
+    #[test]
+    fn crumbled_cookie_large_field_list_keeps_order_and_all_bytes() {
+        use axum::http::{header::COOKIE, HeaderMap, HeaderValue};
+
+        let values: Vec<_> = (0..4096)
+            .map(|index| format!("k{index}=value{index}"))
+            .collect();
+        let mut headers = HeaderMap::new();
+        for value in &values {
+            headers.append(COOKIE, HeaderValue::from_str(value).unwrap());
+        }
+        join_cookie_fields(&mut headers);
+        assert_eq!(headers.get_all(COOKIE).iter().count(), 1);
+        assert_eq!(headers[COOKIE].to_str().unwrap(), values.join("; "));
+    }
+
+    #[tokio::test]
+    async fn crumbled_cookie_concurrent_form_posts_keep_sessions_separate() {
+        let server = AlbedoServerBuilder::new(AppConfig::default())
+            .register_form_action::<serde_json::Value, _, _>(
+                "cookie_review",
+                |_ctx, _form, _slots| async move { Ok(vec![]) },
+            )
+            .build()
+            .unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        for index in 0..12 {
+            let mut request = signed_form_submit(&server, "cookie_review", serde_json::json!({}));
+            let tab = request
+                .headers_mut()
+                .remove(axum::http::header::COOKIE)
+                .unwrap();
+            let mut tab = tab;
+            if index % 4 == 0 {
+                // Another tab's token must never authorize this signed payload.
+                let mut other = signed_form_submit(&server, "cookie_review", serde_json::json!({}));
+                tab = other
+                    .headers_mut()
+                    .remove(axum::http::header::COOKIE)
+                    .unwrap();
+            }
+            let auth = axum::http::HeaderValue::from_static("__Host-albedo_session=unrelated");
+            let fields = if index % 2 == 0 {
+                [auth, tab]
+            } else {
+                [tab, auth]
+            };
+            for field in fields {
+                request
+                    .headers_mut()
+                    .append(axum::http::header::COOKIE, field);
+            }
+            let router = server.router();
+            tasks.spawn(async move {
+                let response = router.oneshot(request).await.unwrap();
+                let expected = if index % 4 == 0 {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::OK
+                };
+                assert_eq!(response.status(), expected, "request {index}");
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn crumbled_cookie_https_h2_edge_joins_before_an_observer_router() {
+        use axum::http::header::COOKIE;
+
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls");
+        let tls = crate::tls::server_config_from_files(
+            &fixtures.join("localhost-cert.pem"),
+            &fixtures.join("localhost-key.pem"),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // This router deliberately has no dispatch fallback: it isolates serve_one's join.
+        let router = axum::Router::new().route(
+            "/",
+            axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                assert_eq!(headers.get_all(COOKIE).iter().count(), 1);
+                headers[COOKIE].to_str().unwrap().to_string()
+            }),
+        );
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(serve_connections(
+            listener,
+            router,
+            Some(tls),
+            async {
+                let _ = stopped.await;
+            },
+            Duration::from_secs(1),
+            CONNECTION_TIMEOUTS,
+        ));
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .http2_prior_knowledge()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let mut requests = tokio::task::JoinSet::new();
+        for index in 0..16 {
+            let client = client.clone();
+            requests.spawn(async move {
+                let response = client
+                    .get(format!("https://{addr}/"))
+                    .header(COOKIE, format!("tab={index}"))
+                    .header(COOKIE, format!("auth={index}"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.version(), axum::http::Version::HTTP_2);
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    response.text().await.unwrap(),
+                    format!("tab={index}; auth={index}")
+                );
+            });
+        }
+        while let Some(result) = requests.join_next().await {
+            result.unwrap();
+        }
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
     }
 
     /// Builds the action POST a browser would send for

@@ -383,8 +383,8 @@ impl ClientNpmGraph {
         paths.iter().map(|path| self.react.get(path)).collect()
     }
 
-    /// The inline script that names a React island to the bridge, inside the
-    /// layouts' providers.
+    /// What the bridge mounts a React island with, inside the layouts'
+    /// providers: the `react` field of its hydration descriptor (T-0147).
     #[must_use]
     pub fn react_registration(
         &self,
@@ -392,7 +392,7 @@ impl ClientNpmGraph {
         component_id: u64,
         providers: &[String],
         route: &str,
-    ) -> Option<String> {
+    ) -> Option<serde_json::Value> {
         let providers = self.providers(providers)?;
         Some(
             self.react

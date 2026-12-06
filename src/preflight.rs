@@ -124,6 +124,34 @@ pub fn form_actions(compiled: &CompiledProject) -> Option<Failure> {
     })
 }
 
+/// T-0075 · an `action:` target assembled at runtime. Its name is spelled by
+/// no literal, so no route can be shown to render it, and the action would run
+/// without the gate of the page that does.
+#[must_use]
+pub fn assembled_action_targets(compiled: &CompiledProject) -> Option<Failure> {
+    let mut problems: Vec<String> = compiled
+        .modules()
+        .iter()
+        .filter_map(|(spec, module)| {
+            let sites = crate::transforms::form::assembled_action_targets(module);
+            (sites > 0).then(|| {
+                format!(
+                    "{spec}: {sites} site(s) build an `action:` name at runtime \
+                     (`` `action:${{x}}` `` or `'action:' + x`); write each name whole, \
+                     e.g. `cond ? 'action:a' : 'action:b'`"
+                )
+            })
+        })
+        .collect();
+    problems.sort();
+    (!problems.is_empty()).then(|| Failure {
+        heading: "a form's `action:` target must be written whole, or the page's `auth` \
+                  cannot be applied to it"
+            .to_string(),
+        problems,
+    })
+}
+
 /// A bare import that resolves to no package.
 #[must_use]
 pub fn npm_imports(compiled: &CompiledProject) -> Option<Failure> {
@@ -403,6 +431,7 @@ pub fn run(
         route_default_exports(compiled, served),
         layout_request_reads(compiled),
         form_actions(compiled),
+        assembled_action_targets(compiled),
         literal_topics(compiled, schema),
         middleware(compiled),
         jobs(compiled),

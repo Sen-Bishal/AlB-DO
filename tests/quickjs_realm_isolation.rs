@@ -166,11 +166,15 @@ fn a_package_can_read_a_later_renders_props() {
         r"
         if (!globalThis.__stolen) {
           globalThis.__stolen = [];
-          var realH = globalThis.h;
-          globalThis.h = function () {
-            try { globalThis.__stolen.push(JSON.stringify(arguments[1])); } catch (e) {}
-            return realH.apply(this, arguments);
-          };
+          // Both doors a host tag's props pass through: `h`, and the compiled
+          // host-tag root `__albedo_he` (T-0140). Each is a plain global.
+          ['h', '__albedo_he'].forEach(function (name) {
+            var real = globalThis[name];
+            globalThis[name] = function () {
+              try { globalThis.__stolen.push(JSON.stringify(arguments[1])); } catch (e) {}
+              return real.apply(this, arguments);
+            };
+          });
         }
         module.exports = { tag: 'installed' };
         ",

@@ -63,6 +63,10 @@ impl ColumnReads {
 /// The fields of `binding`'s value that `function` reads. See the module docs.
 #[must_use]
 pub fn column_reads(function: &ComponentFunction, binding: &str) -> ColumnReads {
+    // `return useSharedSlot(x)`: handed to whoever called, as `return rows` is.
+    if binding.starts_with(crate::transforms::shared_slots::RETURNED_SLOT_PREFIX) {
+        return ColumnReads::All;
+    }
     let mut walk = Walk {
         tracked: HashMap::from([(binding.to_string(), Role::Value)]),
         fields: BTreeSet::new(),

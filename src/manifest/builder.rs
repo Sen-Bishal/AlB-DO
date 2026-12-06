@@ -603,6 +603,23 @@ impl<'a> ManifestBuilder<'a> {
                 .into_iter()
                 .filter(|entry| seen.insert(entry.name.clone())),
         );
+        // T-0075 (review 2) · every `action:NAME` literal a rendered module
+        // spells, so a form whose target is bound through a constant, a
+        // conditional or a helper keeps this route's gate. Sorted per module,
+        // modules in walk order: byte-stable.
+        for module in modules
+            .iter()
+            .filter_map(|spec| compiled.project.module(spec))
+        {
+            for name in crate::transforms::form::action_names_in_module(module) {
+                if seen.insert(name.clone()) {
+                    out.push(RouteActionEntry {
+                        action_id: allocate_form_action_id(&name),
+                        name,
+                    });
+                }
+            }
+        }
         out
     }
 

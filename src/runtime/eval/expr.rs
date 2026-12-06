@@ -71,6 +71,12 @@ pub struct ParsedModule {
     /// imports and destructured declarations are here and in no other field.
     /// A name in this set is never the JavaScript global it spells.
     pub module_bindings: std::collections::HashSet<String>,
+    /// `export { a as b } from "./x"`: exported name → where it comes from.
+    pub reexports: HashMap<String, ImportBinding>,
+    /// `export * from "./x"`, in source order.
+    pub star_reexports: Vec<String>,
+    /// `import * as ns from "./x"`: local name → source.
+    pub namespaces: HashMap<String, String>,
 }
 
 /// Collects the names a module binds outside its function bodies. A name bound
@@ -159,6 +165,9 @@ pub fn parse_module(source: &str, file_path: &Path) -> Result<ParsedModule> {
         shared_slot_sites,
         shared_slot_keys,
         module_bindings,
+        reexports: HashMap::new(),
+        star_reexports: Vec::new(),
+        namespaces: HashMap::new(),
     };
     let mut synthetic_index = 0usize;
 
@@ -193,9 +202,41 @@ pub fn parse_module(source: &str, file_path: &Path) -> Result<ParsedModule> {
                                     },
                                 );
                             }
-                            ImportSpecifier::Namespace(_) => {}
+                            ImportSpecifier::Namespace(namespace) => {
+                                parsed
+                                    .namespaces
+                                    .insert(namespace.local.sym.to_string(), source.clone());
+                            }
                         }
                     }
+                }
+                ModuleDecl::ExportNamed(named) => {
+                    let Some(src) = named.src.as_ref() else {
+                        continue;
+                    };
+                    let source = src.value.to_string();
+                    for specifier in &named.specifiers {
+                        if let ExportSpecifier::Named(spec) = specifier {
+                            let Some(local) = module_export_name_to_string(&spec.orig) else {
+                                continue;
+                            };
+                            let exported = spec
+                                .exported
+                                .as_ref()
+                                .and_then(module_export_name_to_string)
+                                .unwrap_or_else(|| local.clone());
+                            parsed.reexports.insert(
+                                exported,
+                                ImportBinding {
+                                    source: source.clone(),
+                                    export_name: local,
+                                },
+                            );
+                        }
+                    }
+                }
+                ModuleDecl::ExportAll(all) => {
+                    parsed.star_reexports.push(all.src.value.to_string());
                 }
                 ModuleDecl::ExportDecl(export_decl) => match export_decl.decl {
                     Decl::Fn(fn_decl) => {

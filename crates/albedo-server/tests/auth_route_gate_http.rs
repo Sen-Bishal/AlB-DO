@@ -444,6 +444,29 @@ async fn a_gated_route_refuses_the_live_lane_and_its_action_to_a_stranger() {
         "control: the render"
     );
 
+    // T-0074: the real principal must survive either HTTP cookie-field order.
+    for fields in [[&form.cookie, &session], [&session, &form.cookie]] {
+        let response = client
+            .get(format!("{base}/dash"))
+            .header("cookie", fields[0])
+            .header("cookie", fields[1])
+            .send()
+            .await
+            .expect("split-cookie request responds");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    // A wrong CSRF token must remain refused after normalization, even signed in.
+    let refused = client
+        .post(format!("{base}/_albedo/auth/logout-all"))
+        .header("cookie", &session)
+        .header("cookie", &form.cookie)
+        .form(&[("_csrf", "wrong-token"), ("_albedo_return", "/")])
+        .send()
+        .await
+        .expect("bad CSRF request responds");
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
     let (lane, _signed_in_trunk) = open_lane(&client, &base, Some(&both_cookies)).await;
     let outcome = subscribe(&client, &base, &lane, &["/", "/dash"], Some(&both_cookies)).await;
     assert!(
@@ -535,7 +558,8 @@ async fn a_gated_route_refuses_the_live_lane_and_its_action_to_a_stranger() {
 
     let everywhere = client
         .post(format!("{base}/_albedo/auth/logout-all"))
-        .header("cookie", &both_cookies)
+        .header("cookie", &session)
+        .header("cookie", &form.cookie)
         .form(&[
             ("_csrf", form.csrf.as_str()),
             ("_albedo_return", form.return_path.as_str()),

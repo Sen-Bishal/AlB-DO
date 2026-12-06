@@ -226,7 +226,7 @@ async fn get(url: &str) -> (StatusCode, Vec<u8>) {
     (status, response.bytes().await.expect("body").to_vec())
 }
 
-const CSRF_OPEN: &str = "globalThis.__ALBEDO_CSRF__=\"";
+const CSRF_OPEN: &str = "\"csrf\":\"";
 
 /// The per-session token in a page, if it carries the CSRF bootstrap, and the
 /// page with it blanked. A page of static markup carries none: it ships no

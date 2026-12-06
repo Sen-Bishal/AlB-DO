@@ -282,7 +282,7 @@ pub(crate) fn build_append_returning(
     record: &Map<String, Value>,
 ) -> Result<(String, Vec<SqlValue>, bool)> {
     let (sql, params) = build_append(table, record)?;
-    let selected = selected_columns(query);
+    let selected = selected_columns(table, query);
     let returned = match &selected {
         Some(columns) => format!("{key_column}, {columns}"),
         None => key_column.to_string(),
@@ -295,15 +295,32 @@ pub(crate) fn build_append_returning(
 }
 
 /// What `query` selects, when that is plain columns of its one table (or `*`).
-fn selected_columns(query: &str) -> Option<String> {
+fn selected_columns(table: &str, query: &str) -> Option<String> {
     let lower = query.to_ascii_lowercase();
     let start = lower.trim_start().strip_prefix("select ")?;
     let at = query.len() - start.len();
     let end = at + start.find(" from ")?;
+    let source = lower.get(end..)?.strip_prefix(" from ")?;
+    let source_end = [" where ", " order by "]
+        .iter()
+        .filter_map(|clause| source.find(clause))
+        .min()
+        .unwrap_or(source.len());
+    // Joined or aliased sources can expose columns the inserted table lacks.
+    if !source.get(..source_end)?.trim().eq_ignore_ascii_case(table) {
+        return None;
+    }
     let items: Vec<&str> = query.get(at..end)?.split(',').map(str::trim).collect();
     items
         .iter()
-        .all(|item| *item == "*" || is_safe_identifier(item))
+        .all(|item| {
+            *item == "*"
+                || (is_safe_identifier(item)
+                    && !matches!(
+                        item.to_ascii_lowercase().as_str(),
+                        "current_timestamp" | "current_time" | "current_date"
+                    ))
+        })
         .then(|| items.join(", "))
 }
 
@@ -320,7 +337,8 @@ fn returned_record(
     fields: &std::collections::BTreeMap<String, crate::forge::declare::FieldSpec>,
 ) -> Option<Value> {
     let mut object = Map::new();
-    for (index, column) in columns.iter().enumerate() {
+    // The leading key is for authorship; only the SELECT projection is public.
+    for (index, column) in columns.iter().enumerate().skip(1) {
         let stored = row.get(index)?;
         // Blobs have no JSON form and no declared type that produces them;
         // refusing keeps the fast path from inventing one.
@@ -2599,6 +2617,17 @@ mod substrate_tests {
             returning("SELECT t.id FROM t JOIN u"),
             Some("id".to_string())
         );
+    }
+
+    #[test]
+    fn keyword_expressions_do_not_claim_to_be_plain_columns() {
+        let record = serde_json::from_value(json!({"name":"x"})).unwrap();
+        for expression in ["CURRENT_TIMESTAMP", "CURRENT_TIME", "CURRENT_DATE"] {
+            let query = format!("SELECT id, name, {expression} FROM t ORDER BY id");
+            let (sql, _, whole) = build_append_returning("t", "id", &query, &record).unwrap();
+            assert!(!whole, "{expression} is an expression, not a stored column");
+            assert!(sql.ends_with(" RETURNING id"));
+        }
     }
 
     /// Item 6 · the two JSON conversions must agree about a declared type.

@@ -246,9 +246,19 @@ export default function Counter() {{
             .find(|n| n["component_id"] == "Counter")
             .unwrap();
         let chunk_path = node["bundle_path"].as_str().unwrap();
-        // A3 sends client component code inline; bundle_path names a legacy
+        // A3 sends client component code at a content-addressed URL
+        // (T-0148: `/_albedo/i/<hash>.js`); bundle_path names a legacy
         // artifact that the production server no longer loads.
-        let chunk = html.split("<script").skip(1).collect::<String>();
+        let mut chunk = String::new();
+        for script in html.split("<script").skip(1) {
+            let opening = script.split('>').next().unwrap();
+            if let Some(rest) = opening.split("src=\"").nth(1) {
+                let src = rest.split('"').next().unwrap();
+                if src.starts_with("/_albedo/i/") {
+                    chunk.push_str(&review_get(&client, &base, src).await);
+                }
+            }
+        }
         assert!(
             chunk.contains(&format!("hydrated-{label}"))
                 && chunk.contains(&format!("effect-{label}")),
@@ -691,18 +701,24 @@ async fn sibling_layout_client_code_and_boundaries_stay_isolated_after_process_k
                     assert!(body.contains(&format!("r4-page-{label}-{id}")), "{body}");
                 }
                 assert!(!body.contains(&format!("r4-boundary-{other}")), "{body}");
-                let scripts = body.split("<script").skip(1).collect::<String>();
+                // The page's client code: what it carries inline, and (T-0148)
+                // its islands' code at their content-addressed URLs.
+                let mut scripts = body.split("<script").skip(1).collect::<String>();
+                for script in body.split("<script").skip(1) {
+                    let opening = script.split('>').next().unwrap();
+                    if let Some(rest) = opening.split("src=\"").nth(1) {
+                        let src = rest.split('"').next().unwrap();
+                        let fetched = review_get(&client, &base, src).await;
+                        if src.starts_with("/_albedo/i/") {
+                            scripts.push_str(&fetched);
+                        }
+                    }
+                }
                 assert!(scripts.contains(&format!("r4-effect-{label}")), "{scripts}");
                 assert!(
                     !scripts.contains(&format!("r4-effect-{other}")),
                     "{scripts}"
                 );
-                for script in body.split("<script").skip(1) {
-                    let opening = script.split('>').next().unwrap();
-                    if let Some(rest) = opening.split("src=\"").nth(1) {
-                        review_get(&client, &base, rest.split('"').next().unwrap()).await;
-                    }
-                }
             });
         }
         while let Some(result) = requests.join_next().await {

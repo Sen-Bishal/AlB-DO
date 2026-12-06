@@ -122,6 +122,10 @@ struct BytecodeStore {
 
 impl BytecodeStore {
     fn insert(&mut self, key: u64, bytes: Vec<u8>) -> Arc<Vec<u8>> {
+        // Bigger than the whole store: used, never kept, and evicts nothing.
+        if bytes.len() > BYTECODE_STORE_CAP_BYTES {
+            return Arc::new(bytes);
+        }
         while self.resident + bytes.len() > BYTECODE_STORE_CAP_BYTES {
             let Some(oldest) = self.order.pop_front() else {
                 break;
@@ -189,6 +193,9 @@ pub(crate) fn compiled_script<E>(
         return Ok(Arc::clone(script));
     }
     let script: Arc<str> = compile()?.into();
+    if script.len() > SCRIPT_STORE_CAP_BYTES {
+        return Ok(script);
+    }
     let mut store = lock();
     while store.resident + script.len() > SCRIPT_STORE_CAP_BYTES {
         let Some(oldest) = store.order.pop_front() else {
@@ -1005,6 +1012,50 @@ pub(crate) fn stack_starts_here(ctx: &rquickjs::Ctx<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn oversized_bytecode_is_usable_without_exceeding_the_store_cap() {
+        let mut store = BytecodeStore::default();
+        store.insert(1, vec![1; 16]);
+        let oversized = store.insert(2, vec![2; BYTECODE_STORE_CAP_BYTES + 1]);
+        assert_eq!(oversized.len(), BYTECODE_STORE_CAP_BYTES + 1);
+        assert!(store.resident <= BYTECODE_STORE_CAP_BYTES);
+        assert!(store.get(2).is_none());
+        assert!(store.get(1).is_some(), "an uncacheable entry must not evict usable ones");
+    }
+
+    #[test]
+    fn bytecode_eviction_is_fifo_and_forgetting_keeps_accounting_exact() {
+        let mut store = BytecodeStore::default();
+        let half = BYTECODE_STORE_CAP_BYTES / 2;
+        store.insert(1, vec![0; half]);
+        store.insert(2, vec![0; half]);
+        assert!(store.get(1).is_some());
+        store.insert(3, vec![0; half]);
+        assert!(store.get(1).is_none(), "reading an entry must not turn FIFO into LRU");
+        assert!(store.get(2).is_some());
+        assert_eq!(store.resident, BYTECODE_STORE_CAP_BYTES);
+        store.forget(2);
+        store.forget(2);
+        assert_eq!(store.resident, half);
+        assert_eq!(store.order.iter().copied().collect::<Vec<_>>(), vec![3]);
+        store.insert(3, vec![0; 8]);
+        assert_eq!(store.resident, 8);
+        assert_eq!(store.order.iter().copied().collect::<Vec<_>>(), vec![3]);
+    }
+
+    #[test]
+    fn oversized_project_script_is_returned_without_exceeding_the_store_cap() {
+        let specifier = "review/oversized-project-script.tsx";
+        let source = "x".repeat(SCRIPT_STORE_CAP_BYTES + 1);
+        let hash = stable_source_hash(&source);
+        let script = compiled_script::<()>(specifier, hash, || Ok(source)).unwrap();
+        assert_eq!(script.len(), SCRIPT_STORE_CAP_BYTES + 1);
+        let store = SCRIPT_STORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(store.resident <= SCRIPT_STORE_CAP_BYTES);
+        assert!(!store.scripts.contains_key(&(specifier.to_string(), hash)));
+    }
 
     #[test]
     fn recording_the_same_specifier_updates_in_place_and_keeps_its_position() {

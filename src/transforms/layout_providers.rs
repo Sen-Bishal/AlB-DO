@@ -179,33 +179,21 @@ impl Sharer {
 }
 
 /// Does this draw something it was given as children?
-fn draws_children<N: VisitWith<DrawsChildren>>(node: &N) -> bool {
-    let mut found = DrawsChildren(false);
-    node.visit_with(&mut found);
-    found.0
-}
-
-struct DrawsChildren(bool);
-
-impl Visit for DrawsChildren {
-    fn visit_jsx_expr_container(&mut self, container: &JSXExprContainer) {
-        if let JSXExpr::Expr(expr) = &container.expr {
-            self.0 |= match expr.as_ref() {
-                Expr::Ident(ident) => &*ident.sym == "children",
-                Expr::Member(member) => {
-                    matches!(&member.prop, MemberProp::Ident(prop) if &*prop.sym == "children")
-                }
-                _ => false,
-            };
-        }
-        container.visit_children_with(self);
-    }
+fn draws_children<N: VisitWith<Finder>>(node: &N, param: Option<&Pat>) -> bool {
+    let mut finder = Finder::default();
+    finder.within(swc_common::DUMMY_SP, param, |finder| {
+        node.visit_with(finder);
+    });
+    finder.found.is_some()
 }
 
 impl VisitMut for Sharer {
     fn visit_mut_fn_decl(&mut self, function: &mut swc_ecma_ast::FnDecl) {
         let name = function.ident.sym.to_string();
-        let draws = draws_children(&function.function.body);
+        let draws = draws_children(
+            &function.function.body,
+            function.function.params.first().map(|param| &param.pat),
+        );
         self.within(Some(name), draws, |this| {
             function.function.visit_mut_children_with(this);
         });
@@ -213,7 +201,10 @@ impl VisitMut for Sharer {
 
     fn visit_mut_fn_expr(&mut self, function: &mut swc_ecma_ast::FnExpr) {
         let name = function.ident.as_ref().map(|ident| ident.sym.to_string());
-        let draws = draws_children(&function.function.body);
+        let draws = draws_children(
+            &function.function.body,
+            function.function.params.first().map(|param| &param.pat),
+        );
         self.within(
             name.or_else(|| Some("default".to_string())),
             draws,
@@ -228,7 +219,7 @@ impl VisitMut for Sharer {
         };
         match (declarator.init.as_deref_mut(), self.component.is_none()) {
             (Some(Expr::Arrow(arrow)), true) => {
-                let draws = draws_children(&arrow.body);
+                let draws = draws_children(&arrow.body, arrow.params.first());
                 self.within(name, draws, |this| arrow.visit_mut_children_with(this));
             }
             _ => declarator.visit_mut_children_with(self),

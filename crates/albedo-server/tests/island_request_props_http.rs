@@ -318,16 +318,17 @@ async fn every_island_renders_its_own_requests_params_and_user() {
         assert_no_carried_placeholder(&two, second);
     }
 
-    // A binding-mode island is wired by exactly one script — the one rendered
-    // for this request, not that one beside the boot render's.
+    // A binding-mode island is wired by exactly one install — the one rendered
+    // for this request, not that one beside the boot render's. T-0148: an
+    // install is a JSON block, not an inline `boot(…)` call.
     let counter = page(&client, &base, "/counter/7", None).await;
     assert_eq!(
-        counter.matches("__albedoReactive.boot(").count(),
+        counter.matches("data-albedo-reactive>").count(),
         1,
         "{counter}"
     );
     assert!(
-        counter.contains(r"counter 7<\/p>"),
+        counter.contains(r"counter 7</p>"),
         "the install carries this request's markup"
     );
 

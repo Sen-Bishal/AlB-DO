@@ -255,6 +255,18 @@ mod tests {
             include_str!("../../assets/albedo-client.js"),
         ),
         (
+            "albedo-island-roots.js",
+            include_str!("../../assets/albedo-island-roots.js"),
+        ),
+        (
+            "albedo-reactive.js",
+            include_str!("../../assets/albedo-reactive.js"),
+        ),
+        (
+            "albedo-react-bridge.js",
+            include_str!("../../assets/albedo-react-bridge.js"),
+        ),
+        (
             "albedo-error-overlay.js",
             include_str!("../../assets/albedo-error-overlay.js"),
         ),

@@ -1703,9 +1703,28 @@ fn derive_page(pattern: &str, route: &RouteManifest) -> PageExposure {
         audience: Audience::from_route(&route.auth),
         reads,
         islands,
-        runtime: shell_scripts(&route.shell),
+        runtime: page_scripts(route),
         actions,
     }
+}
+
+/// The `/_albedo/…` scripts a page loads: its shell's, plus (T-0147) the
+/// route-entry owner every page with an island loads — hydrated or serve-wired
+/// alike. The rest of the closing block (`client.js`, island code, the binding
+/// driver, package chunks) is not listed yet: deriving the list from rendered
+/// pages is T-0101.
+fn page_scripts(route: &RouteManifest) -> Vec<String> {
+    let mut scripts = shell_scripts(&route.shell);
+    let hydrates = route
+        .tier_c
+        .iter()
+        .any(|node| node.hydration_mode != crate::manifest::schema::HydrationMode::None);
+    let owner = "island-roots.js".to_string();
+    if hydrates && !scripts.contains(&owner) {
+        scripts.push(owner);
+        scripts.sort();
+    }
+    scripts
 }
 
 /// Every component with inline `on*` handlers that reach past the browser.
@@ -3669,8 +3688,20 @@ mod tests {
             doc.contains("runtime `link-forms.js`, `runtime.js`, `wt-bootstrap.js`"),
             "{doc}"
         );
+        // T-0147 · a page with a hydrating island also loads its route-entry owner.
+        assert_eq!(
+            exposure
+                .pages
+                .iter()
+                .find(|p| p.route == "/")
+                .unwrap()
+                .runtime,
+            vec!["island-roots.js"]
+        );
         assert!(
-            doc.contains("| `/` | anyone | nothing | island `Counter` |"),
+            doc.contains(
+                "| `/` | anyone | nothing | island `Counter`<br>runtime `island-roots.js` |"
+            ),
             "{doc}"
         );
         assert!(

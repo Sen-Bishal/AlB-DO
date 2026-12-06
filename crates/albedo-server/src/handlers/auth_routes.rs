@@ -210,10 +210,15 @@ pub struct AuthRequest<'a> {
 /// R1b · close the live connections of exactly the sessions a store call
 /// deleted. Call **after** the commit, and only when it succeeded: a session
 /// minted after the commit is not in `deleted`, so its connections survive.
-pub(crate) fn close_deleted_sessions(
+pub(crate) async fn close_deleted_sessions(
     request: &AuthRequest<'_>,
     deleted: &[dom_render_compiler::auth::session::TokenHash],
 ) {
+    // T-0026 · test seam: the commit is done, the scan has not run.
+    request
+        .live
+        .checkpoint(crate::live_authority::Checkpoint::BeforeTokenScan)
+        .await;
     let closed = request.live.close_tokens(deleted);
     if closed > 0 {
         debug!(target: "albedo.auth", closed, "live connections of ended sessions closed");
@@ -318,7 +323,7 @@ async fn unlink(request: &AuthRequest<'_>, form: &FormBody, back: &ReturnPath) -
             sessions_ended,
             ended,
         }) => {
-            close_deleted_sessions(request, &ended);
+            close_deleted_sessions(request, &ended).await;
             debug!(target: "albedo.auth", provider, sessions_ended, "sign-in method disconnected");
             see_other(back)
         }
@@ -583,7 +588,7 @@ async fn logout(request: &AuthRequest<'_>, back: &ReturnPath) -> Response<Body> 
                 debug!(target: "albedo.auth", rows, "session revoked");
                 // R1b · only after a successful delete: a failed one ended
                 // nothing, so it closes nothing.
-                close_deleted_sessions(request, std::slice::from_ref(token));
+                close_deleted_sessions(request, std::slice::from_ref(token)).await;
             }
             Err(err) => warn!(target: "albedo.auth", %err, "session revocation failed"),
         }
@@ -610,7 +615,7 @@ async fn logout_all(request: &AuthRequest<'_>, back: &ReturnPath) -> Response<Bo
         match store::revoke_all_sessions(request.auth.substrate().as_ref(), &principal.id).await {
             Ok(deleted) => {
                 debug!(target: "albedo.auth", rows = deleted.len(), "every session revoked");
-                close_deleted_sessions(request, &deleted);
+                close_deleted_sessions(request, &deleted).await;
             }
             Err(err) => warn!(target: "albedo.auth", %err, "revoking every session failed"),
         }
@@ -654,7 +659,7 @@ pub(crate) async fn open_session(
             // admitted under a session that no longer exists. The new token's
             // connections do not exist yet; a failed rotation never gets here.
             if let Some(old) = request.identity.token() {
-                close_deleted_sessions(request, std::slice::from_ref(old));
+                close_deleted_sessions(request, std::slice::from_ref(old)).await;
             }
             token
         }

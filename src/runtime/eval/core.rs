@@ -2378,24 +2378,51 @@ impl ComponentProject {
         importer: &str,
         import: &crate::runtime::eval::ImportBinding,
     ) -> Option<(String, String)> {
-        let mut from = importer.to_string();
-        let mut import = import.clone();
-        // A barrel of barrels, not a cycle.
-        for _ in 0..8 {
-            let target = self.resolve_import(&from, &import.source)?;
-            let module = self.modules.get(&target)?;
-            let name = if import.export_name == "default" {
-                module.default_export.clone()?
-            } else {
-                import.export_name.clone()
-            };
-            if module.functions.contains_key(&name) {
-                return Some((target, name));
-            }
-            import = module.imports.get(&name)?.clone();
-            from = target;
+        let mut seen = std::collections::HashSet::new();
+        self.exported_function_from(importer, import, &mut seen)
+    }
+
+    /// [`Self::exported_function`], remembering the `(module, name)` pairs it has
+    /// been through, so a barrel cycle ends instead of going round.
+    fn exported_function_from(
+        &self,
+        from: &str,
+        import: &crate::runtime::eval::ImportBinding,
+        seen: &mut std::collections::HashSet<(String, String)>,
+    ) -> Option<(String, String)> {
+        let target = self.resolve_import(from, &import.source)?;
+        let module = self.modules.get(&target)?;
+        let name = if import.export_name == "default" {
+            module.default_export.clone()?
+        } else {
+            import.export_name.clone()
+        };
+        if !seen.insert((target.clone(), name.clone())) {
+            return None;
         }
-        None
+        if module.functions.contains_key(&name) {
+            return Some((target, name));
+        }
+        // Imported, then exported; or re-exported directly; or under `export *`.
+        let named = module
+            .imports
+            .get(&name)
+            .or_else(|| module.reexports.get(&name));
+        if let Some(next) = named {
+            return self.exported_function_from(&target, next, seen);
+        }
+        module.star_reexports.iter().find_map(|source| {
+            let next = crate::runtime::eval::ImportBinding {
+                source: source.clone(),
+                export_name: name.clone(),
+            };
+            self.exported_function_from(&target, &next, seen)
+        })
+    }
+
+    /// The source a namespace imported into `importer` as `local` comes from.
+    pub(crate) fn namespace_source(&self, importer: &str, local: &str) -> Option<String> {
+        self.modules.get(importer)?.namespaces.get(local).cloned()
     }
 
     pub fn module_source(&self, specifier: &str) -> Option<&str> {

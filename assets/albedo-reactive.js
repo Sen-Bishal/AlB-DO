@@ -290,26 +290,37 @@
       for (var lidx in pendingLists) { reconcileList(listFns[lidx]); }
     };
 
-    // Register text + attr bindings before events so the first interaction's
-    // SlotSet already has its target sites.
-    for (var t = 0; t < texts.length; t++) {
-      vm.applyInstruction({ op: 'SetTextRef', stableId: texts[t].stableId, slotId: vmSlot(texts[t].slotId) });
-    }
-    for (var a = 0; a < attrs.length; a++) {
-      vm.applyInstruction({
-        op: 'SetAttrRef',
-        stableId: attrs[a].stableId,
-        attr: attrs[a].attr,
-        slotId: vmSlot(attrs[a].slotId),
-      });
-    }
-    for (var e = 0; e < events.length; e++) {
-      vm.applyInstruction({
-        op: 'BindEvent',
-        stableId: events[e].stableId,
-        eventId: eventId[events[e].event],
-        proxyId: events[e].proxyId,
-      });
+    try {
+      // Register text + attr bindings before events so the first interaction's
+      // SlotSet already has its target sites.
+      for (var t = 0; t < texts.length; t++) {
+        vm.applyInstruction({ op: 'SetTextRef', stableId: texts[t].stableId, slotId: vmSlot(texts[t].slotId) });
+      }
+      for (var a = 0; a < attrs.length; a++) {
+        vm.applyInstruction({
+          op: 'SetAttrRef',
+          stableId: attrs[a].stableId,
+          attr: attrs[a].attr,
+          slotId: vmSlot(attrs[a].slotId),
+        });
+      }
+      for (var e = 0; e < events.length; e++) {
+        vm.applyInstruction({
+          op: 'BindEvent',
+          stableId: events[e].stableId,
+          eventId: eventId[events[e].event],
+          proxyId: events[e].proxyId,
+        });
+      }
+    } finally {
+      // T-0148 · every listener above has captured this island's router, so the
+      // VM's dispatcher goes back to what it was. Left installed, each island
+      // wrapped the last one: a chain that held every island the tab ever
+      // installed — state, handlers and all — for the life of the tab, and that
+      // a soft navigation would only lengthen. Now a router lives exactly as long
+      // as the listeners that hold it, which is as long as its island's DOM.
+      // Restore even if a missing anchor aborts an install.
+      vm.eventDispatcher = priorDispatcher;
     }
 
     // Paint derived bindings once from initial state. SSR can't always render a
@@ -348,15 +359,43 @@
     if (global.__bakabox) drainReactiveQueue(global.__bakabox);
   }
 
+  // T-0148 · a page carries each island's install as an inert JSON block,
+  // `<script type="application/json" data-albedo-reactive>`, not an inline
+  // `boot(…)` call. Queue every block under `scope` not yet taken, in document
+  // order, and mark it taken so a second drain cannot install it twice. A soft
+  // navigation calls this (through `drainReactiveQueue`) on the new document.
+  function collectInstallBlocks(scope) {
+    if (!scope || typeof scope.querySelectorAll !== 'function') return;
+    var blocks = scope.querySelectorAll('script[data-albedo-reactive]');
+    for (var i = 0; i < blocks.length; i++) {
+      var block = blocks[i];
+      if (block.getAttribute('data-albedo-booted') === 'true') continue;
+      block.setAttribute('data-albedo-booted', 'true');
+      var payload;
+      try {
+        payload = JSON.parse(block.textContent || 'null');
+      } catch (err) {
+        if (global.console && typeof global.console.error === 'function') {
+          global.console.error('ALBEDO reactive install unreadable', err);
+        }
+        continue;
+      }
+      if (payload) {
+        (global.__ALBEDO_REACTIVE_QUEUE || (global.__ALBEDO_REACTIVE_QUEUE = [])).push(payload);
+      }
+    }
+  }
+
   // Install every queued reactive payload against `vm` (the shared bakabox).
   // Shift-and-install so a redundant drain — e.g. `boot`'s eager path racing
   // the module bootstrap — finds an empty queue and can't double-install an
   // island (which would double-bind its events).
   function drainReactiveQueue(vm) {
     if (!vm) return;
+    var doc = global.document;
+    collectInstallBlocks(doc);
     var queue = global.__ALBEDO_REACTIVE_QUEUE;
     if (!queue || !queue.length) return;
-    var doc = global.document;
     var root = doc ? doc.body || doc.documentElement || doc : undefined;
     while (queue.length) {
       installReactiveRuntime({ vm: vm, payload: queue.shift(), root: root });
@@ -368,6 +407,7 @@
     formatSlotValue: formatSlotValue,
     boot: boot,
     drainReactiveQueue: drainReactiveQueue,
+    collectInstallBlocks: collectInstallBlocks,
   };
 
   global.__albedoReactive = api;

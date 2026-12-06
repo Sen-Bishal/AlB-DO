@@ -675,6 +675,13 @@ fn visit_stmt_for_jsx(stmt: &Stmt, sink: &mut Vec<FormExtract>, in_list: bool) {
                 visit_stmt_for_jsx(s, sink, in_list);
             }
         }
+        Stmt::If(branch) => {
+            visit_expr_for_jsx(&branch.test, sink, in_list);
+            visit_stmt_for_jsx(&branch.cons, sink, in_list);
+            if let Some(alternate) = &branch.alt {
+                visit_stmt_for_jsx(alternate, sink, in_list);
+            }
+        }
         Stmt::Decl(Decl::Var(var)) => {
             for d in &var.decls {
                 if let Some(init) = &d.init {
@@ -700,6 +707,10 @@ fn visit_expr_for_jsx(expr: &Expr, sink: &mut Vec<FormExtract>, in_list: bool) {
         Expr::Cond(c) => {
             visit_expr_for_jsx(&c.cons, sink, in_list);
             visit_expr_for_jsx(&c.alt, sink, in_list);
+        }
+        Expr::Bin(binary) => {
+            visit_expr_for_jsx(&binary.left, sink, in_list);
+            visit_expr_for_jsx(&binary.right, sink, in_list);
         }
         Expr::Arrow(arrow) => match &*arrow.body {
             BlockStmtOrExpr::Expr(e) => visit_expr_for_jsx(e, sink, in_list),
@@ -798,8 +809,18 @@ fn read_form_action(attrs: &[JSXAttrOrSpread]) -> Option<(String, FormMethod)> {
 
         match attr_name {
             "action" => {
-                if let Some(JSXAttrValue::Lit(Lit::Str(s))) = &attr.value {
-                    let value = s.value.to_string();
+                let value = match &attr.value {
+                    Some(JSXAttrValue::Lit(Lit::Str(s))) => Some(&s.value),
+                    Some(JSXAttrValue::JSXExprContainer(container)) => match &container.expr {
+                        JSXExpr::Expr(expr) => match expr.as_ref() {
+                            Expr::Lit(Lit::Str(s)) => Some(&s.value),
+                            _ => None,
+                        },
+                        JSXExpr::JSXEmptyExpr(_) => None,
+                    },
+                    _ => None,
+                };
+                if let Some(value) = value {
                     if let Some(rest) = value.strip_prefix(FORM_ACTION_PREFIX) {
                         action_name = Some(rest.to_string());
                     }
@@ -818,6 +839,131 @@ fn read_form_action(attrs: &[JSXAttrOrSpread]) -> Option<(String, FormMethod)> {
     }
 
     action_name.map(|name| (name, method))
+}
+
+/// T-0075 · every action a module can name to the browser: each string literal
+/// (or substitution-free template literal) spelling `action:NAME`, anywhere in
+/// the module — component bodies, helpers, module-level constants.
+///
+/// [`extract_forms_in_function`] sees only a literal written on the `<form>`
+/// itself, so `const target = 'action:x'; <form action={target}>` rendered the
+/// form while no route claimed `x`, and `x` ran ungated. A form's target is a
+/// string the browser receives; whatever expression produces it, a literal in
+/// the module spells it. Attributing every such literal to every route that
+/// renders the module is the same unit the route's declared actions already
+/// use (`collect_route_action_ids`): over-claiming gates more, never less.
+///
+/// A name assembled at runtime (`` `action:${x}` ``) spells no literal and is
+/// not attributed here; the render-time check refuses it instead.
+#[must_use]
+pub fn action_names_in_module(
+    module: &crate::runtime::eval::expr::ParsedModule,
+) -> std::collections::BTreeSet<String> {
+    use swc_ecma_visit::{Visit, VisitWith};
+
+    #[derive(Default)]
+    struct Names(std::collections::BTreeSet<String>);
+
+    impl Names {
+        fn take(&mut self, value: &str) {
+            if let Some(name) = value.strip_prefix(FORM_ACTION_PREFIX) {
+                if is_url_safe_action_name(name) {
+                    self.0.insert(name.to_string());
+                }
+            }
+        }
+    }
+
+    impl Visit for Names {
+        fn visit_str(&mut self, literal: &swc_ecma_ast::Str) {
+            self.take(literal.value.as_ref());
+        }
+
+        fn visit_tpl(&mut self, template: &swc_ecma_ast::Tpl) {
+            if template.exprs.is_empty() {
+                for quasi in &template.quasis {
+                    self.take(quasi.raw.as_ref());
+                }
+            }
+            template.visit_children_with(self);
+        }
+    }
+
+    let mut names = Names::default();
+    visit_module_code(module, &mut names);
+    names.0
+}
+
+/// T-0075 · how many places in `module` assemble an `action:` target at
+/// runtime: `` `action:${x}` `` or `'action:' + x`.
+///
+/// No literal spells the name
+/// such a site produces, so [`action_names_in_module`] cannot attribute it to
+/// the routes that render it, and its action would run without their gate.
+/// The build refuses these (`preflight::assembled_action_targets`): a form's
+/// action must be written whole somewhere in the module.
+#[must_use]
+pub fn assembled_action_targets(module: &crate::runtime::eval::expr::ParsedModule) -> usize {
+    use swc_ecma_visit::{Visit, VisitWith};
+
+    #[derive(Default)]
+    struct Assembled(usize);
+
+    fn spells_prefix(expr: &Expr) -> bool {
+        match expr {
+            Expr::Lit(Lit::Str(s)) => s.value.as_ref().starts_with(FORM_ACTION_PREFIX),
+            Expr::Tpl(t) => t
+                .quasis
+                .first()
+                .is_some_and(|q| q.raw.as_ref().starts_with(FORM_ACTION_PREFIX)),
+            Expr::Paren(p) => spells_prefix(&p.expr),
+            Expr::Bin(b) => spells_prefix(&b.left),
+            _ => false,
+        }
+    }
+
+    impl Visit for Assembled {
+        fn visit_tpl(&mut self, template: &swc_ecma_ast::Tpl) {
+            if !template.exprs.is_empty()
+                && template
+                    .quasis
+                    .first()
+                    .is_some_and(|q| q.raw.as_ref().starts_with(FORM_ACTION_PREFIX))
+            {
+                self.0 = self.0.saturating_add(1);
+            }
+            template.visit_children_with(self);
+        }
+
+        fn visit_bin_expr(&mut self, binary: &swc_ecma_ast::BinExpr) {
+            if binary.op == swc_ecma_ast::BinaryOp::Add && spells_prefix(&binary.left) {
+                self.0 = self.0.saturating_add(1);
+                // `'action:' + a + b` nests to the left; count the site once.
+                binary.right.visit_with(self);
+                return;
+            }
+            binary.visit_children_with(self);
+        }
+    }
+
+    let mut assembled = Assembled::default();
+    visit_module_code(module, &mut assembled);
+    assembled.0
+}
+
+fn visit_module_code<V: swc_ecma_visit::Visit>(
+    module: &crate::runtime::eval::expr::ParsedModule,
+    visitor: &mut V,
+) {
+    use swc_ecma_visit::VisitWith;
+    for function in module.functions.values() {
+        for stmt in &function.body_stmts {
+            stmt.visit_with(visitor);
+        }
+    }
+    for (_, init) in &module.module_constants {
+        init.visit_with(visitor);
+    }
 }
 
 /// Walks the children of a `<form>` collecting every named input,
@@ -1486,5 +1632,55 @@ mod tests {
             in_list.contains(&true) && in_list.contains(&false),
             "one instance is in a row, one is top-level: {in_list:?}"
         );
+    }
+
+    fn module(source: &str) -> crate::runtime::eval::expr::ParsedModule {
+        crate::runtime::eval::expr::parse_module(source, std::path::Path::new("page.tsx"))
+            .expect("parses")
+    }
+
+    /// T-0075 review 2 · a target bound through a constant, a ternary, a
+    /// helper or a module constant is still a name the module spells.
+    #[test]
+    fn every_spelled_action_name_is_attributed() {
+        let parsed = module(
+            "const SHARED = 'action:from_module';
+             function helper() { return `action:from_template`; }
+             export default function Page({ admin }) {
+               const target = 'action:from_const';
+               const pick = admin ? 'action:when_admin' : 'action:otherwise';
+               return <main><form action={target} /><form action={pick} /><a href=\"action:\">x</a></main>;
+             }
+",
+        );
+        let names: Vec<String> = action_names_in_module(&parsed).into_iter().collect();
+        assert_eq!(
+            names,
+            [
+                "from_const",
+                "from_module",
+                "from_template",
+                "otherwise",
+                "when_admin"
+            ]
+        );
+        assert_eq!(assembled_action_targets(&parsed), 0);
+    }
+
+    /// A name built at runtime is spelled nowhere: counted, so the build refuses it.
+    #[test]
+    fn a_runtime_assembled_target_is_counted_once_per_site() {
+        let parsed = module(
+            "export default function Page({ which, more }) {
+               const a = `action:${which}`;
+               const b = 'action:' + which + more;
+               const c = ('action:') + which;
+               const plain = '/search?' + which;
+               return <main><form action={a} /><form action={b} /><form action={c} /><form action={plain} /></main>;
+             }
+",
+        );
+        assert_eq!(assembled_action_targets(&parsed), 3);
+        assert!(action_names_in_module(&parsed).is_empty());
     }
 }

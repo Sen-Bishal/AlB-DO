@@ -516,6 +516,14 @@ export class Bakabox {
      */
     this.pendingListOps = new Map();
 
+    /**
+     * WeakMap<Element, Array<{ eventName, listener }>> — what `BindEvent`
+     * attached to each element, so `forgetRegion` can remove it. Weak: an
+     * element that leaves the page without being forgotten takes its entry
+     * with it.
+     */
+    this._listeners = new WeakMap();
+
     /** UTF-8 decoder reused for every SetText/SetAttr payload. */
     this._textDecoder = new TextDecoder('utf-8');
   }
@@ -708,7 +716,17 @@ export class Bakabox {
     const element = this._requireNode(stableId, 'BindEvent');
     const eventName = this._lookupIntern(this.events, eventId, 'event');
     const dispatcher = this.eventDispatcher;
-    element.addEventListener(eventName, (event) => dispatcher(proxyId, event));
+    const listener = (event) => dispatcher(proxyId, event);
+    element.addEventListener(eventName, listener);
+    // T-0147 · remembered so `forgetRegion` can take it off again: a region
+    // that is given up must not keep running its handlers (a binding-mode
+    // island's would still emit `SlotSet`s) or keep their closures alive.
+    let bound = this._listeners.get(element);
+    if (!bound) {
+      bound = [];
+      this._listeners.set(element, bound);
+    }
+    bound.push({ eventName, listener });
   }
 
   _opBindSlot({ stableId, slotId }) {
@@ -1017,6 +1035,49 @@ export class Bakabox {
       const rawPath = anchor.getAttribute('data-albedo-slot-path');
       const path = rawPath ? rawPath.split('.') : undefined;
       this._registerSlotAnchor(topicSlotId(topic), anchor, path);
+    }
+  }
+
+  /**
+   * T-0147 · forget everything bound inside `region` — the part of the page a
+   * route is about to give up. Nodes, scalar and list binding sites and
+   * suspense placeholders whose element lies in the region are dropped; those
+   * outside it (a layout that stays) are kept. Without this the maps hold the
+   * old route's elements for the life of the tab, and a frame for a reused
+   * node id would paint into a detached element.
+   *
+   * Buffered values (`pendingSlotValues`, `pendingListOps`) are keyed by slot,
+   * not element, and are left alone: which entry they belong to is the route
+   * entry's business (plan N3), not the region's.
+   *
+   * @param {Node} region
+   */
+  forgetRegion(region) {
+    if (!region || typeof region.contains !== 'function') return;
+    const inside = (el) => !!el && region.contains(el);
+    for (const [id, el] of this.nodes) {
+      if (!inside(el)) continue;
+      this.nodes.delete(id);
+      const bound = this._listeners.get(el);
+      if (bound) {
+        for (const { eventName, listener } of bound) el.removeEventListener(eventName, listener);
+        this._listeners.delete(el);
+      }
+    }
+    for (const [slotId, sites] of this.slots) {
+      const kept = sites.filter((site) =>
+        site.element ? !inside(site.element) : site.stableId === undefined || this.nodes.has(site.stableId),
+      );
+      if (kept.length === 0) this.slots.delete(slotId);
+      else if (kept.length !== sites.length) this.slots.set(slotId, kept);
+    }
+    for (const [slotId, lists] of this.listSlots) {
+      const kept = lists.filter((list) => !inside(list.anchor));
+      if (kept.length === 0) this.listSlots.delete(slotId);
+      else if (kept.length !== lists.length) this.listSlots.set(slotId, kept);
+    }
+    for (const [suspenseId, el] of this.pending) {
+      if (inside(el)) this.pending.delete(suspenseId);
     }
   }
 
@@ -1437,6 +1498,43 @@ export function installLegacyHtmlInjector(target, document) {
   return queue;
 }
 
+/** The element id of a page's data block (`handlers::streaming::page_data_script`). */
+export const PAGE_DATA_ELEMENT_ID = '__ALBEDO_PAGE__';
+
+/**
+ * T-0148 · adopt `doc`'s data block into the globals the client scripts read:
+ * `__ALBEDO_CSRF__`, `__ALBEDO_LIVE__`, `__ALBEDO_ACTIVE_TRANSPORT__`,
+ * `__ALBEDO_WT_ENDPOINT__`, `__ALBEDO_COMPAT__`. Those were set by two inline
+ * scripts; as data, a page fetched for a soft navigation is read without
+ * running anything in it, and the navigation calls this with the new document.
+ *
+ * Twin: `readPageData` in `albedo-wt-bootstrap.js`, which is an async module
+ * that may run before this one and so reads the block itself.
+ *
+ * @param {object} g     the global object
+ * @param {Document} doc the document whose block to read
+ * @returns {object|null} the data, or null when the page carries none
+ */
+export function adoptPageData(g, doc) {
+  const block = doc && typeof doc.getElementById === 'function'
+    ? doc.getElementById(PAGE_DATA_ELEMENT_ID)
+    : null;
+  if (!block) return null;
+  let data;
+  try {
+    data = JSON.parse(block.textContent || '{}');
+  } catch (_err) {
+    return null;
+  }
+  if (!data || data.v !== 1) return null;
+  g.__ALBEDO_CSRF__ = typeof data.csrf === 'string' ? data.csrf : '';
+  g.__ALBEDO_LIVE__ = data.live === true;
+  g.__ALBEDO_ACTIVE_TRANSPORT__ = typeof data.transport === 'string' ? data.transport : 'sse';
+  g.__ALBEDO_WT_ENDPOINT__ = typeof data.wt === 'string' ? data.wt : '';
+  g.__ALBEDO_COMPAT__ = typeof data.compat === 'string' ? data.compat : '';
+  return data;
+}
+
 // ── Browser bootstrap ───────────────────────────────────────────────────
 //
 // Side-effect block executed once at module load time when running in a
@@ -1447,6 +1545,7 @@ const globalScope =
   typeof globalThis !== 'undefined' ? globalThis : undefined;
 
 if (globalScope && globalScope.document) {
+  adoptPageData(globalScope, globalScope.document);
   const bakabox = createBakabox({ document: globalScope.document });
   bakabox.seedNodesFromDocument();
   // B3 · adopt any inline (non-injected) shared-slot list anchors present at boot.

@@ -1591,7 +1591,16 @@ impl CompiledProject {
                 out.extend(self.component_meta(&module_spec, &function_name));
             }
             for name in hook_calls(&function.body_stmts) {
-                if module.functions.contains_key(&name) {
+                // `hooks.useRows()`: the namespace's module exports it.
+                if let Some((namespace, export_name)) = name.split_once('.') {
+                    if let Some(source) = self.project.namespace_source(&module_spec, namespace) {
+                        let import = crate::runtime::eval::ImportBinding {
+                            source,
+                            export_name: export_name.to_string(),
+                        };
+                        queue.extend(self.project.exported_function(&module_spec, &import));
+                    }
+                } else if module.functions.contains_key(&name) {
                     queue.push((module_spec.clone(), name));
                 } else if let Some(import) = module.imports.get(&name) {
                     queue.extend(self.project.exported_function(&module_spec, import));
@@ -3378,15 +3387,28 @@ fn hook_calls(body: &[swc_ecma_ast::Stmt]) -> HashSet<String> {
     struct Calls(HashSet<String>);
     impl Visit for Calls {
         fn visit_call_expr(&mut self, call: &swc_ecma_ast::CallExpr) {
+            let is_hook = |name: &str| {
+                name.strip_prefix("use")
+                    .is_some_and(|rest| rest.starts_with(|c: char| c.is_uppercase()))
+            };
             if let swc_ecma_ast::Callee::Expr(callee) = &call.callee {
-                if let swc_ecma_ast::Expr::Ident(ident) = callee.as_ref() {
-                    let hook = ident
-                        .sym
-                        .strip_prefix("use")
-                        .is_some_and(|rest| rest.starts_with(|c: char| c.is_uppercase()));
-                    if hook {
+                match callee.as_ref() {
+                    swc_ecma_ast::Expr::Ident(ident) if is_hook(&ident.sym) => {
                         self.0.insert(ident.sym.to_string());
                     }
+                    // `hooks.useRows()` through a namespace import.
+                    swc_ecma_ast::Expr::Member(member) => {
+                        if let (
+                            swc_ecma_ast::Expr::Ident(object),
+                            swc_ecma_ast::MemberProp::Ident(prop),
+                        ) = (member.obj.as_ref(), &member.prop)
+                        {
+                            if is_hook(&prop.sym) {
+                                self.0.insert(format!("{}.{}", object.sym, prop.sym));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             call.visit_children_with(self);

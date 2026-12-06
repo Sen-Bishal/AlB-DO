@@ -14,9 +14,7 @@ use dom_render_compiler::hydration::payload::{
 use dom_render_compiler::hydration::plan::{
     HydrationIslandPlan, HydrationPlan, HydrationTrigger, HYDRATION_PLAN_VERSION,
 };
-use dom_render_compiler::hydration::script::{
-    build_bootstrap_script_tag, build_payload_script_tag,
-};
+use dom_render_compiler::hydration::script::build_payload_script_tag;
 use dom_render_compiler::manifest::portable_path::resolve_portable_module_path;
 use dom_render_compiler::manifest::schema::{
     ComponentManifestEntry, HydrationMode, PrecompiledRuntimeModulesArtifact, RenderManifestV2,
@@ -51,6 +49,78 @@ pub struct RendererRuntime {
     islands_prepared: bool,
     /// Where the build's output is, for a runtime made from one.
     artifacts_dir: Option<PathBuf>,
+    /// T-0148 · every compiled island's client code, by its content-addressed
+    /// URL (`/_albedo/i/<hash>.js`). Filled by
+    /// [`RendererRuntime::build_hydration_blocks`]; served immutable.
+    island_assets: IslandAssets,
+}
+
+/// URL prefix of a compiled island's client code.
+pub const ISLAND_ASSET_PREFIX: &str = "/_albedo/i/";
+
+/// T-0148 · compiled island code, by URL. The code is a function of the island's
+/// module, its component id and its package bindings — not of the route — so
+/// every route that renders an island names the same URL and a browser fetches
+/// it once.
+pub type IslandAssets = HashMap<String, std::sync::Arc<str>>;
+
+/// The URL a compiled island's `code` is served at: its content hash, so new
+/// code is a new URL and the old one can be cached forever.
+#[must_use]
+pub fn island_asset_url(code: &str) -> String {
+    format!(
+        "{ISLAND_ASSET_PREFIX}{:016x}.js",
+        dom_render_compiler::runtime::engine::stable_source_hash(code)
+    )
+}
+
+/// T-0148 · this build's compatibility id: two pages that carry the same id were
+/// served by one build, so a soft navigation between them can keep the client
+/// scripts it already runs; a different id means a hard navigation.
+///
+/// A hash, in a fixed order, of the manifest's `build_id`, the bytes of every
+/// embedded `/_albedo/` script, every island asset's URL (already a hash of its
+/// code), every client npm chunk URL (already content-addressed), and every
+/// route's head (its stylesheet links and module CSS live there). Erring
+/// towards change is deliberate: a false "different" costs one page load, a
+/// false "same" leaves a page running scripts from another build.
+#[must_use]
+pub fn compatibility_id(
+    manifest: &RenderManifestV2,
+    island_assets: &IslandAssets,
+    client_npm: &ClientNpmGraph,
+) -> String {
+    use std::fmt::Write as _;
+    let mut basis = String::new();
+    let _ = writeln!(basis, "build {}", manifest.build_id);
+    basis.push_str(&crate::handlers::albedo_assets::embedded_asset_fingerprint());
+    let mut islands: Vec<&String> = island_assets.keys().collect();
+    islands.sort();
+    for url in islands {
+        let _ = writeln!(basis, "island {url}");
+    }
+    let mut chunks: Vec<&str> = client_npm
+        .chunks()
+        .iter()
+        .map(|chunk| chunk.url.as_str())
+        .collect();
+    chunks.sort_unstable();
+    for url in chunks {
+        let _ = writeln!(basis, "chunk {url}");
+    }
+    let mut routes: Vec<(&String, &str)> = manifest
+        .routes
+        .iter()
+        .map(|(path, route)| (path, route.shell.doctype_and_head.as_str()))
+        .collect();
+    routes.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    for (path, head) in routes {
+        let _ = writeln!(basis, "route {path} {head}");
+    }
+    format!(
+        "{:016x}",
+        dom_render_compiler::runtime::engine::stable_source_hash(&basis)
+    )
 }
 
 /// One island that will not appear on the page, and why.
@@ -284,14 +354,30 @@ pub(crate) const fn is_serve_wireable(
         && !payload.events.is_empty()
 }
 
-/// The `boot(…)` script that wires one serve-wired island.
+/// The `<script>` that loads the route-entry owner (T-0147).
+fn island_roots_tag() -> String {
+    format!(
+        "<script src=\"{}\"></script>",
+        crate::handlers::albedo_assets::ISLAND_ROOTS_URL
+    )
+}
+
+/// URL of the binding-mode driver (`assets/albedo-reactive.js`).
+pub const REACTIVE_DRIVER_URL: &str = "/_albedo/reactive.js";
+
+/// What wires one serve-wired island: its binding payload as an inert JSON
+/// block, which the driver installs when `runtime.js` hands it the VM.
+///
+/// T-0148 · it was an inline `boot(…)` call. As data, a page fetched for a soft
+/// navigation can be read without running it.
 pub(crate) fn reactive_install_script(
     payload: &dom_render_compiler::runtime::compiled::ReactivePayload,
 ) -> Option<String> {
     let json = serde_json::to_string(payload).ok()?;
     Some(format!(
-        "<script>window.__albedoReactive&&window.__albedoReactive.boot({});</script>",
-        escape_inline_script(&json)
+        "<script type=\"application/json\" data-albedo-reactive>{}</script>",
+        // Inert JSON, but the parser still ends the element at `</script`.
+        json.replace('<', "\\u003c")
     ))
 }
 
@@ -354,12 +440,22 @@ pub(crate) fn merge_island_blocks(
     reactive: HashMap<String, RouteHydration>,
 ) -> HashMap<String, RouteHydration> {
     use std::collections::hash_map::Entry;
+    let owner = island_roots_tag();
     for (path, block) in reactive {
         match hydration.entry(path) {
             Entry::Occupied(mut slot) => {
                 let merged = slot.get_mut();
                 merged.placeholders.extend(block.placeholders);
-                merged.closing_scripts.push_str(&block.closing_scripts);
+                // Boot once, after both hosts and their data are available.
+                let has_owner = merged.closing_scripts.contains(&owner)
+                    || block.closing_scripts.contains(&owner);
+                merged.closing_scripts = merged.closing_scripts.replace(&owner, "");
+                merged
+                    .closing_scripts
+                    .push_str(&block.closing_scripts.replace(&owner, ""));
+                if has_owner {
+                    merged.closing_scripts.push_str(&owner);
+                }
                 merged.installs.extend(block.installs);
                 merged.islands.extend(block.islands);
             }
@@ -448,6 +544,7 @@ impl RendererRuntime {
             island_ssr_failures: Vec::new(),
             islands_prepared: false,
             artifacts_dir: Some(artifacts_dir),
+            island_assets: IslandAssets::new(),
         })
     }
 
@@ -543,6 +640,12 @@ impl RendererRuntime {
     /// project whose islands import no package.
     pub const fn client_npm(&self) -> &ClientNpmGraph {
         &self.client_npm
+    }
+
+    /// T-0148 · compiled island code by URL. Empty until
+    /// [`Self::build_hydration_blocks`] has run.
+    pub const fn island_assets(&self) -> &IslandAssets {
+        &self.island_assets
     }
 
     /// Bundle every island's packages and settle which islands run on React.
@@ -843,9 +946,8 @@ impl RendererRuntime {
                         island.placeholder_id.clone(),
                         react_island_html(&html, island.component_id, None),
                     ));
-                    scripts.push_str("<script>");
-                    scripts.push_str(&escape_inline_script(&registration));
-                    scripts.push_str("</script>");
+                    // T-0147 · what React mounts it with rides on its own
+                    // descriptor in this route's payload, not in a script.
                     plan_islands.push(HydrationIslandPlan {
                         component_id: island.component_id,
                         module_path: island.module_path.clone(),
@@ -857,6 +959,7 @@ impl RendererRuntime {
                         },
                         dependencies: Vec::new(),
                         props: boot_props,
+                        react: Some(registration),
                     });
                     continue;
                 }
@@ -882,9 +985,14 @@ impl RendererRuntime {
                         .unwrap_or(&empty_npm_bindings),
                 ) {
                     Ok(iife) => {
-                        scripts.push_str("<script>");
-                        scripts.push_str(&escape_inline_script(&iife));
-                        scripts.push_str("</script>");
+                        // T-0148 · a URL, not inline code: one file per island
+                        // for every route that renders it, cached immutably, and
+                        // loadable by a soft navigation that runs nothing it fetched.
+                        let url = island_asset_url(&iife);
+                        scripts.push_str(&format!("<script src=\"{url}\"></script>"));
+                        self.island_assets
+                            .entry(url)
+                            .or_insert_with(|| std::sync::Arc::from(iife));
                     }
                     Err(err) => tracing::error!(
                         target: "albedo.renderer",
@@ -904,6 +1012,7 @@ impl RendererRuntime {
                     // request that re-renders the island carries its own on the
                     // markup, which the client prefers.
                     props: boot_props,
+                    react: None,
                 });
             }
 
@@ -925,10 +1034,10 @@ impl RendererRuntime {
                         &payload.checksum,
                         &payload.version,
                     ));
-                    scripts.push_str(&build_bootstrap_script_tag(
-                        &payload.checksum,
-                        &payload.version,
-                    ));
+                    // T-0147 · the route-entry owner wakes the islands, last, after
+                    // every host above has defined itself. It replaces the inline
+                    // bootstrap, whose wakes could not be cancelled.
+                    scripts.push_str(&island_roots_tag());
                 }
             }
 
@@ -966,11 +1075,6 @@ impl RendererRuntime {
         use dom_render_compiler::runtime::slot_store::SlotStore;
         use dom_render_compiler::runtime::SessionId;
         use std::sync::Arc;
-
-        let driver = include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../assets/albedo-reactive.js"
-        ));
 
         let mut blocks = HashMap::new();
         let index = ComponentIndex::new(&self.manifest.components);
@@ -1056,9 +1160,13 @@ impl RendererRuntime {
             }
 
             if !placeholders.is_empty() {
-                let mut scripts = String::from("<script>");
-                scripts.push_str(&escape_inline_script(driver));
-                scripts.push_str("</script>");
+                // T-0148 · the driver is a cacheable URL, not inlined per page.
+                // T-0147 · and the route-entry owner, so a page whose islands are
+                // all serve-wired can still be ended (`disposeRoute`) like any other.
+                let scripts = format!(
+                    "<script src=\"{REACTIVE_DRIVER_URL}\"></script>{}",
+                    island_roots_tag()
+                );
                 blocks.insert(
                     path.clone(),
                     RouteHydration {
@@ -1604,6 +1712,110 @@ mod tests {
         .unwrap()
     }
 
+    /// T-0147 · a route with both a hydrated and a serve-wired island loads the
+    /// route-entry owner once, after the hydration block's hosts.
+    #[test]
+    fn a_merged_route_loads_the_route_owner_once() {
+        let owner = super::island_roots_tag();
+        let mut hydration = HashMap::new();
+        hydration.insert(
+            "/".to_string(),
+            RouteHydration {
+                closing_scripts: format!("<script src=\"/_albedo/client.js\"></script>{owner}"),
+                ..RouteHydration::default()
+            },
+        );
+        let mut reactive = HashMap::new();
+        reactive.insert(
+            "/".to_string(),
+            RouteHydration {
+                closing_scripts: format!("<script src=\"/_albedo/reactive.js\"></script>{owner}"),
+                ..RouteHydration::default()
+            },
+        );
+        reactive.insert(
+            "/only-binding".to_string(),
+            RouteHydration {
+                closing_scripts: format!("<script src=\"/_albedo/reactive.js\"></script>{owner}"),
+                ..RouteHydration::default()
+            },
+        );
+        let merged = merge_island_blocks(hydration, reactive);
+        let both = &merged["/"].closing_scripts;
+        assert_eq!(both.matches(owner.as_str()).count(), 1, "{both}");
+        assert!(both.find(owner.as_str()) > both.find("client.js"), "{both}");
+        assert!(
+            both.find(owner.as_str()) > both.find("reactive.js"),
+            "{both}"
+        );
+        assert!(both.ends_with(owner.as_str()), "{both}");
+        assert_eq!(
+            merged["/only-binding"]
+                .closing_scripts
+                .matches(owner.as_str())
+                .count(),
+            1
+        );
+    }
+
+    /// T-0148 · one build, one id; anything a page's client depends on changes it.
+    #[test]
+    fn the_compatibility_id_changes_with_what_a_page_runs_and_nothing_else() {
+        use dom_render_compiler::bundler::client_npm::ClientNpmGraph;
+        use dom_render_compiler::manifest::schema::RenderManifestV2;
+
+        let manifest = |build: &str, head: &str| {
+            let mut manifest = RenderManifestV2::legacy_defaults();
+            manifest.build_id = build.to_string();
+            let mut route = identity_route();
+            route.shell.doctype_and_head = head.to_string();
+            manifest.routes.insert("/identity".to_string(), route);
+            manifest
+        };
+        let islands = |code: &str| {
+            let mut assets = super::IslandAssets::new();
+            assets.insert(super::island_asset_url(code), std::sync::Arc::from(code));
+            assets
+        };
+        let npm = ClientNpmGraph::default();
+        let id =
+            |m: &RenderManifestV2, i: &super::IslandAssets| super::compatibility_id(m, i, &npm);
+
+        let base = id(&manifest("b1", "<style>a{}</style>"), &islands("x()"));
+        assert_eq!(base.len(), 16);
+        assert_eq!(
+            base,
+            id(&manifest("b1", "<style>a{}</style>"), &islands("x()")),
+            "the same build gives the same id"
+        );
+        assert_ne!(
+            base,
+            id(&manifest("b2", "<style>a{}</style>"), &islands("x()")),
+            "build"
+        );
+        assert_ne!(
+            base,
+            id(&manifest("b1", "<style>b{}</style>"), &islands("x()")),
+            "css"
+        );
+        assert_ne!(
+            base,
+            id(&manifest("b1", "<style>a{}</style>"), &islands("y()")),
+            "island"
+        );
+    }
+
+    #[test]
+    fn island_asset_urls_are_content_addressed() {
+        let url = super::island_asset_url("x()");
+        assert!(
+            url.starts_with(super::ISLAND_ASSET_PREFIX) && url.ends_with(".js"),
+            "{url}"
+        );
+        assert_eq!(url, super::island_asset_url("x()"));
+        assert_ne!(url, super::island_asset_url("y()"));
+    }
+
     #[test]
     fn identity_index_unknown_key_never_falls_back_to_a_matching_name() {
         let components = vec![
@@ -1686,6 +1898,7 @@ export default function Page() {
             island_ssr_failures: Vec::new(),
             islands_prepared: false,
             artifacts_dir: None,
+            island_assets: super::IslandAssets::new(),
         };
         for _ in 0..2 {
             let plans = runtime.build_tier_b_render_plan(Some(&compiled));

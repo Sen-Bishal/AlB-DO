@@ -1442,7 +1442,9 @@ fn measure_client_bytes(
         if let Some(registration) =
             npm_graph.react_registration(&component.module_path, component.id, &[], "")
         {
-            let bytes = registration.len() as u64;
+            // T-0147 · the descriptor rides in the route's payload now; its JSON
+            // is what the page carries for it.
+            let bytes = registration.to_string().len() as u64;
             tier_c_island_bytes = tier_c_island_bytes.saturating_add(bytes);
             tier_c_measured += 1;
             continue;
