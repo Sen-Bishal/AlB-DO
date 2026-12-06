@@ -84,7 +84,12 @@ fn an_unexported_declaration_does_not_override_a_star_export() {
             "import { Vote } from '../components'; export default function Page() { return <Vote />; }",
         ),
     ]);
-    assert_eq!(walked(&compiler, "Page"), ["PublicVote"]);
+    // ES binds `Vote` to `PublicVote`; the static evaluator renders the file's
+    // own `Vote` (`render_export` → `render_local` reads `functions[name]`).
+    // The page renders the import, so it walks, and gates, both: walking the
+    // ES binding alone left the served private button ungated (T-0082 round
+    // 6). T-0086 moves the evaluator to ES and this returns to one.
+    assert_eq!(walked(&compiler, "Page"), ["PublicVote", "Vote"]);
     assert_eq!(walked(&compiler, "PrivatePage"), ["Vote"]);
 }
 

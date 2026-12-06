@@ -544,11 +544,16 @@ fn each_route_is_granted_exactly_the_topics_it_renders() {
         layout.contains("<children />"),
         "the starter layout has a children slot"
     );
+    // The LAST `<children />`: the starter layout's header comment mentions
+    // the slot first, and inserting `<Banner />` there rendered nothing. The
+    // test only passed because an unused import was walked (T-0082 verify).
+    let slot = layout.rfind("<children />").expect("a children slot");
     fs::write(
         &layout_path,
         format!(
-            "import Banner from \"../components/Banner\";\n{}",
-            layout.replacen("<children />", "<Banner /><children />", 1)
+            "import Banner from \"../components/Banner\";\n{}<Banner />{}",
+            &layout[..slot],
+            &layout[slot..]
         ),
     )
     .expect("layout");

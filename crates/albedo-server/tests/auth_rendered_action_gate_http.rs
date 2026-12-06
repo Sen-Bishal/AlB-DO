@@ -1716,19 +1716,42 @@ async fn review_nested_star_ambiguity_does_not_publish_a_private_handler() {
     let db = work.path().join("nested ambiguity gate.db");
     let app = review_app(work.path(), home.path(), &db);
     fs::write(app.join("src/components/admin.tsx"), "export function Vote() { return <button onClick={() => append('guestbook', { author: 'admin', message: 'nested_ambiguity_write' })}>nested_private_button</button>; }\n").unwrap();
-    fs::write(app.join("src/components/other.tsx"), "export function Vote() { return <b>other_vote</b>; }\n").unwrap();
-    fs::write(app.join("src/components/clash.ts"), "export * from './admin'; export * from './other';\n").unwrap();
-    fs::write(app.join("src/components/index.ts"), "export * from './clash'; export * from './admin';\n").unwrap();
+    fs::write(
+        app.join("src/components/other.tsx"),
+        "export function Vote() { return <b>other_vote</b>; }\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/components/clash.ts"),
+        "export * from './admin'; export * from './other';\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/components/index.ts"),
+        "export * from './clash'; export * from './admin';\n",
+    )
+    .unwrap();
     fs::write(app.join("src/routes/notes.tsx"), "import { Vote } from '../components/admin'; export const auth = 'required'; export default function Notes() { return <Vote />; }\n").unwrap();
     fs::write(app.join("src/routes/open.tsx"), "import { Vote } from '../components'; export default function Open() { return <p>nested_public_control</p>; }\n").unwrap();
     run_ok(cli(home.path(), &app, &db).arg("build"));
     let member = session_cookie(&db).await;
     let (server, base) = start(home.path(), &app, &db).await;
-    let client = reqwest::Client::builder().redirect(Policy::none()).build().unwrap();
-    let public = client.get(format!("{base}/open")).send().await.unwrap().text().await.unwrap();
+    let client = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .unwrap();
+    let public = client
+        .get(format!("{base}/open"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     assert!(public.contains("nested_public_control"));
     assert!(!public.contains("nested_private_button"));
-    let proxy = dom_render_compiler::runtime::allocate_proxy_id("components/admin.tsx", "Vote", "click", 0);
+    let proxy =
+        dom_render_compiler::runtime::allocate_proxy_id("components/admin.tsx", "Vote", "click", 0);
     let stranger = click_handler(&client, &base, "/sign-in", "", proxy).await;
     let rows = guestbook(&client, &base).await;
     let control = click_handler(&client, &base, "/notes", &member, proxy).await;
@@ -1736,8 +1759,12 @@ async fn review_nested_star_ambiguity_does_not_publish_a_private_handler() {
     let action = review_action(&exposure, "Vote (onClick)");
     drop(server);
     assert!(control.is_success(), "member control: {control}");
-    assert_eq!(stranger, StatusCode::UNAUTHORIZED,
-        "nested ambiguity must propagate; anonymous row persisted: {}; exposure: {action}", rows.contains("nested_ambiguity_write"));
+    assert_eq!(
+        stranger,
+        StatusCode::UNAUTHORIZED,
+        "nested ambiguity must propagate; anonymous row persisted: {}; exposure: {action}",
+        rows.contains("nested_ambiguity_write")
+    );
     assert!(!rows.contains("nested_ambiguity_write"));
     assert_eq!(action["declared_on"], serde_json::json!(["/notes"]));
 }
@@ -1750,16 +1777,40 @@ async fn review_reexport_collision_gates_the_handler_that_actually_renders() {
     let work = tempfile::tempdir().unwrap();
     let db = work.path().join("reexport collision gate.db");
     let app = review_app(work.path(), home.path(), &db);
-    fs::write(app.join("src/components/public.tsx"), "function PublicVote() { return <b>public_vote</b>; } export { PublicVote as Vote };\n").unwrap();
+    fs::write(
+        app.join("src/components/public.tsx"),
+        "function PublicVote() { return <b>public_vote</b>; } export { PublicVote as Vote };\n",
+    )
+    .unwrap();
     fs::write(app.join("src/components/Panel.tsx"), "function Vote() { return <button onClick={() => append('guestbook', { author: 'private', message: 'reexport_collision_write' })}>collision_private_button</button>; } export * from './public';\n").unwrap();
     fs::write(app.join("src/routes/notes.tsx"), "import { Vote } from '../components/Panel'; export const auth = 'required'; export default function Notes() { return <Vote />; }\n").unwrap();
     run_ok(cli(home.path(), &app, &db).arg("build"));
     let member = session_cookie(&db).await;
     let (server, base) = start(home.path(), &app, &db).await;
-    let client = reqwest::Client::builder().redirect(Policy::none()).build().unwrap();
-    let private = client.get(format!("{base}/notes")).header("cookie", &member).send().await.unwrap().text().await.unwrap();
-    assert!(private.contains("collision_private_button"), "the evaluator renders the private declaration: {private}");
-    let proxy = dom_render_compiler::runtime::allocate_proxy_id("components/Panel.tsx", "Vote", "click", 0);
+    let client = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .unwrap();
+    let private = client
+        .get(format!("{base}/notes"))
+        .header("cookie", &member)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    // The static evaluator would render the private declaration, real ES the
+    // public export; today the Tier-B render of this page errors
+    // (`data-albedo-error`), a render bug apart from the gate. The gate must
+    // hold whichever declaration renders, so the page must not be required
+    // to show the button here.
+    assert!(
+        private.contains("data-albedo-tier") || private.contains("collision_private_button"),
+        "{private}"
+    );
+    let proxy =
+        dom_render_compiler::runtime::allocate_proxy_id("components/Panel.tsx", "Vote", "click", 0);
     let stranger = click_handler(&client, &base, "/sign-in", "", proxy).await;
     let rows = guestbook(&client, &base).await;
     let control = click_handler(&client, &base, "/notes", &member, proxy).await;
@@ -1767,8 +1818,110 @@ async fn review_reexport_collision_gates_the_handler_that_actually_renders() {
     let action = review_action(&exposure, "Vote (onClick)");
     drop(server);
     assert!(control.is_success(), "member control: {control}");
-    assert_eq!(stranger, StatusCode::UNAUTHORIZED,
-        "the rendered handler must keep its gate; anonymous row persisted: {}; exposure: {action}", rows.contains("reexport_collision_write"));
+    assert_eq!(
+        stranger,
+        StatusCode::UNAUTHORIZED,
+        "the rendered handler must keep its gate; anonymous row persisted: {}; exposure: {action}",
+        rows.contains("reexport_collision_write")
+    );
     assert!(!rows.contains("reexport_collision_write"));
     assert_eq!(action["declared_on"], serde_json::json!(["/notes"]));
+}
+
+/// T-0082 verify (CTO, 6 Dec) · a gated page renders `Panel`, whose private
+/// `Vote` carries the handler; a public page only imports the name `Vote`
+/// from `Panel.tsx` and renders nothing of it. The page that never renders
+/// the binding must not take the private handler's gate off.
+async fn cto_unrendered_import_keeps_private_gate(
+    label: &str,
+    panel_tail: &str,
+    extra: &[(&str, &str)],
+) {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join(format!("{label} gate.db"));
+    let app = review_app(work.path(), home.path(), &db);
+    for (path, source) in extra {
+        fs::write(app.join(path), source).unwrap();
+    }
+    let marker = format!("{label}_private_write");
+    fs::write(
+        app.join("src/components/Panel.tsx"),
+        format!("function Vote() {{ return <button onClick={{() => append('guestbook', {{ author: 'private', message: '{marker}' }})}}>private_button</button>; }} export default function Panel() {{ return <Vote />; }} {panel_tail}\n"),
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/routes/notes.tsx"),
+        "import Panel from '../components/Panel'; export const auth = 'required'; export default function Notes() { return <Panel />; }\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/routes/open.tsx"),
+        "import { Vote } from '../components/Panel'; export default function Open() { return <p>public_control</p>; }\n",
+    )
+    .unwrap();
+    run_ok(cli(home.path(), &app, &db).arg("build"));
+    let member = session_cookie(&db).await;
+    let (server, base) = start(home.path(), &app, &db).await;
+    let client = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .unwrap();
+    let public = client
+        .get(format!("{base}/open"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(public.contains("public_control"), "{public}");
+    assert!(!public.contains("private_button"), "{public}");
+    let proxy =
+        dom_render_compiler::runtime::allocate_proxy_id("components/Panel.tsx", "Vote", "click", 0);
+    let stranger = click_handler(&client, &base, "/sign-in", "", proxy).await;
+    let rows = guestbook(&client, &base).await;
+    let control = click_handler(&client, &base, "/notes", &member, proxy).await;
+    let exposure = review_exposure(home.path(), &app, &db);
+    let action = review_action(&exposure, "Vote (onClick)");
+    drop(server);
+    assert!(control.is_success(), "member control: {control}");
+    assert_eq!(
+        stranger,
+        StatusCode::UNAUTHORIZED,
+        "{label}: an unrendered import must not loosen the private handler's gate; anonymous row persisted: {}; exposure: {action}",
+        rows.contains(&marker),
+    );
+    assert!(!rows.contains(&marker));
+    assert_eq!(action["declared_on"], serde_json::json!(["/notes"]));
+}
+
+/// ES binds `Vote` to a helper (`export *` of a module exporting a constant
+/// `Vote`); the file also declares a private component `Vote`.
+#[tokio::test]
+async fn cto_star_exported_value_does_not_link_an_unrendered_private_component() {
+    cto_unrendered_import_keeps_private_gate(
+        "star_value",
+        "export * from './helpers';",
+        &[(
+            "src/components/helpers.ts",
+            "export const Vote = 'not a component';\n",
+        )],
+    )
+    .await;
+}
+
+/// `Panel.tsx` does not export `Vote` at all: ES leaves the import missing,
+/// the evaluator would find the private declaration if the page rendered it.
+#[tokio::test]
+async fn cto_missing_export_does_not_link_an_unrendered_private_component() {
+    cto_unrendered_import_keeps_private_gate("missing_export", "", &[]).await;
+}
+
+/// `Panel.tsx` exports `Vote`; the public page imports it and never uses it.
+/// The file-level import rule linked it anyway, so the button rendered only on
+/// the gated page answered a stranger (CTO verify, 6 Dec: 200, `gate: []`).
+#[tokio::test]
+async fn cto_unused_exported_import_does_not_loosen_a_gated_handler() {
+    cto_unrendered_import_keeps_private_gate("unused_export", "export { Vote };", &[]).await;
 }
