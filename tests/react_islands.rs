@@ -172,6 +172,28 @@ fn a_package_with_state_runs_on_react_and_one_that_draws_does_not() {
     assert!(!icon.contains("react-npm:react@"), "an icon costs no React");
 }
 
+/// T-0147 · what React mounts an island with is data on its descriptor — the
+/// route's own providers and records — not a global registration script.
+#[test]
+fn a_react_island_is_described_by_data_not_registered_by_a_script() {
+    let dir = app();
+    let graph = graph_of(
+        dir.path(),
+        &["src/Panel.tsx"],
+        &[("src/Panel.tsx", USES_STORE)],
+    );
+    assert!(graph.failures().is_empty(), "{:?}", graph.failures());
+    let descriptor = graph
+        .react_registration("src/Panel.tsx", 7, &[], "/panel")
+        .expect("a React island");
+    assert_eq!(descriptor["route"], "/panel");
+    assert_eq!(descriptor["prefix"], "a7-");
+    assert_eq!(descriptor["around"], serde_json::json!([]));
+    for key in ["entry", "react", "client"] {
+        assert!(descriptor[key].is_string(), "{key}: {descriptor}");
+    }
+}
+
 #[test]
 fn the_server_draws_the_island_from_each_packages_server_build() {
     let dir = app();
@@ -996,7 +1018,12 @@ fn an_island_reads_the_context_a_layout_provides() {
     let registration = graph
         .react_registration("src/Themed.tsx", 7, std::slice::from_ref(&outer), "/here")
         .unwrap();
-    assert!(registration.contains("layout.providers."), "{registration}");
+    assert!(
+        registration["around"][0]
+            .as_str()
+            .is_some_and(|key| key.contains("layout.providers.")),
+        "{registration}"
+    );
     assert!(script_of(&graph, &outer).contains("DARK"));
     assert!(
         !script_of(&graph, &outer).contains("\"nav\""),
@@ -1057,6 +1084,84 @@ fn a_layouts_provider_keeps_its_state_once_for_the_page() {
 }
 
 const LIVE: &str = "import { useSharedSlot } from 'albedo'; import { messages } from 'albedo/forge'; import { useStore } from 'store'; export default function Live({ params }) { const all = useSharedSlot(messages); const room = useSharedSlot(messages.where({ room: params.id })); useStore(); return <p>{JSON.stringify(all)}|{JSON.stringify(room)}</p>; }";
+
+#[test]
+fn a_provider_with_renamed_children_still_shares_its_state() {
+    let dir = app();
+    let read = read_app(
+        dir.path(),
+        &[
+            ("src/theme.tsx", "import { createContext, useContext, useState } from 'react'; const C = createContext(0); export function Box({ children: content }) { const [n] = useState(7); return <C.Provider value={n}>{content}</C.Provider>; } export const useTheme = () => useContext(C);"),
+            ("src/Themed.tsx", THEMED),
+            ("src/routes/layout.tsx", "import { Box } from '../theme'; export default function Layout() { return <Box><children /></Box>; }"),
+        ],
+    );
+    let modules: Vec<(&str, &str)> = read
+        .iter()
+        .map(|(key, source)| (key.as_str(), source.as_str()))
+        .collect();
+    let graph = graph_of(dir.path(), &["src/Themed.tsx"], &modules);
+    assert!(graph.failures().is_empty(), "{:?}", graph.failures());
+    let provider = "src/routes/layout.providers.tsx".to_string();
+    assert_eq!(
+        engine()
+            .render_react_island(
+                &graph
+                    .react_ssr("src/Themed.tsx", 7, &[provider.clone()], "/")
+                    .unwrap(),
+                "{}",
+                NO_LIVE_DATA,
+            )
+            .unwrap()
+            .html,
+        "<p>7</p>"
+    );
+    assert!(
+        script_of(&graph, &provider).contains("\"Box.0\""),
+        "renaming the children binding must not leave the provider's state local to each island"
+    );
+}
+
+#[test]
+fn nested_layouts_keep_same_named_provider_cells_and_reducer_initializers_separate() {
+    let dir = app();
+    let read = read_app(
+        dir.path(),
+        &[
+            ("src/theme.tsx", "import React, { createContext, useContext } from 'react'; const C = createContext(0); export function Box(props) { const [n] = React.useReducer((n, by) => n + by, props.start, n => n * 10); return <C.Provider value={n}>{props.children}</C.Provider>; } export const useTheme = () => useContext(C);"),
+            ("src/Themed.tsx", THEMED),
+            ("src/routes/layout.tsx", "import { Box } from '../theme'; export default function Layout({ route }) {\r\nconst onlyMarkup = route.length;\r\nreturn <body><nav>{onlyMarkup}</nav><Box start={1}><children /></Box></body>;\r\n}"),
+            ("src/routes/admin/layout.tsx", "import { Box } from '../../theme'; export default function Layout() { return <Box start={2}><children /></Box>; }"),
+        ],
+    );
+    let modules: Vec<(&str, &str)> = read
+        .iter()
+        .map(|(key, source)| (key.as_str(), source.as_str()))
+        .collect();
+    let graph = graph_of(dir.path(), &["src/Themed.tsx"], &modules);
+    assert!(graph.failures().is_empty(), "{:?}", graph.failures());
+    let outer = "src/routes/layout.providers.tsx".to_string();
+    let inner = "src/routes/admin/layout.providers.tsx".to_string();
+    let drawn = |providers: &[String]| {
+        engine()
+            .render_react_island(
+                &graph
+                    .react_ssr("src/Themed.tsx", 7, providers, "/admin")
+                    .unwrap(),
+                "{}",
+                NO_LIVE_DATA,
+            )
+            .unwrap()
+            .html
+    };
+    assert_eq!(drawn(std::slice::from_ref(&outer)), "<p>10</p>");
+    assert_eq!(drawn(&[outer.clone(), inner.clone()]), "<p>20</p>");
+    let outer_script = script_of(&graph, &outer);
+    let inner_script = script_of(&graph, &inner);
+    assert!(outer_script.contains("layout.tsx#0"));
+    assert!(inner_script.contains("admin/layout.tsx#0"));
+    assert!(!outer_script.contains("onlyMarkup"));
+}
 
 #[test]
 fn a_react_island_draws_live_data_and_follows_it() {

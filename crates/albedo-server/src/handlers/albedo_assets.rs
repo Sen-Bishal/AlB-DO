@@ -28,6 +28,14 @@ const PHOSPHOR_JS: &str = include_str!("../../../../assets/phosphor.js");
 // A3 · the Tier-C client runtime (Preact-compatible VDOM + hooks). Installs the
 // `h`/`useState`/… globals and `__ALBEDO_HYDRATE_ISLAND` the bootstrap calls.
 const CLIENT_JS: &str = include_str!("../../../../assets/albedo-client.js");
+// T-0147 · a page's islands as one route entry: wakes each island on its
+// trigger (the job of the inline bootstrap it replaces) and can end the entry.
+const ISLAND_ROOTS_JS: &str = include_str!("../../../../assets/albedo-island-roots.js");
+
+/// The route-entry owner every page with islands loads last.
+pub const ISLAND_ROOTS_URL: &str = "/_albedo/island-roots.js";
+// T-0148 · the binding-mode driver, loaded by URL rather than inlined per page.
+const REACTIVE_JS: &str = include_str!("../../../../assets/albedo-reactive.js");
 
 /// Tier C · Phase 2 — the browser-side npm runtime: the record linker (the
 /// **same** Rust-generated string the server's `QuickJS` prelude installs) plus
@@ -72,6 +80,8 @@ pub const EMBEDDED_ASSET_PATHS: &[&str] = &[
     "/_albedo/client.js",
     "/_albedo/wt-bootstrap.js",
     "/_albedo/phosphor.js",
+    ISLAND_ROOTS_URL,
+    crate::renderer_runtime::REACTIVE_DRIVER_URL,
     dom_render_compiler::bundler::client_npm::CLIENT_NPM_RUNTIME_URL,
     dom_render_compiler::bundler::react_islands::REACT_RUNTIME_URL,
 ];
@@ -88,6 +98,8 @@ fn resolve_albedo_asset(path: &str) -> Option<&'static str> {
     static CLIENT: OnceLock<String> = OnceLock::new();
     static WT_BOOTSTRAP: OnceLock<String> = OnceLock::new();
     static PHOSPHOR: OnceLock<String> = OnceLock::new();
+    static ISLAND_ROOTS: OnceLock<String> = OnceLock::new();
+    static REACTIVE: OnceLock<String> = OnceLock::new();
     static NPM_RUNTIME: OnceLock<String> = OnceLock::new();
     static REACT_RUNTIME: OnceLock<String> = OnceLock::new();
     match path {
@@ -98,6 +110,8 @@ fn resolve_albedo_asset(path: &str) -> Option<&'static str> {
         "/_albedo/client.js" => Some(minified(&CLIENT, CLIENT_JS)),
         "/_albedo/wt-bootstrap.js" => Some(minified(&WT_BOOTSTRAP, WT_BOOTSTRAP_JS)),
         "/_albedo/phosphor.js" => Some(minified(&PHOSPHOR, PHOSPHOR_JS)),
+        ISLAND_ROOTS_URL => Some(minified(&ISLAND_ROOTS, ISLAND_ROOTS_JS)),
+        crate::renderer_runtime::REACTIVE_DRIVER_URL => Some(minified(&REACTIVE, REACTIVE_JS)),
         dom_render_compiler::bundler::client_npm::CLIENT_NPM_RUNTIME_URL => {
             Some(minified(&NPM_RUNTIME, npm_runtime_js()))
         }
@@ -135,6 +149,55 @@ pub fn dispatch_albedo_asset(path: &str) -> Option<Response<Body>> {
         .body(Body::from(body))
         .ok()?;
     Some(response)
+}
+
+/// T-0148 · one line per embedded asset: its URL and a hash of the bytes served
+/// for it. Part of [`crate::renderer_runtime::compatibility_id`], so a binary
+/// that ships different client scripts gives its pages a different id.
+#[must_use]
+pub fn embedded_asset_fingerprint() -> String {
+    static CACHED: OnceLock<String> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let mut out = String::new();
+            for &path in EMBEDDED_ASSET_PATHS {
+                let body = resolve_albedo_asset(path).unwrap_or_default();
+                out.push_str(path);
+                out.push(' ');
+                out.push_str(&format!(
+                    "{:016x}\n",
+                    dom_render_compiler::runtime::engine::stable_source_hash(body)
+                ));
+            }
+            out
+        })
+        .clone()
+}
+
+/// T-0148 · serve one compiled island's client code by its content-addressed URL
+/// (`/_albedo/i/<hash>.js`). Immutable for the same reason a package chunk is:
+/// the URL is a hash of the bytes. An unknown hash is `None`, so the request
+/// falls through to the router's 404.
+pub fn dispatch_island_asset(
+    assets: &crate::renderer_runtime::IslandAssets,
+    path: &str,
+) -> Option<Response<Body>> {
+    if !path.starts_with(crate::renderer_runtime::ISLAND_ASSET_PREFIX) {
+        return None;
+    }
+    let code = assets.get(path)?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/javascript; charset=utf-8"),
+        )
+        .header(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        )
+        .body(Body::from(code.to_string()))
+        .ok()
 }
 
 /// Tier C · Phase 2 — serve one content-hashed client npm chunk.

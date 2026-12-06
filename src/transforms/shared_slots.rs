@@ -475,6 +475,29 @@ fn visit_stmt_top_level(
             }
             Ok(())
         }
+        // `return useSharedSlot(x)` — the commonest custom hook. Nothing names
+        // the value, so the binding gets a name no source can spell.
+        Stmt::Return(node) => {
+            let Some(arg) = node.arg.as_deref() else {
+                return Ok(());
+            };
+            let Expr::Call(call) = unwrap_parens(arg) else {
+                return Ok(());
+            };
+            if !is_use_shared_slot_call(call, imports)
+                || is_shadowed_forge_read(call, imports, sites)
+            {
+                return Ok(());
+            }
+            let binding_name = returned_slot_name(call);
+            let spec = extract_topic_spec(call, &Some(binding_name.clone()), imports, sites, keys)?;
+            out.push(SharedSlotBinding {
+                hook_idx: out.len(),
+                binding_name,
+                spec,
+            });
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -1161,7 +1184,38 @@ impl TopicArgRewriter {
     }
 }
 
+/// The name a `return useSharedSlot(x)` read is bound to: none in the source, so
+/// one no source can spell, the same in the extractor and the rewrite.
+fn returned_slot_name(call: &CallExpr) -> String {
+    format!("{RETURNED_SLOT_PREFIX}{}", call.span.lo.0)
+}
+
+/// What [`returned_slot_name`] starts with.
+pub const RETURNED_SLOT_PREFIX: &str = "__albedo_returned_slot_";
+
 impl VisitMut for TopicArgRewriter {
+    fn visit_mut_return_stmt(&mut self, node: &mut swc_ecma_ast::ReturnStmt) {
+        node.visit_mut_children_with(self);
+        let Some(arg) = node.arg.as_deref_mut() else {
+            return;
+        };
+        let Expr::Call(call) = arg else {
+            return;
+        };
+        if !self.sites.contains(&call.span.lo.0) && !callee_is_ident(call, &self.hook_local) {
+            return;
+        }
+        let binding = returned_slot_name(call);
+        if let Some(folded) = self.folded_arg(call, &binding) {
+            if let Some(first) = call.args.first_mut() {
+                *first = ExprOrSpread {
+                    spread: None,
+                    expr: Box::new(folded),
+                };
+            }
+        }
+    }
+
     fn visit_mut_var_declarator(&mut self, decl: &mut VarDeclarator) {
         decl.visit_mut_children_with(self);
 

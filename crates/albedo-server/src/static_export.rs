@@ -40,7 +40,7 @@
 
 use crate::boot::{boot_production_server, ProductionServerOptions};
 use crate::handlers::albedo_assets::EMBEDDED_ASSET_PATHS;
-use crate::handlers::streaming::{csrf_bootstrap_script, route_needs_live_lane};
+use crate::handlers::streaming::{page_data_csrf_field, route_needs_live_lane};
 use crate::render::csrf::ALBEDO_SESSION_COOKIE;
 use crate::renderer_runtime::RENDER_MANIFEST_FILENAME;
 use crate::server::AlbedoServer;
@@ -506,13 +506,13 @@ async fn render_through_server(
 
     // One session for the whole export, chosen here so its token is known. The
     // token is what tells a form apart from prose: the fill pass stamps it into
-    // every action form's hidden `_csrf` input and nowhere else but the
-    // bootstrap script — 128 random bits no page text can contain by accident.
+    // every action form's hidden `_csrf` input and nowhere else but the page's
+    // data block — 128 random bits no page text can contain by accident.
     let session = SessionId::random();
     let token = server.csrf_registry().token_for(session);
     let cookie = format!("{ALBEDO_SESSION_COOKIE}={}", session.as_uuid());
-    let live_bootstrap = csrf_bootstrap_script(&token);
-    let blank_bootstrap = csrf_bootstrap_script("");
+    let live_bootstrap = page_data_csrf_field(&token);
+    let blank_bootstrap = page_data_csrf_field("");
 
     let mut assets = Vec::with_capacity(EMBEDDED_ASSET_PATHS.len());
     for &url in EMBEDDED_ASSET_PATHS {

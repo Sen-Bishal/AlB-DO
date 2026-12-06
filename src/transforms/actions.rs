@@ -530,6 +530,9 @@ mod tests {
             shared_slot_sites: Default::default(),
             shared_slot_keys: Default::default(),
             module_bindings: Default::default(),
+            reexports: HashMap::new(),
+            star_reexports: Vec::new(),
+            namespaces: HashMap::new(),
         };
 
         for item in module.body {

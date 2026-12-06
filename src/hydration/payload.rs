@@ -20,6 +20,9 @@ pub struct HydrationIslandPayload {
     /// the moment its parent passed it anything.
     #[serde(default)]
     pub props: serde_json::Value,
+    /// T-0147 · [`super::plan::HydrationIslandPlan::react`], passed through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub react: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -64,6 +67,7 @@ pub fn build_hydration_payload(
                 }
                 captured => captured.clone(),
             },
+            react: island.react.clone(),
         })
         .collect();
 
@@ -154,6 +158,7 @@ mod tests {
                 trigger: HydrationTrigger::Idle,
                 dependencies: vec![1],
                 props: serde_json::Value::Null,
+                react: None,
             }],
         };
 
@@ -173,6 +178,7 @@ mod tests {
                 trigger: HydrationTrigger::Idle,
                 dependencies: vec![1],
                 props: serde_json::Value::Null,
+                react: None,
             }],
         };
         let plan_b = HydrationPlan {
@@ -184,6 +190,7 @@ mod tests {
                 trigger: HydrationTrigger::Visible,
                 dependencies: vec![1],
                 props: serde_json::Value::Null,
+                react: None,
             }],
         };
 

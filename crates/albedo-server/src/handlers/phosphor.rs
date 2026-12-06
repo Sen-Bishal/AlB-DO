@@ -425,7 +425,7 @@ pub async fn serve_trunk(
 
     let stream = async_stream::stream! {
         let _guard = guard;
-        let _live = live;
+        let live = live;
         let mut event_id: u64 = 0;
 
         yield Ok::<_, Infallible>(
@@ -441,6 +441,10 @@ pub async fn serve_trunk(
                     let Some(TrunkEvent::Patch { route, nonce, frame }) = event else {
                         break; // every sender dropped — lane torn down
                     };
+                    // T-0026 · test seam, one relaxed load unless a test armed it.
+                    if let Some(handle) = &live {
+                        handle.checkpoint(crate::live_authority::Checkpoint::BeforeHandoff).await;
+                    }
                     // R1b · handoff admission: the load right before the yield.
                     if lane.revoked() {
                         break;

@@ -394,7 +394,9 @@ pub(crate) async fn reset(request: &AuthRequest<'_>, form: &FormBody) -> Respons
     {
         // A reset ended every session of the account; R1b · exactly those
         // sessions' live connections close, after the commit.
-        Ok(Some(ended)) => crate::handlers::auth_routes::close_deleted_sessions(request, &ended),
+        Ok(Some(ended)) => {
+            crate::handlers::auth_routes::close_deleted_sessions(request, &ended).await;
+        }
         Ok(None) => return refusal(StatusCode::GONE, LINK_DEAD, &root),
         Err(err) => {
             warn!(target: "albedo.auth", %err, "password reset failed");
@@ -505,7 +507,7 @@ pub(crate) async fn magic_signin(request: &AuthRequest<'_>, form: &FormBody) -> 
     };
     // R1b · whatever `took_over` ended up saying, the deletes it reports were
     // committed; their connections close here, before anything else can fail.
-    crate::handlers::auth_routes::close_deleted_sessions(request, &linked.ended);
+    crate::handlers::auth_routes::close_deleted_sessions(request, &linked.ended).await;
     if linked.took_over {
         warn!(
             target: "albedo.auth",

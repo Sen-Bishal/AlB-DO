@@ -183,14 +183,15 @@ pub async fn post_action(
     let html = response.text().await.expect("html");
     let mut form = framework_fields(&html);
     // A Tier-B form streamed inside an inject script carries its hidden fields
-    // in an escaped JS string; the page publishes the token as a global too,
-    // which is where the browser runtime reads it.
+    // in an escaped JS string; the page publishes the token in its data block
+    // too, which is where the browser runtime reads it.
     if !form.iter().any(|(name, _)| name == "_csrf") {
         let token = html
-            .split("__ALBEDO_CSRF__=")
+            .split("id=\"__ALBEDO_PAGE__\">")
             .nth(1)
-            .and_then(|rest| rest.split(';').next())
-            .and_then(|literal| serde_json::from_str::<String>(literal).ok())
+            .and_then(|rest| rest.split("</script>").next())
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+            .and_then(|data| data["csrf"].as_str().map(str::to_string))
             .expect("the page hands out a CSRF token");
         form.push(("_csrf".to_string(), token));
     }

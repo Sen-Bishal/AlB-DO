@@ -248,6 +248,11 @@ pub struct LiveHandle {
 }
 
 impl LiveHandle {
+    /// T-0026 · the registry's checkpoint, for a stream that holds this handle.
+    pub(crate) async fn checkpoint(&self, at: Checkpoint) {
+        self.registry.checkpoint(at).await;
+    }
+
     /// The entry.
     #[must_use]
     pub const fn entry(&self) -> &Arc<LiveEntry> {
@@ -265,6 +270,18 @@ impl Drop for LiveHandle {
 /// A point an open can be paused at, for the race tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Checkpoint {
+    /// T-0026 · an SSE or PHOSPHOR open is registered under its presented
+    /// cookie, before its identity is resolved (the server's HTTP path).
+    AfterRegister,
+    /// T-0026 · an SSE open's middleware has run, before admission and before
+    /// any broadcast subscription is installed.
+    AfterMiddleware,
+    /// T-0026 · a session-ending store call committed; the scan that closes
+    /// exactly its deleted tokens' connections has not run.
+    BeforeTokenScan,
+    /// T-0026 · an SSE stream holds a published frame and is about to make
+    /// its handoff admission check, the last one before the frame is written.
+    BeforeHandoff,
     /// Registered, before the re-validation query.
     BeforeRevalidate,
     /// The re-validation query returned valid, before the promote.
@@ -350,6 +367,10 @@ pub struct LiveRegistry {
     /// O(expired), not O(connections).
     expiries: Mutex<BTreeSet<(i64, u64)>>,
     pauses: DashMap<Checkpoint, Arc<Pause>>,
+    /// Set by the first [`Self::pause_at`] and never cleared: until a test arms
+    /// the registry, a checkpoint is one relaxed load. That is what lets
+    /// [`Checkpoint::BeforeHandoff`] sit on the per-frame path.
+    armed: std::sync::atomic::AtomicBool,
 }
 
 impl LiveRegistry {
@@ -489,6 +510,7 @@ impl LiveRegistry {
     pub fn pause_at(&self, at: Checkpoint) -> Arc<Pause> {
         let pause = Arc::new(Pause::default());
         self.pauses.insert(at, pause.clone());
+        self.armed.store(true, Ordering::Release);
         pause
     }
 
@@ -497,8 +519,8 @@ impl LiveRegistry {
         self.pauses.remove(&at);
     }
 
-    async fn checkpoint(&self, at: Checkpoint) {
-        if self.pauses.is_empty() {
+    pub(crate) async fn checkpoint(&self, at: Checkpoint) {
+        if !self.armed.load(Ordering::Acquire) || self.pauses.is_empty() {
             return;
         }
         let pause = self.pauses.get(&at).map(|p| p.clone());

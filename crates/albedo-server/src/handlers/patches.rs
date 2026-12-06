@@ -208,6 +208,10 @@ pub async fn serve_patch_stream_live(
         // above, which drops this connection's senders from every topic, so
         // `recv()` returns `None` and the loop ends on its own.
         while let Some(bytes) = receiver.recv().await {
+            // T-0026 · test seam, one relaxed load unless a test armed it.
+            if let Some(handle) = &live {
+                handle.checkpoint(crate::live_authority::Checkpoint::BeforeHandoff).await;
+            }
             // Handoff admission: one atomic load immediately before the yield.
             if !admits(&live) {
                 break;

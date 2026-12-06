@@ -26,6 +26,13 @@ pub struct HydrationIslandPlan {
     /// so a plan built by an older caller (or a test) still deserialises.
     #[serde(default)]
     pub props: serde_json::Value,
+    /// T-0147 · for an island that runs on React, what its route mounts it with:
+    /// its records, the providers around it on this route, its id prefix. Data,
+    /// carried by the route's own payload — it used to be a global registration
+    /// script, keyed by component id alone, which a second route rendering the
+    /// same component under other providers overwrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub react: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -61,6 +68,7 @@ pub fn build_hydration_plan(manifest: &RenderManifestV2, entry: &str) -> Hydrati
                         trigger,
                         dependencies,
                         props: island_props_for(manifest, &component.name),
+                        react: None,
                     });
                 }
             }

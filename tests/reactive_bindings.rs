@@ -138,7 +138,13 @@ globalThis.makeVm = function (doc) {
         var el = vm.nodes[op.stableId];
         var name = vm.events[op.eventId];
         if (el && name) {
-          el.addEventListener(name, function (ev) { vm.eventDispatcher(op.proxyId, ev); });
+          // Captured at BIND time, as `_opBindEvent` in albedo-runtime.js does:
+          // a listener keeps the dispatcher that was current when it was bound,
+          // which is what lets the driver hand the VM's dispatcher back after
+          // an install (T-0148).
+          var dispatcher = vm.eventDispatcher;
+          var proxyId = op.proxyId;
+          el.addEventListener(name, function (ev) { dispatcher(proxyId, ev); });
         }
         return;
       case 'SlotSet':

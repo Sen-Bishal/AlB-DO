@@ -47,60 +47,9 @@ const REACT_SERVER_FILES: [&str; 2] = [
     "cjs/react-dom-server-legacy.browser.production.min.js",
 ];
 
-/// The bridge between ALBEDO's hydration triggers and React's roots.
-const REACT_BRIDGE: &str = r#"
-(function(g) {
-  if (g.__albedo_react_island) { return; }
-  var islands = Object.create(null);
-  function value(key) {
-    var record = g.__albedo_require_record(key);
-    return record && record.__albedo_cjs === true ? record.__albedo_cjs_value : record;
-  }
-  g.__albedo_react_island = function(id, island) { islands[id] = island; };
-  function target(descriptor) {
-    if (descriptor.target) { return descriptor.target; }
-    var found = g.document.querySelectorAll('[data-albedo-island="' + descriptor.component_id + '"]');
-    for (var i = 0; i < found.length; i++) {
-      if (found[i].getAttribute('data-albedo-hydrated') !== 'true') { return found[i]; }
-    }
-    return null;
-  }
-  function mount(island, descriptor) {
-    var root = target(descriptor);
-    if (!root) { return; }
-    root.setAttribute('data-albedo-hydrated', 'true');
-    var props = descriptor.props || {};
-    var carried = root.getAttribute('data-albedo-props');
-    if (carried) { try { props = JSON.parse(carried); } catch (_e) {} }
-    var React = value(island.react);
-    // What the server drew it from, beside its root.
-    var beside = root.nextElementSibling;
-    var seeded = beside && beside.hasAttribute('data-albedo-live')
-      ? g.__albedo_live.seed(JSON.parse(beside.textContent)) : null;
-    var client = value(island.client);
-    var element = React.createElement(g.__albedo_require_record(island.entry)['default'], props);
-    for (var i = island.around.length - 1; i >= 0; i--) {
-      element = React.createElement(g.__albedo_require_record(island.around[i])['default'], { route: island.route }, element);
-    }
-    if (seeded && g.__ALBEDO_MODULES['react-app:albedo']) {
-      element = g.__albedo_require_record('react-app:albedo').__albedo_seeded(seeded, element);
-    }
-    var options = { identifierPrefix: island.prefix };
-    if (root.firstChild) { client.hydrateRoot(root, element, options); }
-    else { client.createRoot(root, options).render(element); }
-  }
-  var other = g.__ALBEDO_HYDRATE_ISLAND;
-  var hydrate = function(descriptor) {
-    var island = descriptor && islands[String(descriptor.component_id)];
-    if (island) { mount(island, descriptor); }
-    else if (typeof other === 'function') { other(descriptor); }
-  };
-  g.__ALBEDO_HYDRATE_ISLAND = hydrate;
-  var waiting = g.__ALBEDO_HYDRATE_QUEUE;
-  g.__ALBEDO_HYDRATE_QUEUE = { push: hydrate };
-  if (Array.isArray(waiting)) { waiting.forEach(hydrate); }
-})(globalThis);
-"#;
+/// The bridge between ALBEDO's hydration triggers and React's roots. A file of
+/// its own so the JS suites (`tests/bakabox/`) load the bytes that ship.
+const REACT_BRIDGE: &str = include_str!("../../assets/albedo-react-bridge.js");
 
 /// Everything served at [`REACT_RUNTIME_URL`].
 #[must_use]
@@ -147,20 +96,29 @@ impl ReactIsland {
         &self.entry_key
     }
 
-    /// The inline script that names the island to the bridge. `providers` are
-    /// the layouts' around it, outermost first, on `route`.
+    /// What the bridge mounts the island with on `route`: its records, the
+    /// layouts' providers around it (outermost first), its `useId` prefix.
+    ///
+    /// T-0147 · data on the island's hydration descriptor, not a script. As a
+    /// global registration keyed by component id it was overwritten by a second
+    /// route rendering the same component under other providers, and a page
+    /// fetched for a soft navigation must not have to run it.
     #[must_use]
-    pub fn registration(&self, component_id: u64, providers: &[&Self], route: &str) -> String {
+    pub fn registration(
+        &self,
+        component_id: u64,
+        providers: &[&Self],
+        route: &str,
+    ) -> serde_json::Value {
         let around: Vec<&str> = providers.iter().map(|one| one.entry_key()).collect();
-        let island = serde_json::json!({
+        serde_json::json!({
             "around": around,
             "route": route,
             "entry": self.entry_key,
             "react": self.react_key,
             "client": self.client_key,
             "prefix": Self::id_prefix(component_id),
-        });
-        format!("globalThis.__albedo_react_island(\"{component_id}\",{island});")
+        })
     }
 
     /// What an engine needs to server-render it, out of `records`, or `None` when

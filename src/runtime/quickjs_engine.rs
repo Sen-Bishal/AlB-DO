@@ -2685,10 +2685,11 @@ pub fn npm_record_linker_script() -> String {
   // has none, and a page's chunks register theirs.
   const __albedo_load = globalThis.__albedo_load_record;
   const __albedo_loaded = function(key) {{
-    if (typeof __albedo_load !== 'function' || !__albedo_load(key)) {{ return false; }}
+    if (typeof __albedo_load !== 'function' || !__albedo_load(key, true)) {{ return false; }}
+    // Before it runs: a registration that throws has still run package code.
     const __albedo_seal = globalThis.__albedo_sealed;
     if (__albedo_seal) {{ __albedo_seal.markThirdPartyRan(); }}
-    return true;
+    return __albedo_load(key);
   }};
 
   globalThis.__albedo_is_npm_module = function(specifier) {{
@@ -2978,12 +2979,21 @@ if (typeof globalThis.h !== 'function') {
   // terminate a text node; dropping `'` from the *attribute* escape is safe
   // because every attribute here is emitted double-quoted. `&`, `<` and `>` are
   // escaped in both, which is what actually prevents breaking out.
+  // 📏 One test, then the replaces only when something needs them: nearly every
+  // text and attribute value has nothing to escape, and three or four passes
+  // over each were a third of a 1,000-row render (T-0140). Same output.
+  const __albedo_needs_text_escape = /[&<>]/;
+  const __albedo_needs_attr_escape = /[&<>"]/;
   const __albedo_escape_text = function(str) {
-    return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const s = String(str);
+    if (!__albedo_needs_text_escape.test(s)) { return s; }
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   };
 
   const __albedo_escape_attr = function(str) {
-    return __albedo_escape_text(str).replace(/"/g, '&quot;');
+    const s = String(str);
+    if (!__albedo_needs_attr_escape.test(s)) { return s; }
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   };
 
   // T-0068 · put each field's error slot right after that field, as the
@@ -3505,6 +3515,151 @@ if (typeof globalThis.h !== 'function') {
     return out;
   };
 
+  // One attribute of a host tag, as ` name="value"`, ` name`, or nothing.
+  //
+  // Shared by `h`'s attribute loop and by host-tag templates
+  // (`transforms::host_templates`), which call it once per dynamic attribute.
+  // One function, so a compiled tag and an `h` tag cannot disagree on a byte.
+  // Not for `key`, `ref`, `children`, `data-albedo-id` or a form's `action` /
+  // `method`: the callers handle those first.
+  const __albedo_attr_one = function(key, value) {
+    // `false` is NOT skipped here any more — an enumerated attribute's `false`
+    // is a value it has to carry (`aria-hidden="false"`), and the attribute
+    // name is what decides, so the decision moved below the rename.
+    if (value === null || typeof value === 'undefined') {
+      return '';
+    }
+    // Event handlers (`onClick={fn}`) and any other function-valued prop are
+    // not HTML attributes — dropping them keeps server markup clean. The
+    // client-side binding for these is carried by the Phase K opcode stream,
+    // not by stringifying the closure into the tag.
+    if (typeof value === 'function') {
+      return '';
+    }
+    // One table, generated from `runtime::jsx_attributes` and installed by
+    // `build_jsx_attribute_table_script`. Not a ternary chain here and a
+    // `match` in the pure-Rust renderer: the two are required to agree
+    // byte-for-byte (see the void-element spelling below), and two hand-kept
+    // lists of the same rule is how they stop agreeing.
+    const attrName = globalThis.__albedo_attr_name(key);
+    // 🔑 Two spellings, and the attribute picks. A real boolean attribute is
+    // present-or-absent (`disabled`); an enumerated one carries the literal
+    // word (`aria-expanded="true"`), including for `false`, because a bare
+    // `aria-expanded` is the empty string and assistive technology reads that
+    // as *not expanded*. Radix routes every compound component's a11y through
+    // boolean aria props, so this branch is what makes `asChild` + `useId`
+    // amount to anything. Same table as the pure-Rust renderer.
+    if (typeof value === 'boolean') {
+      if (globalThis.__albedo_attr_bool_enumerated(attrName)) {
+        return ' ' + attrName + '="' + (value ? 'true' : 'false') + '"';
+      }
+      return value === true ? ' ' + attrName : '';
+    }
+    // `style` is an object in JSX and CSS text in HTML. Without this it fell
+    // through to `String(value)` and shipped `style="[object Object]"`.
+    if (attrName === 'style' && typeof value === 'object') {
+      const css = __albedo_style_to_css(value);
+      return css === '' ? '' : ' style="' + __albedo_escape_attr(css) + '"';
+    }
+    // ALB-03 · a `javascript:` URL in href/src/action/… is replaced, by the
+    // rule `runtime::jsx_attributes` generates for both server renderers.
+    return ' ' + attrName + '="'
+      + __albedo_escape_attr(globalThis.__albedo_attr_value(attrName, value)) + '"';
+  };
+  // The id this runtime stamped on every host element: no rename, no URL,
+  // not a boolean — only the escape (an author may have written one).
+  const __albedo_id_attr = function(id) {
+    if (id === null || typeof id === 'undefined' || typeof id === 'function') {
+      return '';
+    }
+    return ' data-albedo-id="' + __albedo_escape_attr(id) + '"';
+  };
+  // React's `key` is not an HTML attribute, but it IS the delta sink's
+  // reconciliation identity. Stamp it as `data-albedo-key` so a keyed list's
+  // Tier-B rows can be reconciled by the client sink — the QuickJS mirror of
+  // Phase-K's `stamp_row_key`. (A deliberate, list-scoped divergence from the
+  // plain `is_reserved_jsx_prop` strip; a stray non-list `key` just yields an
+  // inert attribute.)
+  const __albedo_key_attr = function(keyVal) {
+    if (keyVal === false || keyVal === null
+        || typeof keyVal === 'undefined' || typeof keyVal === 'function') {
+      return '';
+    }
+    return ' data-albedo-key="' + __albedo_escape_attr(keyVal) + '"';
+  };
+  globalThis.__albedo_ha = __albedo_attr_one;
+  globalThis.__albedo_hid = __albedo_id_attr;
+  globalThis.__albedo_hk = __albedo_key_attr;
+
+  // A child of a compiled host tag, as markup: exactly what
+  // `__albedo_push_children` + `join('')` make of it, without the array.
+  globalThis.__albedo_hc = function(value) {
+    if (typeof value === 'string') {
+      return __albedo_escape_text(value);
+    }
+    if (value instanceof AlbedoHtml) {
+      return value.v;
+    }
+    if (value === null || typeof value === 'undefined' || value === false) {
+      return '';
+    }
+    if (typeof value === 'number') {
+      return String(value);
+    }
+    const out = [];
+    __albedo_push_children(value, out);
+    return out.length === 1 ? out[0].v : out.join('');
+  };
+
+  // A compiled tag's children when one of them must be forced after its later
+  // siblings ran: `(markup, value, markup, …, markup)`, every value embedded
+  // only now — when `h` would have, at the tag's own call.
+  globalThis.__albedo_hj = function() {
+    let out = arguments[0];
+    for (let i = 1; i < arguments.length; i += 2) {
+      out += globalThis.__albedo_hc(arguments[i]) + arguments[i + 1];
+    }
+    return out;
+  };
+
+  // The outermost tag of a compiled host-tag tree — the one element of the tree
+  // anything can hold, so the one that keeps `type` and `props` for
+  // `cloneElement` / Radix's `getElementRef`. Its attributes and children
+  // arrive as finished strings; `props` is the React shape `__albedo_element`
+  // gives an `h` tag, built only if something reads it (nearly nothing does,
+  // and building it for every row was a tenth of a 1,000-row render, T-0140).
+  // Its children are the one rendered string rather than one value per child:
+  // the same markup when re-emitted, which is all a clone does with them.
+  function AlbedoTpl(html, type, raw, inner) {
+    this.v = html;
+    this.type = type;
+    this.__albedoRaw = raw;
+    this.__albedoInner = inner;
+  }
+  AlbedoTpl.prototype = Object.create(AlbedoHtml.prototype);
+  AlbedoTpl.prototype.constructor = AlbedoTpl;
+  const __albedo_own_props = function(element, props) {
+    Object.defineProperty(element, 'props', {
+      value: props, writable: true, enumerable: true, configurable: true
+    });
+  };
+  Object.defineProperty(AlbedoTpl.prototype, 'props', {
+    configurable: true,
+    get: function() {
+      const inner = this.__albedoInner;
+      const props = __albedo_react_props(this.__albedoRaw, inner === '' ? [] : [new AlbedoHtml(inner)]);
+      __albedo_own_props(this, props);
+      return props;
+    },
+    set: function(props) { __albedo_own_props(this, props); }
+  });
+  globalThis.__albedo_he = function(type, raw, attrs, inner) {
+    const html = inner === '' && __albedo_is_void_tag(type)
+      ? '<' + type + attrs + ' />'
+      : '<' + type + attrs + '>' + inner + '</' + type + '>';
+    return new AlbedoTpl(html, type, raw, inner);
+  };
+
   const h = function(type, props, ...children) {
     if (type === 'children') {
       // A content sink, not a wrapper: attrs and children are ignored, matching
@@ -3575,6 +3730,12 @@ if (typeof globalThis.h !== 'function') {
       if (!Object.prototype.hasOwnProperty.call(safeProps, key)) {
         continue;
       }
+      // The id this runtime stamped on every host element: no rename, no URL,
+      // not a boolean — only the escape (an author may have written one).
+      if (key === 'data-albedo-id') {
+        attrs += __albedo_id_attr(safeProps[key]);
+        continue;
+      }
       // React's `key` is not an HTML attribute, but it IS the delta sink's
       // reconciliation identity. Stamp it as `data-albedo-key` so a keyed list's
       // Tier-B rows can be reconciled by the client sink — the QuickJS mirror of
@@ -3583,11 +3744,7 @@ if (typeof globalThis.h !== 'function') {
       // `is_reserved_jsx_prop` strip; a stray non-list `key` just yields an inert
       // attribute.)
       if (key === 'key') {
-        const keyVal = safeProps.key;
-        if (keyVal !== false && keyVal !== null
-            && typeof keyVal !== 'undefined' && typeof keyVal !== 'function') {
-          attrs += ' data-albedo-key="' + __albedo_escape_attr(keyVal) + '"';
-        }
+        attrs += __albedo_key_attr(safeProps.key);
         continue;
       }
       if (__albedo_is_reserved_prop(key)) {
@@ -3608,54 +3765,7 @@ if (typeof globalThis.h !== 'function') {
       if (formActionEndpoint !== null && key === 'method') {
         continue;
       }
-      const value = safeProps[key];
-      // `false` is NOT skipped here any more — an enumerated attribute's `false`
-      // is a value it has to carry (`aria-hidden="false"`), and the attribute
-      // name is what decides, so the decision moved below the rename.
-      if (value === null || typeof value === 'undefined') {
-        continue;
-      }
-      // Event handlers (`onClick={fn}`) and any other function-valued prop are
-      // not HTML attributes — dropping them keeps server markup clean. The
-      // client-side binding for these is carried by the Phase K opcode stream,
-      // not by stringifying the closure into the tag.
-      if (typeof value === 'function') {
-        continue;
-      }
-      // One table, generated from `runtime::jsx_attributes` and installed by
-      // `build_jsx_attribute_table_script`. Not a ternary chain here and a
-      // `match` in the pure-Rust renderer: the two are required to agree
-      // byte-for-byte (see the void-element spelling below), and two hand-kept
-      // lists of the same rule is how they stop agreeing.
-      const attrName = globalThis.__albedo_attr_name(key);
-      // 🔑 Two spellings, and the attribute picks. A real boolean attribute is
-      // present-or-absent (`disabled`); an enumerated one carries the literal
-      // word (`aria-expanded="true"`), including for `false`, because a bare
-      // `aria-expanded` is the empty string and assistive technology reads that
-      // as *not expanded*. Radix routes every compound component's a11y through
-      // boolean aria props, so this branch is what makes `asChild` + `useId`
-      // amount to anything. Same table as the pure-Rust renderer.
-      if (typeof value === 'boolean') {
-        if (globalThis.__albedo_attr_bool_enumerated(attrName)) {
-          attrs += ' ' + attrName + '="' + (value ? 'true' : 'false') + '"';
-        } else if (value === true) {
-          attrs += ' ' + attrName;
-        }
-        continue;
-      }
-      // `style` is an object in JSX and CSS text in HTML. Without this it fell
-      // through to `String(value)` and shipped `style="[object Object]"`.
-      if (attrName === 'style' && typeof value === 'object') {
-        const css = __albedo_style_to_css(value);
-        if (css !== '') {
-          attrs += ' style="' + __albedo_escape_attr(css) + '"';
-        }
-        continue;
-      }
-      // ALB-03 · a `javascript:` URL in href/src/action/… is replaced, by the
-      // rule `runtime::jsx_attributes` generates for both server renderers.
-      attrs += ' ' + attrName + '="'
-        + __albedo_escape_attr(globalThis.__albedo_attr_value(attrName, value)) + '"';
+      attrs += __albedo_attr_one(key, safeProps[key]);
     }
 
     // Phase L · stamp the real endpoint, the rewritten action hook, and the
@@ -3803,15 +3913,44 @@ if (typeof globalThis.h !== 'function') {
   globalThis.__albedo_reset_element_counter = function() {
     __albedo_element_counter = 0;
   };
+  // 📏 FNV-1a runs left to right, so the state after `"{spec}#"` is the same
+  // for every element of a module: it is kept, and only the counter's digits
+  // are hashed per element. Hashing the whole key per element was 55 of the
+  // 86 ms a 1,000-row table took to render (T-0140). Same bits as before.
+  // 📏 And the state after every digit but the last is kept too, per module:
+  // ten consecutive ids share it, so an id costs one FNV step (T-0140 step 2,
+  // where ids were half of what was left of a 1,000-row render).
+  // `prefixes[q]` is the state after `"{spec}#{q}"`; `q = 0` is no digits at
+  // all, because `0`–`9` have no leading digit.
+  const __albedo_spec_states = Object.create(null);
+  const __albedo_id_prefix = function(entry, q) {
+    let state = entry.prefixes[q];
+    if (state === undefined) {
+      state = __albedo_fnv1a_32_from(entry.base, String(q));
+      entry.prefixes[q] = state;
+    }
+    return state;
+  };
   globalThis.__albedo_stable_id = function(moduleSpec) {
     const counter = __albedo_element_counter++;
-    return globalThis.__albedo_fnv1a_32(String(moduleSpec) + '#' + counter);
+    let entry = __albedo_spec_states[moduleSpec];
+    if (entry === undefined) {
+      const base = __albedo_fnv1a_32_from(0x811c9dc5 >>> 0, String(moduleSpec) + '#');
+      entry = { base: base, prefixes: [base] };
+      __albedo_spec_states[moduleSpec] = entry;
+    }
+    const q = (counter / 10) | 0;
+    const state = q === 0 ? entry.base : __albedo_id_prefix(entry, q);
+    return String(Math.imul((state ^ (48 + counter - q * 10)) >>> 0, 16777619) >>> 0);
   };
   // FNV-1a over UTF-8 BYTES, matching `fnv1a_32(key.as_bytes())`. Specs are
   // ASCII in practice, but a project under a non-ASCII path would otherwise
   // hash differently on each side and silently unbind every element in it.
   globalThis.__albedo_fnv1a_32 = function(key) {
-    let hash = 0x811c9dc5 >>> 0;
+    return String(__albedo_fnv1a_32_from(0x811c9dc5 >>> 0, key) >>> 0);
+  };
+  const __albedo_fnv1a_32_from = function(start, key) {
+    let hash = start >>> 0;
     for (let i = 0; i < key.length; i++) {
       const code = key.charCodeAt(i);
       if (code < 0x80) {
@@ -3830,7 +3969,7 @@ if (typeof globalThis.h !== 'function') {
         hash = Math.imul((hash ^ bytes[b]) >>> 0, 16777619) >>> 0;
       }
     }
-    return String(hash >>> 0);
+    return hash >>> 0;
   };
 
   // Phase L · `<Link href>` on the QuickJS render path.
@@ -5310,16 +5449,24 @@ pub(crate) const REACT_LIVE_STORE: &str = r#"
     held[topic] = { value: value, v: v };
     if (changed) { (listeners[topic] || []).slice().forEach(function(listener) { listener(); }); }
   }
+  function valid(message) {
+    if (!message || !Number.isSafeInteger(message.v) || message.v < 0) { return false; }
+    return has(message, 'all') || (Number.isSafeInteger(message.from) && message.from >= 0 &&
+      message.v > message.from && Number.isSafeInteger(message.at) && message.at >= 0 &&
+      Number.isSafeInteger(message.del) && message.del >= 0 && Array.isArray(message.rows));
+  }
   function apply(topic, message) {
     var was = held[topic];
-    if (!message || typeof message.v !== 'number') { return; }
+    if (!valid(message)) { again(); return; }
     if (has(message, 'all')) {
       if (!was || message.v >= was.v) { put(topic, was ? keeping(was.value, message.all) : message.all, message.v); }
-    } else if (was && message.from === was.v && Array.isArray(was.value)) {
+    } else if (was && message.v <= was.v) { return; }
+    else if (was && message.from === was.v && Array.isArray(was.value)) {
+      if (message.at > was.value.length || message.del > was.value.length - message.at) { again(); return; }
       var next = was.value;
       if (message.del || message.rows.length) {
-        next = was.value.slice();
-        next.splice.apply(next, [message.at, message.del].concat(message.rows));
+        // Concatenation keeps row identity without one function argument per inserted row.
+        next = was.value.slice(0, message.at).concat(message.rows, was.value.slice(message.at + message.del));
       }
       put(topic, next, message.v);
     } else if (!was || message.v > was.v) { again(); }
@@ -5363,9 +5510,14 @@ pub(crate) const REACT_LIVE_STORE: &str = r#"
       var message = null;
       try { message = JSON.parse(text); } catch (_e) { return; }
       if (has(slots, slot)) { apply(slots[slot], message); }
-      else if (message && typeof message.v === 'number') {
-        if (has(message, 'all')) { early[slot] = []; }
-        (early[slot] = early[slot] || []).push(message);
+      else if (valid(message)) {
+        var waiting = early[slot] || [];
+        if (has(message, 'all')) {
+          // A delayed seed must not erase a newer value or the changes after it.
+          waiting = waiting.filter(function(one) { return one.v > message.v; });
+          waiting.unshift(message);
+        } else { waiting.push(message); }
+        early[slot] = waiting;
       }
     },
     topic: function(read) { return has(topics, read) ? topics[read] : null; },
@@ -6011,6 +6163,9 @@ fn transpile_module_source_for_quickjs(
         // renderer.
         if target == TranspileTarget::Server {
             crate::transforms::thunk_children::thunk_component_children(&mut module);
+            // T-0140 · host-tag trees to string concatenation. After the thunk
+            // pass, which matches on the `h(Component, …)` calls this leaves alone.
+            crate::transforms::host_templates::compile_host_templates(&mut module);
         }
 
         emit_module_source(specifier, &module, source_map)
@@ -6995,7 +7150,8 @@ mod tests {
         "#;
 
         let compiled = compile_module_script_for_quickjs("components/App.tsx", source).unwrap();
-        assert!(compiled.contains("h("));
+        // Lowered, then compiled to a host-tag template (T-0140): no JSX left.
+        assert!(compiled.contains(r#"__albedo_he("main""#), "{compiled}");
         assert!(!compiled.contains("<main>"));
         assert!(!compiled.contains(": string"));
         assert!(!compiled.contains(" as string"));

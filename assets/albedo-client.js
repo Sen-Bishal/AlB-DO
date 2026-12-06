@@ -360,7 +360,7 @@
     var hooks = fiber.hooks;
     var prev = hooks[index];
     var changed = !prev || !deps || depsChanged(prev.deps, deps);
-    var cell = { effect: changed ? effect : null, deps: deps, cleanup: prev ? prev.cleanup : null };
+    var cell = { effect: changed ? effect : null, deps: deps, cleanup: prev ? prev.cleanup : null, fiber: fiber };
     hooks[index] = cell;
     if (changed) {
       pendingEffects.push(cell);
@@ -515,13 +515,30 @@
     pendingEffects = [];
     for (var i = 0; i < effects.length; i++) {
       var cell = effects[i];
+      // Its instance was unmounted after the render that queued it (a route
+      // ended between the two): `unmount` already ran the cleanup, and the
+      // effect must not start again on a component that is gone.
+      if (cell.fiber && cell.fiber.unmounted) {
+        continue;
+      }
       if (typeof cell.cleanup === 'function') {
-        try { cell.cleanup(); } catch (err) { reportError(err); }
+        var cleanup = cell.cleanup;
+        cell.cleanup = null;
+        try { cleanup(); } catch (err) { reportError(err); }
+      }
+      // A cleanup may synchronously end its route. Do not start its replacement.
+      if (cell.fiber && cell.fiber.unmounted) {
+        continue;
       }
       if (typeof cell.effect === 'function') {
         try {
           var ret = cell.effect();
-          cell.cleanup = typeof ret === 'function' ? ret : null;
+          if (cell.fiber && cell.fiber.unmounted) {
+            // Disposal can also occur inside the effect, before it returns cleanup.
+            if (typeof ret === 'function') { ret(); }
+          } else {
+            cell.cleanup = typeof ret === 'function' ? ret : null;
+          }
         } catch (err) { reportError(err); }
       }
     }
@@ -947,7 +964,10 @@
       for (var i = 0; i < instance.hooks.length; i++) {
         var hook = instance.hooks[i];
         if (hook && typeof hook.cleanup === 'function') {
-          try { hook.cleanup(); } catch (err) { reportError(err); }
+          var cleanup = hook.cleanup;
+          // Once: an effect queued before the unmount must not find it again.
+          hook.cleanup = null;
+          try { cleanup(); } catch (err) { reportError(err); }
         }
       }
     }
@@ -958,12 +978,24 @@
     // a consumer never holds a node that has left the document. Not a group
     // (Fragment/Provider): those never carry a `ref` prop that means anything.
     if (instance.childInstances && !instance.isGroup && instance.vnode && instance.vnode.props) {
-      attachRef(instance.vnode.props.ref, null);
+      var props = instance.vnode.props;
+      // The DOM can be hydrated again; old handlers must not keep the ended instance alive.
+      for (var key in props) {
+        if (hasOwn(props, key) && key.length > 2 && key[0] === 'o' && key[1] === 'n'
+          && key[2] >= 'A' && key[2] <= 'Z') {
+          applyProp(instance.dom, key, props[key], undefined);
+        }
+      }
+      attachRef(props.ref, null);
     }
     if (instance.childInstances) {
       for (var j = 0; j < instance.childInstances.length; j++) {
         unmount(instance.childInstances[j]);
       }
+    }
+    // Portal DOM lives outside its root and must leave with its instance.
+    if (instance.isPortal) {
+      removeInstance(instance);
     }
   }
 
@@ -1313,8 +1345,28 @@
   // Hydrate `vnode` against `root` treating `root` itself as the component's
   // output node (the island marker element). This is the production entry the
   // bootstrap reaches through `__ALBEDO_HYDRATE_ISLAND`.
+  // T-0147 · hydrate, and if the tree throws part-way, take back what the part
+  // that did render queued: its effects leave the shared queue (or the next
+  // mount anywhere would start them, for a tree no route owns) and its
+  // components are marked ended, so a listener already attached to a node of
+  // the half-hydrated tree cannot re-render it. Then the error goes on.
+  function hydrateOwned(dom, vnode, parentDom) {
+    var mark = pendingEffects.length;
+    try {
+      return hydrateInstance(dom, vnode, parentDom);
+    } catch (err) {
+      var abandoned = pendingEffects.splice(mark, pendingEffects.length - mark);
+      for (var i = 0; i < abandoned.length; i++) {
+        if (abandoned[i].fiber) {
+          abandoned[i].fiber.unmounted = true;
+        }
+      }
+      throw err;
+    }
+  }
+
   function hydrateIsland(vnode, root) {
-    var instance = hydrateInstance(root, vnode, root.parentNode || root);
+    var instance = hydrateOwned(root, vnode, root.parentNode || root);
     root.__albedoRoot = instance;
     runEffects();
     return instance;
@@ -1323,7 +1375,7 @@
   // Hydrate `vnode` against the single child of `container` (the simple form
   // used by tests and by callers that own a wrapper element).
   function hydrate(vnode, container) {
-    var instance = hydrateInstance(container.firstChild, vnode, container);
+    var instance = hydrateOwned(container.firstChild, vnode, container);
     container.__albedoRoot = instance;
     runEffects();
     return instance;
@@ -1369,6 +1421,24 @@
     hydrateIsland(h(component, props), root);
   }
 
+  // T-0147 · end one mounted root: every effect's cleanup runs, a re-render
+  // already queued for it is skipped (`flush` checks `unmounted`), and the
+  // element forgets it was hydrated. The component's CODE stays registered —
+  // another route that renders the same component mounts it again. Returns
+  // whether there was a root to end, so a caller can ask each host in turn.
+  function disposeRoot(root) {
+    var instance = root && root.__albedoRoot;
+    if (!instance) {
+      return false;
+    }
+    root.__albedoRoot = null;
+    unmount(instance);
+    if (root.removeAttribute) {
+      root.removeAttribute('data-albedo-hydrated');
+    }
+    return true;
+  }
+
   var api = {
     h: h,
     Fragment: Fragment,
@@ -1386,6 +1456,7 @@
     hydrate: hydrate,
     hydrateIsland: hydrateIsland,
     registerComponent: registerComponent,
+    disposeRoot: disposeRoot,
   };
 
   // Phase L · `<Link href>` in a client island.

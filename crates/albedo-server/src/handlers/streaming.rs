@@ -95,6 +95,10 @@ pub struct StreamingAppState {
     /// CLI diagnostics are once per route pattern/message for this server,
     /// independent of tracing and shared by concurrent requests.
     render_errors_seen: Arc<Mutex<HashSet<(String, String)>>>,
+    /// T-0148 · this build's compatibility id, carried in every page's data
+    /// block. Two pages with the same id were served by one build: a soft
+    /// navigation between them can keep the client scripts it already runs.
+    compat: Arc<str>,
 }
 
 /// R1b · what the WT bridge needs to bind a session.
@@ -127,7 +131,16 @@ impl StreamingAppState {
             hmr: false,
             live_authority: None,
             render_errors_seen: Arc::new(Mutex::new(HashSet::new())),
+            compat: Arc::from(""),
         }
+    }
+
+    /// T-0148 · bind this build's compatibility id
+    /// ([`crate::renderer_runtime::compatibility_id`]).
+    #[must_use]
+    pub fn with_compat(mut self, compat: impl Into<Arc<str>>) -> Self {
+        self.compat = compat.into();
+        self
     }
 
     /// R1b · wire the live-connection registry (production).
@@ -980,6 +993,7 @@ fn build_stream(
                 app.transport.webtransport_path.as_str(),
                 &csrf_token,
                 &painted,
+                &app.compat,
             ),
             hydration,
             &ctx,
@@ -1100,6 +1114,7 @@ fn build_shell_chunk(
     // Empty on the WebTransport path, which ships opcode frames rather than
     // injected markup and is JS-guaranteed by definition.
     painted: &HashMap<String, InjectionChunk>,
+    compat: &str,
 ) -> String {
     fill_server_placeholders(
         assemble_shell(
@@ -1108,6 +1123,7 @@ fn build_shell_chunk(
             webtransport_path,
             csrf_token,
             painted,
+            compat,
         ),
         hydration
             .map(|h| h.placeholders.as_slice())
@@ -1127,19 +1143,21 @@ fn assemble_shell(
     webtransport_path: &str,
     csrf_token: &str,
     painted: &HashMap<String, InjectionChunk>,
+    compat: &str,
 ) -> String {
     let mut shell = route.shell.doctype_and_head.clone();
     shell.push_str(&route.shell.body_open);
-    // Both globals are read by the client runtime and by nothing else, so a
-    // route the build gave no runtime (see `route_needs_client_runtime`) gets
-    // neither — a page of static markup ships no script at all.
+    // Read by the client runtime and by nothing else, so a route the build gave
+    // no runtime (see `route_needs_client_runtime`) gets none — a page of static
+    // markup ships no script at all.
     if !route.shell.shim_script.is_empty() {
-        shell.push_str(&transport_hint_script(
-            negotiated_transport,
+        shell.push_str(&page_data_script(&PageData {
+            transport: negotiated_transport,
             webtransport_path,
-            route_needs_live_lane(route),
-        ));
-        shell.push_str(&csrf_bootstrap_script(csrf_token));
+            live: route_needs_live_lane(route),
+            csrf_token,
+            compat,
+        }));
         shell.push_str(&route.shell.shim_script);
     }
 
@@ -1409,6 +1427,7 @@ async fn stream_route_over_webtransport(
         // WebTransport ran JavaScript to open the session, so the no-JS reader
         // this painting exists for cannot be on this path at all.
         &HashMap::new(),
+        &app.compat,
     );
     shell.push_str(&route.shell.body_close);
     sessions
@@ -1758,43 +1777,67 @@ fn maybe_webtransport_session_id(req: &Request) -> Option<Uuid> {
         .and_then(|value| Uuid::parse_str(value).ok())
 }
 
-/// Publishes the per-session CSRF token to same-origin JavaScript as
-/// `globalThis.__ALBEDO_CSRF__`, so the client runtime can attach it as
-/// the `x-albedo-csrf` header on every action POST. That header is the
-/// only token channel click/input actions have — their bincode payload
-/// carries no field for one — so without this the action gate would
-/// reject every non-form action.
-///
-/// Safe to expose: this is not the session secret (that stays in the
-/// `HttpOnly` `__Host-albedo-session` cookie) and it is already present in the
-/// DOM as every form's hidden `_csrf` input, readable by any same-origin
-/// script. A CSRF token defends against cross-*site* forgery, which the
-/// same-origin policy already keeps from reading this value; it does not
-/// defend against XSS, which could read the hidden input regardless.
-///
-/// The token is 32 hex chars from [`crate::render::csrf`], so JSON
-/// string-encoding it is belt-and-suspenders against any character that
-/// would need escaping inside the `<script>`.
-pub(crate) fn csrf_bootstrap_script(csrf_token: &str) -> String {
-    let literal = serde_json::to_string(csrf_token).unwrap_or_else(|_| "\"\"".to_string());
-    format!("<script>globalThis.__ALBEDO_CSRF__={literal};</script>")
+/// The element id of a page's data block.
+pub const PAGE_DATA_ELEMENT_ID: &str = "__ALBEDO_PAGE__";
+
+/// What one page tells its client scripts about itself.
+pub(crate) struct PageData<'a> {
+    pub transport: NegotiatedTransport,
+    pub webtransport_path: &'a str,
+    /// Does this route need the live lane (see [`route_needs_live_lane`]).
+    pub live: bool,
+    pub csrf_token: &'a str,
+    /// This build's compatibility id.
+    pub compat: &'a str,
 }
 
-fn transport_hint_script(
-    transport: NegotiatedTransport,
-    webtransport_path: &str,
-    needs_live_lane: bool,
-) -> String {
-    let endpoint = match transport {
-        NegotiatedTransport::WebTransport => webtransport_path,
+/// T-0148 · a page's per-request values as an inert JSON block:
+///
+/// ```text
+/// <script type="application/json" id="__ALBEDO_PAGE__">
+///   {"v":1,"compat":"…","csrf":"…","transport":"sse","wt":"","live":true}
+/// </script>
+/// ```
+///
+/// These were two inline scripts assigning globals. As data, a page fetched for
+/// a soft navigation can be read without running anything it carries; the
+/// client scripts (`runtime.js`, `wt-bootstrap.js`) adopt the values into the
+/// same globals they always read.
+///
+/// The CSRF token is published so the client runtime can attach it as the
+/// `x-albedo-csrf` header on every action POST — the only token channel
+/// click/input actions have, since their bincode payload carries no field for
+/// one. Safe to expose: it is not the session secret (that stays in the
+/// `HttpOnly` `__Host-albedo-session` cookie) and every form already carries it
+/// as a hidden `_csrf` input any same-origin script can read. It defends against
+/// cross-*site* forgery, which the same-origin policy keeps from reading this
+/// block; it does not defend against XSS, which could read the input regardless.
+pub(crate) fn page_data_script(data: &PageData<'_>) -> String {
+    let endpoint = match data.transport {
+        NegotiatedTransport::WebTransport => data.webtransport_path,
         NegotiatedTransport::Sse => "",
     };
-    let endpoint_literal = serde_json::to_string(endpoint).unwrap_or_else(|_| "\"\"".to_string());
+    let json = json!({
+        "v": 1,
+        "compat": data.compat,
+        "csrf": data.csrf_token,
+        "transport": data.transport.as_header_value(),
+        "wt": endpoint,
+        "live": data.live,
+    });
     format!(
-        "<script>globalThis.__ALBEDO_ACTIVE_TRANSPORT__=\"{}\";globalThis.__ALBEDO_WT_ENDPOINT__={};globalThis.__ALBEDO_LIVE__={};</script>",
-        transport.as_header_value(),
-        endpoint_literal,
-        needs_live_lane
+        "<script type=\"application/json\" id=\"{PAGE_DATA_ELEMENT_ID}\">{}</script>",
+        // Inert JSON, but the parser still ends the element at `</script`.
+        json.to_string().replace('<', "\\u003c")
+    )
+}
+
+/// The exact text a page's data block carries for `csrf_token`, so the static
+/// export can blank it.
+pub(crate) fn page_data_csrf_field(csrf_token: &str) -> String {
+    format!(
+        "\"csrf\":{}",
+        serde_json::to_string(csrf_token).unwrap_or_else(|_| "\"\"".to_string())
     )
 }
 
@@ -2304,29 +2347,61 @@ mod tests {
         assert_eq!(negotiate_transport(&req, &config), NegotiatedTransport::Sse);
     }
 
-    #[test]
-    fn test_transport_hint_script_disables_wt_endpoint_for_sse_fallback() {
-        let script = transport_hint_script(NegotiatedTransport::Sse, "/_albedo/wt", false);
-        assert!(script.contains("__ALBEDO_ACTIVE_TRANSPORT__=\"sse\""));
-        assert!(script.contains("__ALBEDO_WT_ENDPOINT__=\"\""));
-        assert!(script.contains("__ALBEDO_LIVE__=false"));
+    /// The JSON inside a page data block.
+    fn page_data_json(script: &str) -> serde_json::Value {
+        let body = script
+            .split_once('>')
+            .and_then(|(_, rest)| rest.strip_suffix("</script>"))
+            .expect("a script element");
+        serde_json::from_str(body).expect("JSON")
+    }
+
+    fn page_data_for(transport: NegotiatedTransport, live: bool, csrf: &str) -> String {
+        page_data_script(&PageData {
+            transport,
+            webtransport_path: "/_albedo/wt",
+            live,
+            csrf_token: csrf,
+            compat: "c0ffee",
+        })
     }
 
     #[test]
-    fn csrf_bootstrap_script_publishes_the_token_to_the_global() {
-        // The client runtime reads `globalThis.__ALBEDO_CSRF__` to attach
-        // the `x-albedo-csrf` header on every action POST. If this stops
-        // emitting the token, every click/input action 403s — so pin both
-        // the global name and that the real token lands in it.
-        let script = csrf_bootstrap_script("cafebabecafebabecafebabecafebabe");
-        assert!(
-            script.contains("globalThis.__ALBEDO_CSRF__=\"cafebabecafebabecafebabecafebabe\""),
-            "token must be published to the runtime's global: {script}"
+    fn test_page_data_disables_wt_endpoint_for_sse_fallback() {
+        let script = page_data_for(NegotiatedTransport::Sse, false, "t");
+        assert!(script.starts_with("<script type=\"application/json\" id=\"__ALBEDO_PAGE__\">"));
+        let data = page_data_json(&script);
+        assert_eq!(data["transport"], "sse");
+        assert_eq!(data["wt"], "");
+        assert_eq!(data["live"], false);
+        assert_eq!(data["compat"], "c0ffee");
+    }
+
+    #[test]
+    fn page_data_publishes_the_csrf_token() {
+        // The client runtime adopts `csrf` into `globalThis.__ALBEDO_CSRF__` to
+        // attach the `x-albedo-csrf` header on every action POST. If this stops
+        // carrying the token, every click/input action 403s.
+        let script = page_data_for(
+            NegotiatedTransport::Sse,
+            true,
+            "cafebabecafebabecafebabecafebabe",
+        );
+        assert_eq!(
+            page_data_json(&script)["csrf"],
+            "cafebabecafebabecafebabecafebabe"
         );
         assert!(
-            !script.contains("=\"\""),
-            "an empty token is the silent 403 this guards"
+            script.contains(&page_data_csrf_field("cafebabecafebabecafebabecafebabe")),
+            "the static export blanks exactly this text: {script}"
         );
+    }
+
+    #[test]
+    fn page_data_cannot_end_its_element_early() {
+        let script = page_data_for(NegotiatedTransport::Sse, true, "</script><b>");
+        assert_eq!(script.matches("</script>").count(), 1, "{script}");
+        assert_eq!(page_data_json(&script)["csrf"], "</script><b>");
     }
 
     #[test]
@@ -2453,11 +2528,11 @@ mod tests {
     }
 
     #[test]
-    fn test_transport_hint_script_sets_wt_endpoint_for_webtransport_mode() {
-        let script = transport_hint_script(NegotiatedTransport::WebTransport, "/_albedo/wt", true);
-        assert!(script.contains("__ALBEDO_ACTIVE_TRANSPORT__=\"webtransport\""));
-        assert!(script.contains("__ALBEDO_WT_ENDPOINT__=\"/_albedo/wt\""));
-        assert!(script.contains("__ALBEDO_LIVE__=true"));
+    fn test_page_data_sets_wt_endpoint_for_webtransport_mode() {
+        let data = page_data_json(&page_data_for(NegotiatedTransport::WebTransport, true, "t"));
+        assert_eq!(data["transport"], "webtransport");
+        assert_eq!(data["wt"], "/_albedo/wt");
+        assert_eq!(data["live"], true);
     }
 
     /// The invariant the whole `__ALBEDO_LIVE__` design exists to hold:

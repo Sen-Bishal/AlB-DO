@@ -508,6 +508,35 @@ function decodeBase64(g, text) {
   return bytes;
 }
 
+/**
+ * T-0148 · adopt the page's data block (`#__ALBEDO_PAGE__`) into the globals
+ * this module and PHOSPHOR read: `__ALBEDO_LIVE__`, `__ALBEDO_ACTIVE_TRANSPORT__`,
+ * `__ALBEDO_WT_ENDPOINT__`. This module is `async`, so it may run before
+ * `runtime.js` (whose `adoptPageData` is the twin of this) and reads the
+ * block itself. Exported for tests.
+ *
+ * @param {object} g  the global object, with `document`
+ * @returns {object|null} the data, or null when the page carries none
+ */
+export function readPageData(g) {
+  const doc = g.document;
+  const block = doc && typeof doc.getElementById === 'function'
+    ? doc.getElementById('__ALBEDO_PAGE__')
+    : null;
+  if (!block) return null;
+  let data;
+  try {
+    data = JSON.parse(block.textContent || '{}');
+  } catch {
+    return null;
+  }
+  if (!data || data.v !== 1) return null;
+  g.__ALBEDO_LIVE__ = data.live === true;
+  g.__ALBEDO_ACTIVE_TRANSPORT__ = typeof data.transport === 'string' ? data.transport : 'sse';
+  g.__ALBEDO_WT_ENDPOINT__ = typeof data.wt === 'string' ? data.wt : '';
+  return data;
+}
+
 // ── Side-effect: browser boot ────────────────────────────────────────
 //
 // PHOSPHOR first: when the environment has Web Locks + BroadcastChannel,
@@ -517,6 +546,7 @@ function decodeBase64(g, text) {
 // keeps today's behavior there bit-for-bit.
 
 if (typeof globalThis !== 'undefined' && globalThis.document) {
+  readPageData(globalThis);
   bootWebTransport(globalThis);
   if (!bootPhosphor(globalThis)) {
     bootPatchStream(globalThis);

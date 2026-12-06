@@ -223,17 +223,26 @@ test('the dispatcher is a router: owned proxy runs local, others fall through', 
     eventDispatcher: (proxyId, event) => fellThrough.push({ proxyId, event }),
   });
 
+  const prior = bakabox.eventDispatcher;
   globalThis.__albedoReactive.installReactiveRuntime({
     vm: bakabox,
     payload: counterPayload(),
     root: doc,
   });
 
-  // Proxy 7 is owned by the island → handled locally, no fall-through.
-  bakabox.eventDispatcher(7, { type: 'click' });
+  // T-0148 · the island's router is held by the listeners its install bound,
+  // and the VM's own dispatcher is handed back unchanged, so installs do not
+  // chain. A click on the island's button (proxy 7) is its router's: local,
+  // no fall-through.
+  const button = doc.querySelectorAll(`[${DEFAULT_ANCHOR_ATTRIBUTE}]`).find(
+    (el) => el.getAttribute(DEFAULT_ANCHOR_ATTRIBUTE) === '2',
+  );
+  button.dispatchEventByName('click', { type: 'click', target: button });
   assert.equal(fellThrough.length, 0, 'owned proxy must not reach the prior dispatcher');
 
-  // Proxy 999 is unknown → routed to the prior (server-action) dispatcher.
+  // Anything bound later, through the VM, reaches the prior (server-action)
+  // dispatcher — the VM was left as the install found it.
+  assert.equal(bakabox.eventDispatcher, prior, 'the install left the VM dispatcher alone');
   bakabox.eventDispatcher(999, { type: 'click' });
   assert.deepStrictEqual(fellThrough, [{ proxyId: 999, event: { type: 'click' } }]);
 });
