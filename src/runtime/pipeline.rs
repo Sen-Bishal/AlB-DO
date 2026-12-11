@@ -1443,8 +1443,14 @@ mod tests {
     fn resolved_future_ships_patch_frame_with_resolution() {
         let (pipeline, runtime) = build_async_pipeline();
 
+        // Held until the placeholder has been drained. An unheld resolver
+        // can finish before that drain and ship its Patch in the same batch
+        // (see `drain_opcode_chunks`), which this test would then discard
+        // with the placeholder (Windows CI, 6 Dec 2026: 0 frames shipped).
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
         let suspense_id = pipeline
-            .enqueue_async_island(StableId(11), async {
+            .enqueue_async_island(StableId(11), async move {
+                let _ = released.await;
                 vec![Instruction::Create {
                     tag_id: TagId(0),
                     stable_id: StableId(11),
@@ -1454,6 +1460,9 @@ mod tests {
 
         // Drain the placeholder so it doesn't show up in the next drain.
         let _ = pipeline.drain_opcode_chunks();
+        release
+            .send(())
+            .expect("the resolver must still be waiting");
 
         // Wait for the worker thread to run the resolver and send its
         // resolution; every drain until then ships nothing.
