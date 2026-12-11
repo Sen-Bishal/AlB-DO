@@ -183,7 +183,7 @@ jobs:
           [ "$ACTUAL" = "albedo $VERSION" ] || { echo "::error::image says '$ACTUAL'"; exit 1; }
 
       - name: Log in to GHCR
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' && github.event_name == 'push'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -195,7 +195,7 @@ jobs:
         with:
           context: image
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.ref_type == 'tag' }}
+          push: ${{ github.ref_type == 'tag' && github.event_name == 'push' }}
           tags: ${{ env.TAGS }}
           labels: |
             org.opencontainers.image.source=https://github.com/Sen-Bishal/AlB-DO
@@ -342,9 +342,13 @@ jobs:
           Copy-Item -Recurse stage/completions "stage/$name/completions"
           Copy-Item LICENSE.md, README.md "stage/$name/"
           Compress-Archive -Path "stage/$name" -DestinationPath "dist/$name.zip" -Force
+          # An MSI version is numbers only (WIX1148: a label such as -rc.1
+          # makes Windows Installer's upgrade behaviour undefined), so the MSI
+          # carries 1.1.0 for 1.1.0-rc.1; the file name keeps the full version.
+          $msiVersion = ($env:VERSION -split '[-+]', 2)[0]
           wix build installer/windows/AlBDO.wxs `
             -arch x64 `
-            -d "Version=$env:VERSION" `
+            -d "Version=$msiVersion" `
             -d "BinaryPath=$((Resolve-Path $bin).Path)" `
             -o "dist/AlBDO-$env:VERSION-x64.msi"
           if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
@@ -364,7 +368,7 @@ jobs:
   release:
     name: Publish release (draft)
     needs: [build-linux, build-macos, build-windows, image]
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' && github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -381,7 +385,7 @@ jobs:
         shell: bash
         run: |
           cp install/install.sh install/install.ps1 dist/
-          (cd dist && sha256sum $(ls | grep -v '\.sha256$' | grep -v '^SHA256SUMS$') > SHA256SUMS)
+          (cd dist && for file in *; do [ "$file" = SHA256SUMS ] || sha256sum -- "$file"; done > SHA256SUMS)
           cat dist/SHA256SUMS
 
       - name: Create GitHub release (draft)
@@ -421,7 +425,8 @@ jobs:
             affected; a file downloaded in a browser needs
             `xattr -d com.apple.quarantine albedo` before it runs.
 
-            `SHA256SUMS` lists every file, and each has a `.sha256` beside it.
+            `SHA256SUMS` lists every attached file except itself. Archives and the MSI
+            also have a `.sha256` beside them.
             Archives contain the `albedo` binary and shell completions under
             `completions/`.
 

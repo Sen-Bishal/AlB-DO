@@ -20,7 +20,7 @@ set -euo pipefail
 
 ALBEDO="$(realpath "${1:?usage: deploy-smoke.sh <linux albedo binary>}")"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-PROBE="python3 $HERE/deploy_probe.py"
+PROBE=(python3 "$HERE/deploy_probe.py")
 WORK="$(mktemp -d)"
 export ALBEDO_NO_TUI=1 NO_COLOR=1
 IMAGE="albedo-deploy-smoke:$$"
@@ -57,13 +57,13 @@ run_binary() {
   ALBEDO_FORGE_DB="$WORK/binary.db" "$BIN" --host 127.0.0.1 --port "$PORT" \
     >"$WORK/binary.log" 2>&1 &
   APP_PID=$!
-  $PROBE wait "$BASE" || { cat "$WORK/binary.log"; exit 1; }
+  "${PROBE[@]}" wait "$BASE" || { cat "$WORK/binary.log"; exit 1; }
 }
 run_binary
-$PROBE write "$BASE" "binary-row-$$"
+"${PROBE[@]}" write "$BASE" "binary-row-$$"
 kill "$APP_PID"; wait "$APP_PID" 2>/dev/null || true; APP_PID=""
 run_binary
-$PROBE read "$BASE" "binary-row-$$"
+"${PROBE[@]}" read "$BASE" "binary-row-$$"
 kill "$APP_PID"; wait "$APP_PID" 2>/dev/null || true; APP_PID=""
 
 if [ "${SKIP_DOCKER:-0}" = 1 ]; then
@@ -83,11 +83,11 @@ docker_case() {
   docker run -d --name "$CONTAINER" -p "127.0.0.1:$port:3000" \
     -v "$VOLUME:/data" -e "ALBEDO_PUBLIC_ORIGIN=http://localhost:$port" \
     "$IMAGE" >/dev/null
-  $PROBE wait "$BASE" || { docker logs "$CONTAINER"; exit 1; }
-  $PROBE write "$BASE" "$label-row-$$"
+  "${PROBE[@]}" wait "$BASE" || { docker logs "$CONTAINER"; exit 1; }
+  "${PROBE[@]}" write "$BASE" "$label-row-$$"
   docker restart "$CONTAINER" >/dev/null
-  $PROBE wait "$BASE" || { docker logs "$CONTAINER"; exit 1; }
-  $PROBE read "$BASE" "$label-row-$$"
+  "${PROBE[@]}" wait "$BASE" || { docker logs "$CONTAINER"; exit 1; }
+  "${PROBE[@]}" read "$BASE" "$label-row-$$"
   docker rm -f "$CONTAINER" >/dev/null
 }
 rm -f "$WORK"/app/*.albedo-bin
