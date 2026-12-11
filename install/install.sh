@@ -56,11 +56,14 @@ else
 fi
 
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+STAGE=""
+trap 'rm -rf "$TMP"; [ -z "$STAGE" ] || rm -rf "$STAGE"' EXIT
+trap 'exit 1' HUP INT TERM
 
 fetch "$BASE/SHA256SUMS" "$TMP/SHA256SUMS" || die "could not download $BASE/SHA256SUMS"
-LINE="$(grep -- "-$TARGET\.tar\.gz\$" "$TMP/SHA256SUMS" | head -n 1 || true)"
+LINE="$(grep -- "-$TARGET\.tar\.gz\$" "$TMP/SHA256SUMS" || true)"
 [ -n "$LINE" ] || die "this release has no build for $TARGET"
+[ "$(printf '%s\n' "$LINE" | wc -l)" -eq 1 ] || die "this release has multiple builds for $TARGET"
 WANT="$(printf '%s' "$LINE" | cut -d' ' -f1)"
 FILE="$(printf '%s' "$LINE" | sed 's/^[0-9a-f]* [ *]*//')"
 
@@ -73,9 +76,14 @@ tar -xzf "$TMP/$FILE" -C "$TMP"
 BIN="$(find "$TMP" -type f -name albedo -perm -u+x | head -n 1)"
 [ -n "$BIN" ] || die "the archive holds no albedo binary"
 mkdir -p "$DEST"
-cp "$BIN" "$DEST/albedo.tmp" && chmod 755 "$DEST/albedo.tmp" && mv -f "$DEST/albedo.tmp" "$DEST/albedo"
+STAGE="$(mktemp -d "$DEST/.albedo.XXXXXX")"
+cp "$BIN" "$STAGE/albedo"
+chmod 755 "$STAGE/albedo"
+INSTALLED="$("$STAGE/albedo" --version)" || die "the downloaded binary failed its version check; nothing installed"
+# Refuse a directory named albedo instead of moving the binary inside it.
+mv -f "$STAGE/albedo" "$DEST/"
 
-say "installed $("$DEST/albedo" --version) to $DEST/albedo"
+say "installed $INSTALLED to $DEST/albedo"
 case ":$PATH:" in
   *":$DEST:"*) ;;
   *) say "add it to your PATH, e.g. in ~/.profile or ~/.zshrc:"

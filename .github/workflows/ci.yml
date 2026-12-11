@@ -147,6 +147,9 @@ jobs:
           name: albedo-linux-x64-ci
           path: dist
 
+      - name: Test deploy smoke failure paths
+        run: python3 -m unittest discover -s scripts/ci -p 'test_*.py' -v
+
       - name: Ship, serve, write, restart, read
         run: |
           chmod +x dist/albedo

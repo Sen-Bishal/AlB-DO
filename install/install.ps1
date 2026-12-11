@@ -39,8 +39,10 @@ try {
     try { Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $sums }
     catch { Stop-Install "could not download $base/SHA256SUMS" }
 
-    $line = Get-Content $sums | Where-Object { $_ -match "-$([regex]::Escape($target))\.zip$" } | Select-Object -First 1
-    if (-not $line) { Stop-Install "this release has no build for $target" }
+    $lines = @(Get-Content $sums | Where-Object { $_ -match "-$([regex]::Escape($target))\.zip$" })
+    if ($lines.Count -eq 0) { Stop-Install "this release has no build for $target" }
+    if ($lines.Count -ne 1) { Stop-Install "this release has multiple builds for $target" }
+    $line = $lines[0]
     $want, $file = ($line -split '\s+', 2)
     $file = $file.TrimStart('*').Trim()
 
@@ -58,9 +60,12 @@ try {
     $exe = Get-ChildItem -Path (Join-Path $tmp 'x') -Recurse -Filter 'albedo.exe' | Select-Object -First 1
     if (-not $exe) { Stop-Install 'the archive holds no albedo.exe' }
 
+    # Validate the candidate before replacing a working installation. Native
+    # process failures do not throw under Windows PowerShell.
+    $installed = & $exe.FullName --version
+    if ($LASTEXITCODE -ne 0) { Stop-Install "the downloaded binary failed --version (exit $LASTEXITCODE); nothing installed" }
     New-Item -ItemType Directory -Force -Path $dest | Out-Null
-    Copy-Item $exe.FullName (Join-Path $dest 'albedo.exe') -Force
-    $installed = & (Join-Path $dest 'albedo.exe') --version
+    [IO.File]::Copy($exe.FullName, (Join-Path $dest 'albedo.exe'), $true)
     Write-Host "albedo install: installed $installed to $dest\albedo.exe"
 
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')

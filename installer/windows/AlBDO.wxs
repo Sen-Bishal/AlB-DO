@@ -23,7 +23,13 @@
         Scope="perUser"
         InstallerVersion="500">
 
+        <!--
+          Pre-releases share their final version's MSI number (1.1.0-rc.1 and
+          1.1.0 are both 1.1.0: an MSI version cannot carry a label), so an
+          install of the same number must replace the one already there.
+        -->
         <MajorUpgrade
+            AllowSameVersionUpgrades="yes"
             Schedule="afterInstallInitialize"
             DowngradeErrorMessage="A newer version of AlBDO is already installed." />
 
