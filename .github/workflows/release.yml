@@ -376,6 +376,10 @@ jobs:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
+          # Only the archives: the image job's build step also uploads
+          # `*.dockerbuild` records, which fail to download here (v1.1.0-rc.1,
+          # 11 Dec 2026) and are not release assets.
+          pattern: albedo-*
           path: dist/
           merge-multiple: true
 
